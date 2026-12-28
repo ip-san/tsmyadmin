@@ -276,6 +276,8 @@ export const ja = {
     VALIDATION: '入力内容に誤りがあります',
     CONNECTION_FAILED: 'サーバーに接続できません',
     AUTH_FAILED: '認証に失敗しました',
+    DB_TLS_REQUIRED: 'このデータベースへのログインには TLS 接続の設定が必要です。管理者に問い合わせてください',
+    DB_TLS_FAILED: 'データベースと安全な接続（TLS）を確立できません。管理者に証明書の設定を確認してもらってください',
     NOT_FOUND: '対象のデータベース・テーブル・オブジェクトが見つかりません',
     QUERY_FAILED: 'クエリの実行に失敗しました',
     KEY_MISMATCH: '対象行を一意に特定できませんでした（変更は取り消されました）',

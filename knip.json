@@ -27,6 +27,9 @@
       ]
     },
     "packages/adapter": {
+      "ignoreBinaries": [
+        "openssl"
+      ],
       "entry": [
         "src/**/*.test.ts"
       ],

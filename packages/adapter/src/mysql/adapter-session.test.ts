@@ -49,9 +49,14 @@ describe('MysqlAdapter: the connection that cancels statements', () => {
       port: 3307,
       user: 'u',
       password: 'secret',
-      allowPublicKeyRetrieval: true,
+      allowPublicKeyRetrieval: false,
       connectTimeout: 10_000,
     })
+  })
+
+  it('goes over TLS when the session does', async () => {
+    await internals(new MysqlAdapter({ ...config, tls: {} })).openCanceller?.({ database: 'd' })
+    expect(state.created[0]?.options.ssl).toMatchObject({ rejectUnauthorized: true, verifyIdentity: true })
   })
 
   it('cancels a statement with KILL QUERY, which keeps the session, and closes without failing', async () => {

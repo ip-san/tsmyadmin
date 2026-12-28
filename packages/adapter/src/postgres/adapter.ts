@@ -46,6 +46,7 @@ import { explainableStatement, explainResult, measurableStatement, parseJsonCell
 import { hypopgSchema, pgHypotheticalPlan } from '../sql/hypopg.ts'
 import { pgLiteral } from '../sql/literal.ts'
 import { quoteIdent, quoteTable } from '../sql/quote.ts'
+import { pgTransport, tlsError } from '../tls.ts'
 import {
   AdapterError,
   type AdapterErrorCode,
@@ -140,6 +141,7 @@ export class PostgresAdapter extends BaseAdapter {
       port: this.config.port,
       user: this.config.user,
       password: this.config.password,
+      ...pgTransport(this.config),
       database,
       // Visible in pg_stat_activity: the process list marks the tool's own connections.
       application_name: 'tsmyadmin',
@@ -364,6 +366,7 @@ export class PostgresAdapter extends BaseAdapter {
       port: this.config.port,
       user: this.config.user,
       password: this.config.password,
+      ...pgTransport(this.config),
       database: this.defaultDatabase(),
       connectionTimeoutMillis: 10_000,
     })
@@ -734,6 +737,8 @@ export class PostgresAdapter extends BaseAdapter {
 
   toAdapterError(err: unknown): AdapterError {
     if (err instanceof AdapterError) return err
+    const tls = tlsError(err)
+    if (tls) return tls
     const e = err as { code?: unknown; message?: unknown; detail?: unknown; hint?: unknown; position?: unknown }
     // pg-pool's wording when every connection stayed busy (or a new one did not open) for connectionTimeoutMillis.
     if (e.code === undefined && e.message === 'timeout exceeded when trying to connect') return poolBusyError()

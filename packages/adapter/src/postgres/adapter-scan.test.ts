@@ -272,6 +272,11 @@ describe('PostgresAdapter: the connection that cancels statements', () => {
     })
   })
 
+  it('goes over TLS when the session does', async () => {
+    await internals(new PostgresAdapter({ ...config, tls: { ca: 'PEM' } })).openCanceller?.(ns)
+    expect(state.clients[0]?.options.ssl).toMatchObject({ rejectUnauthorized: true, ca: 'PEM' })
+  })
+
   it('cancels a statement by the process id as a number, and closes without failing', async () => {
     const seen: { text: string; values?: unknown[] }[] = []
     state.query = async (text, values) => {

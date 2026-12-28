@@ -109,6 +109,13 @@ describe('PostgresAdapter: opening a pool', () => {
     expect(pools[1]?.options).toMatchObject({ database: 'other' })
   })
 
+  it('connects without TLS unless asked to, and then checks the server', () => {
+    poolFor(new PostgresAdapter(config), 'postgres')
+    expect(pools[0]?.options).not.toHaveProperty('ssl')
+    poolFor(new PostgresAdapter({ ...config, tls: {} }), 'postgres')
+    expect(pools[1]?.options.ssl).toMatchObject({ rejectUnauthorized: true })
+  })
+
   it('marks its connections, keeps at most 4 and gives up on a connect after 10 seconds', () => {
     poolFor(new PostgresAdapter(config), 'postgres')
     expect(pools[0]?.options).toMatchObject({
