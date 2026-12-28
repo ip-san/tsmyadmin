@@ -148,6 +148,20 @@ export function stripComments(sql: string, dialect: Dialect): string {
   return out
 }
 
+/** The text with every string emptied (`''`) and quoted identifiers kept: what is left names things or is a key word. */
+export function emptyStrings(sql: string, dialect: Dialect): string {
+  const identifierQuote = lexicalRules(dialect).backtickIdentifiers ? '`' : '"'
+  let out = ''
+  let i = 0
+  while (i < sql.length) {
+    const token = scanToken(sql, i, dialect)
+    const end = token?.end ?? i + 1
+    out += token?.kind === 'literal' && sql[i] !== identifierQuote ? "''" : sql.slice(i, end)
+    i = end
+  }
+  return out
+}
+
 /** One `name = value` pair of a SET list (the value runs to the next comma outside quotes / parentheses). */
 const SET_ASSIGNMENT =
   /(?:^|,)\s*(?:(?:SESSION|LOCAL)\s+|@@(?:session\.|global\.|persist\.|persist_only\.)?)?(sql_mode|autocommit|@[A-Za-z0-9_$.]+)\s*:?=\s*((?:'[^']*'|"[^"]*"|\([^)]*\)|[^,'"()])*)/gi

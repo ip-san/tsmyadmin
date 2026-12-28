@@ -580,4 +580,20 @@ describe('preferences, central columns and column transformations', () => {
     expect(put.status).toBe(400)
     expect(await put.json()).toMatchObject({ code: 'UNSUPPORTED' })
   })
+
+  it.each([
+    ['/api/designer-pages', { database: 'shop', name: 'p', positions: {} }],
+    ['/api/query-templates', { database: 'shop', name: 't', request: { tables: ['users'], columns: [], where: [] } }],
+    ['/api/central-columns', { database: 'shop', name: 'c', dataType: 'int', nullable: false, default: null }],
+    ['/api/column-transforms', { database: 'shop', table: 'users', column: 'name', kind: 'link' }],
+  ])('lists nothing at %s and refuses both writes without a persistent store', async (path, body) => {
+    const h = harness()
+    stores.push(h.store)
+    await h.login()
+    expect(await (await h.req(path)).json()).toEqual([])
+    const saved = await h.req(path, { method: 'POST', body: JSON.stringify(body) })
+    expect(await saved.json()).toMatchObject({ code: 'UNSUPPORTED' })
+    const removed = await h.req(`${path}/00000000-0000-4000-8000-000000000000`, { method: 'DELETE' })
+    expect(await removed.json()).toMatchObject({ code: 'UNSUPPORTED' })
+  })
 })

@@ -124,7 +124,7 @@ export default defineConfig({
       reporter: ['text', 'json', 'html'],
       // Relative to each project's root, not to this file (since Vitest 5): `packages/*/src/**` would match nothing.
       include: ['src/**'],
-      exclude: ['**/*.test.*', '**/testing/**', '**/test/**', '**/index.ts'],
+      exclude: ['**/*.test.*', '**/testing/**', '**/test/**', '**/index.ts', '**/*.json'],
     },
   },
 })

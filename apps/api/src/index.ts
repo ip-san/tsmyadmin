@@ -10,6 +10,7 @@ import { auditedAdapterFactory } from './lib/audit.ts'
 import { withTransport } from './lib/db-transport.ts'
 import { createDockerDiscovery, dockerSocketGet } from './lib/docker-discovery.ts'
 import { createLogger } from './lib/logging.ts'
+import { refuseNullPath } from './lib/null-path.ts'
 import { RedisSessionStore } from './session/redis-store.ts'
 import { SqliteSessionStore } from './session/sqlite-store.ts'
 import { MemorySessionStore, type SessionStore } from './session/store.ts'
@@ -161,6 +162,7 @@ if (existsSync(webDist)) {
     if (!c.res.ok || c.req.path.startsWith('/api/')) return
     c.header('Cache-Control', c.req.path.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache')
   })
+  app.use('*', refuseNullPath)
   app.use('*', serveStatic({ root: webDist }))
   // A missing asset is an error (a stale index.html after a deploy), not a page to fall back to.
   app.get('/assets/*', (c) => c.text('Not found', 404))

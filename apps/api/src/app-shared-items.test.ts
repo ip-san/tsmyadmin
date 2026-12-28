@@ -251,6 +251,45 @@ describe('change tracking', () => {
     expect(await (await h.req('/api/databases/shop/tables/users/tracking')).json()).toMatchObject({ versions: [] })
     const res = await h.req('/api/databases/shop/tables/users/tracking', { method: 'POST' })
     expect(await res.json()).toMatchObject({ code: 'UNSUPPORTED' })
+    const at = '/api/databases/shop/tables/users/tracking'
+    expect(await (await h.req('/api/databases/shop/tracking')).json()).toEqual([])
+    const kinds = { method: 'PUT', body: JSON.stringify({ kinds: ['alter'] }) }
+    expect(await (await h.req(`${at}/kinds`, kinds)).json()).toMatchObject({ code: 'UNSUPPORTED' })
+    expect(await (await h.req(at, { method: 'DELETE' })).json()).toMatchObject({ code: 'UNSUPPORTED' })
+    expect(await (await h.req(`${at}/1`, { method: 'DELETE' })).json()).toMatchObject({ code: 'UNSUPPORTED' })
+  })
+
+  it('withholds the statement log from an account that cannot read the rows', async () => {
+    const h = trackingHarness()
+    try {
+      await h.login()
+      await h.state('POST')
+      const read = vi.spyOn(FakeAdapter.prototype, 'browseRows').mockRejectedValue(new Error('denied'))
+      const seen = TrackingStateSchema.parse(await (await h.state()).json())
+      read.mockRestore()
+      expect(seen.versions).toHaveLength(1)
+      expect(seen.log).toBeNull()
+    } finally {
+      await h.store.closeAll()
+    }
+  })
+
+  it('keeps the versions of a table apart by schema, and skips a row it cannot read', async () => {
+    const h = trackingHarness()
+    try {
+      await h.login()
+      await h.state('POST')
+      const config = { dialect: 'mysql' as const, host: LOGIN.host, port: LOGIN.port, user: 'root', password: '' }
+      await h.store.sharedItems?.save(config, 'tracking', 'broken', 'not json')
+      const inSchema = '/api/databases/shop/tables/users/tracking?schema=app'
+      expect(TrackingStateSchema.parse(await (await h.req(inSchema)).json()).versions).toEqual([])
+      expect(await (await h.req('/api/databases/shop/tracking?schema=app')).json()).toEqual([])
+      expect(await (await h.req('/api/databases/shop/tracking')).json()).toMatchObject([
+        { table: 'users', versions: 1 },
+      ])
+    } finally {
+      await h.store.closeAll()
+    }
   })
 })
 
