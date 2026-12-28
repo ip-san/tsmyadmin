@@ -1,5 +1,5 @@
 import { connectionStatement, credentialScript, SECRET_MARK } from '@tsmyadmin/shared/testing'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { summarise } from './audit.ts'
 

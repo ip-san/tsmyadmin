@@ -1,5 +1,5 @@
 import type { Dialect } from '@tsmyadmin/shared'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { lexicalRules } from './lexical-rules.ts'
 import { countStatements, splitStatements, stripComments } from './split.ts'
