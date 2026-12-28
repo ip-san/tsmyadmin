@@ -275,7 +275,7 @@ function readCa(value: string): string {
       throw new ConfigError(`TSMYADMIN_DB_TLS_CA: cannot read ${value}`)
     }
   }
-  const certificates = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) ?? []
+  const certificates = pem.match(/-----BEGIN CERTIFICATE-----[^-]+-----END CERTIFICATE-----/g) ?? []
   try {
     for (const c of certificates) new X509Certificate(c)
   } catch {
