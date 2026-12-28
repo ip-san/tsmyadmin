@@ -7,7 +7,7 @@ import { activeVitestRuns, maxWorkersFor } from './scripts/test-workers.mjs'
  * Vitest projects:
  * - adapter / api / web: DB 不要。`bun run test` と pre-commit の対象
  *   ワーカーは、サーバー側が threads、web が vmThreads（jsdom をファイルごとに作り直さない）。既定の forks の
- *   約 3 倍速い（全体で 80 秒 → 25 秒ほど）。ファイルどうしの分離は、どちらも保たれる
+ *   約 3 倍速い（全体で 80 秒 → 30 秒ほど）。ファイルどうしの分離は、どちらも保たれる
  * - adapter-integration / api-integration: docker compose の DB が必要。
  *   `bun run test:integration`（INTEGRATION=1）でのみ実行
  */
