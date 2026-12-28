@@ -49,7 +49,13 @@ function localMaxWorkers(): number | undefined {
   return maxWorkersFor({ cpus: os.availableParallelism(), load1, activeRuns: activeVitestRuns() })
 }
 
-const maxWorkers = localMaxWorkers()
+/**
+ * Decided once a process: Vitest reads this file again for every project, and refuses to start ("different 'maxWorkers'
+ * but same 'sequence.groupOrder'") when the load, or the number of other runs, changed in between.
+ */
+const decided = globalThis as { testMaxWorkers?: { value: number | undefined } }
+decided.testMaxWorkers ??= { value: localMaxWorkers() }
+const maxWorkers = decided.testMaxWorkers.value
 
 export default defineConfig({
   test: {

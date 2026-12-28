@@ -90,9 +90,32 @@ const STATEMENT = new Set(['insert', 'update', 'delete', 'replace', 'with'])
 /** Clauses whose comma-separated items go one to a line. */
 const LISTED = new Set(['select', 'set', 'group', 'order', 'values'])
 
+/**
+ * The clause that `word` (in lower case, outside parentheses) starts on a line of its own; null when it starts none.
+ * `clause` is the one the word is in.
+ */
+function clauseStarting(
+  word: string,
+  around: { prev: SqlToken | undefined; next: SqlToken | undefined; clause: string }
+): string | null {
+  const { prev, next, clause } = around
+  const prevWord = prev?.kind === 'word' ? prev.text.toLowerCase() : ''
+  const call = next?.text === '('
+  if (word === 'select') return word
+  if (STATEMENT.has(word) && (prev === undefined || prev.text === ';')) return word
+  if ((word === 'group' || word === 'order') && next?.text.toLowerCase() === 'by') return word
+  if (JOIN_LEAD.has(word) && !call) return 'join'
+  if (word === 'join' && !JOIN_LEAD.has(prevWord) && prevWord !== 'outer') return 'join'
+  if (!CLAUSE.has(word) || (word === 'from' && clause === 'delete')) return null
+  // `VALUES (…)` is the row list of an INSERT, but `values(col)` elsewhere is a function.
+  return !call || (word === 'values' && (clause === 'insert' || clause === 'replace')) ? word : null
+}
+
 export function formatSql(sql: string): string {
   const tokens = tokenizeSql(sql)
-  let out = ''
+  // Finished lines, and the one being written: trimming the whole text at every line would take its length squared.
+  const lines: string[] = []
+  let line = ''
   let atLineStart = true
   let depth = 0
   let clause = ''
@@ -101,22 +124,21 @@ export function formatSql(sql: string): string {
     // Already at the start of a line (a line comment ended it, indented for the next item): a clause that follows
     // takes its own indent rather than the one left there.
     if (atLineStart) {
-      out = out.replace(/ *$/, '  '.repeat(indent))
+      line = '  '.repeat(indent)
       return
     }
-    out = `${out.trimEnd()}\n${'  '.repeat(indent)}`
+    lines.push(line.trimEnd())
+    line = '  '.repeat(indent)
     atLineStart = true
   }
   const emit = (text: string, gap: boolean) => {
-    out += atLineStart || !gap ? text : ` ${text}`
+    line += atLineStart || !gap ? text : ` ${text}`
     atLineStart = false
   }
   tokens.forEach((t, i) => {
     const prev = tokens[i - 1]
     const next = tokens[i + 1]
     const word = t.kind === 'word' ? t.text.toLowerCase() : ''
-    const prevWord = prev?.kind === 'word' ? prev.text.toLowerCase() : ''
-    const startsStatement = prev === undefined || prev.text === ';'
     if (t.blank && !atLineStart) breakLine(0)
     if (t.kind === 'comment') {
       emit(t.text, t.gap)
@@ -129,36 +151,16 @@ export function formatSql(sql: string): string {
       emit(t.text, t.gap)
       if (t.text === ';' && depth === 0) {
         breakLine(0)
-        out += '\n'
+        lines.push('')
         clause = ''
       } else if (t.text === ',' && depth === 0 && LISTED.has(clause)) breakLine(1)
       return
     }
     if (depth === 0 && word !== '') {
-      const call = next?.text === '('
-      if (word === 'select') {
+      const started = clauseStarting(word, { prev, next, clause })
+      if (started !== null) {
         breakLine(0)
-        clause = 'select'
-      } else if (STATEMENT.has(word) && startsStatement) {
-        breakLine(0)
-        clause = word
-      } else if ((word === 'group' || word === 'order') && next?.text.toLowerCase() === 'by') {
-        breakLine(0)
-        clause = word
-      } else if (JOIN_LEAD.has(word) && !call) {
-        breakLine(0)
-        clause = 'join'
-      } else if (word === 'join' && !JOIN_LEAD.has(prevWord) && prevWord !== 'outer') {
-        breakLine(0)
-        clause = 'join'
-      } else if (
-        CLAUSE.has(word) &&
-        !(word === 'from' && clause === 'delete') &&
-        // `VALUES (…)` is the row list of an INSERT, but `values(col)` elsewhere is a function.
-        (!call || (word === 'values' && (clause === 'insert' || clause === 'replace')))
-      ) {
-        breakLine(0)
-        clause = word
+        clause = started
       } else if (word === 'between') between = true
       else if ((word === 'and' || word === 'or') && (clause === 'where' || clause === 'join' || clause === 'having')) {
         if (word === 'and' && between) between = false
@@ -167,5 +169,5 @@ export function formatSql(sql: string): string {
     }
     emit(t.text, t.gap)
   })
-  return out.trim()
+  return [...lines, line].join('\n').trim()
 }

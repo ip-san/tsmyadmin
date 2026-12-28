@@ -15,6 +15,7 @@ import {
 } from '@tsmyadmin/shared'
 import { type Context, Hono } from 'hono'
 import { deleteCookie, getSignedCookie, setSignedCookie } from 'hono/cookie'
+import { z } from 'zod'
 import { isHostAllowed, normaliseHost, presetEntry } from '../lib/allowlist.ts'
 import type { DockerLogin } from '../lib/docker-discovery.ts'
 import { apiError, errorResponse } from '../lib/errors.ts'
@@ -25,17 +26,6 @@ import { safeJson } from '../lib/saved-items.ts'
 import { isStoreUnavailable } from '../lib/store-errors.ts'
 import { validate } from '../lib/validate.ts'
 import {
-  checkLoginFactor,
-  loginChallenge,
-  requireEnrollable,
-  type SecondFactorDeps,
-  secondFactorState,
-} from './second-factor.ts'
-
-const HOST_ACL_CODES = new Set(['ER_HOST_NOT_PRIVILEGED', 'ER_HOST_IS_BLOCKED'])
-
-import { z } from 'zod'
-import {
   type AppEnv,
   requireSession,
   SESSION_COOKIE,
@@ -44,6 +34,13 @@ import {
 } from '../session/middleware.ts'
 import type { SavedItem } from '../session/store.ts'
 import { type Session, sessionInfo } from '../session/store.ts'
+import {
+  checkLoginFactor,
+  loginChallenge,
+  requireEnrollable,
+  type SecondFactorDeps,
+  secondFactorState,
+} from './second-factor.ts'
 
 export interface SessionRouteDeps {
   allowedHosts: readonly string[]
@@ -93,6 +90,67 @@ async function sessionState(cfg: SessionConfig, session: Session, savedQueries: 
   }
 }
 
+const HOST_ACL_CODES = new Set(['ER_HOST_NOT_PRIVILEGED', 'ER_HOST_IS_BLOCKED'])
+
+type LoginRequest = z.infer<typeof LoginRequestSchema>
+type LoginTarget = Omit<LoginRequest, 'code' | 'passkey' | 'dockerPreset'>
+
+/** Where to log in and as whom: as requested, or a named container's own login; null when none is held for it. */
+async function loginTarget(
+  requested: LoginTarget,
+  dockerPreset: string | undefined,
+  deps: Pick<SessionRouteDeps, 'dockerLogin'>
+): Promise<LoginTarget | null> {
+  if (dockerPreset === undefined) return requested
+  // The container's own login, for the container's own address: nothing of the request's host, port, user
+  // or password is used, so this cannot be pointed at another server.
+  const found = await deps.dockerLogin?.(dockerPreset)
+  if (!found) return null
+  const { preset, login } = found
+  return {
+    ...requested,
+    dialect: preset.dialect,
+    host: preset.host,
+    port: preset.port,
+    user: login.user,
+    password: login.password,
+    ...(requested.database || !preset.database ? {} : { database: preset.database }),
+  }
+}
+
+/** Logs why the server could not be logged in to, and answers with no more than a caller who is not signed in may know. */
+function loginFailure(
+  c: Context,
+  err: unknown,
+  config: LoginTarget,
+  audit: Record<string, unknown>,
+  deps: Pick<SessionRouteDeps, 'logger' | 'loginHints'>
+) {
+  const tlsFailure =
+    err instanceof AdapterError && (err.code === 'DB_TLS_FAILED' || err.code === 'DB_TLS_REQUIRED') ? err : null
+  deps.logger.log('warn', 'login.failed', {
+    ...audit,
+    ...(tlsFailure ? { code: tlsFailure.code, reason: tlsFailure.detail } : {}),
+  })
+  // What the certificate says is for the operator's log, not for a caller who has not signed in.
+  if (tlsFailure) return c.json(apiError(tlsFailure.code, tlsFailure.message), 502)
+  // The server's own wording ("Access denied for user 'u'@'<api host address>'") would hand an
+  // unauthenticated caller the API's egress address; the code says everything the user needs.
+  // A development deployment says what went wrong and how to fix it (the address is the developer's own).
+  const hint = deps.loginHints && err instanceof AdapterError ? loginHint(err, config) : null
+  if (err instanceof AdapterError && err.code === 'AUTH_FAILED') {
+    return c.json({ ...apiError('AUTH_FAILED', 'Authentication failed'), ...hint }, 401)
+  }
+  // MySQL host ACL errors ("Host '<api address>' is not allowed / blocked") name the API's own address.
+  if (err instanceof AdapterError && HOST_ACL_CODES.has(err.nativeCode ?? '')) {
+    return c.json({ ...apiError('CONNECTION_FAILED', 'The server refused connections from this host'), ...hint }, 502)
+  }
+  if (hint && err instanceof AdapterError && err.code === 'CONNECTION_FAILED') {
+    return c.json({ ...apiError('CONNECTION_FAILED', 'Cannot connect to the database server'), ...hint }, 502)
+  }
+  return errorResponse(c, err, deps.logger)
+}
+
 export function sessionRoutes(cfg: SessionConfig, deps: SessionRouteDeps) {
   // Constant for the life of the process: it depends on which store was configured, not on the session.
   const savedQueriesMode = cfg.store.savedQueries ? 'server' : 'browser'
@@ -100,23 +158,8 @@ export function sessionRoutes(cfg: SessionConfig, deps: SessionRouteDeps) {
     new Hono<AppEnv>()
       .post('/session', validate('json', LoginRequestSchema), async (c) => {
         const { code, passkey, dockerPreset, ...requested } = c.req.valid('json')
-        let body = requested
-        if (dockerPreset !== undefined) {
-          // The container's own login, for the container's own address: nothing of the request's host, port, user
-          // or password is used, so this cannot be pointed at another server.
-          const found = await deps.dockerLogin?.(dockerPreset)
-          if (!found) return c.json(apiError('VALIDATION', 'No login is held for that Docker container'), 400)
-          const { preset, login } = found
-          body = {
-            ...requested,
-            dialect: preset.dialect,
-            host: preset.host,
-            port: preset.port,
-            user: login.user,
-            password: login.password,
-            ...(requested.database || !preset.database ? {} : { database: preset.database }),
-          }
-        }
+        const body = await loginTarget(requested, dockerPreset, deps)
+        if (!body) return c.json(apiError('VALIDATION', 'No login is held for that Docker container'), 400)
         const ip = deps.ip(c)
         const rateKey = `${ip}|${body.user}`
         const audit = {
@@ -188,34 +231,7 @@ export function sessionRoutes(cfg: SessionConfig, deps: SessionRouteDeps) {
           } catch (err) {
             // A store that is down is not a wrong guess: the slot goes back with the 503 it will answer with.
             failed = !isStoreUnavailable(err)
-            const tlsFailure =
-              err instanceof AdapterError && (err.code === 'DB_TLS_FAILED' || err.code === 'DB_TLS_REQUIRED')
-                ? err
-                : null
-            deps.logger.log('warn', 'login.failed', {
-              ...audit,
-              ...(tlsFailure ? { code: tlsFailure.code, reason: tlsFailure.detail } : {}),
-            })
-            // What the certificate says is for the operator's log, not for a caller who has not signed in.
-            if (tlsFailure) return c.json(apiError(tlsFailure.code, tlsFailure.message), 502)
-            // The server's own wording ("Access denied for user 'u'@'<api host address>'") would hand an
-            // unauthenticated caller the API's egress address; the code says everything the user needs.
-            // A development deployment says what went wrong and how to fix it (the address is the developer's own).
-            const hint = deps.loginHints && err instanceof AdapterError ? loginHint(err, config) : null
-            if (err instanceof AdapterError && err.code === 'AUTH_FAILED') {
-              return c.json({ ...apiError('AUTH_FAILED', 'Authentication failed'), ...hint }, 401)
-            }
-            // MySQL host ACL errors ("Host '<api address>' is not allowed / blocked") name the API's own address.
-            if (err instanceof AdapterError && HOST_ACL_CODES.has(err.nativeCode ?? '')) {
-              return c.json(
-                { ...apiError('CONNECTION_FAILED', 'The server refused connections from this host'), ...hint },
-                502
-              )
-            }
-            if (hint && err instanceof AdapterError && err.code === 'CONNECTION_FAILED') {
-              return c.json({ ...apiError('CONNECTION_FAILED', 'Cannot connect to the database server'), ...hint }, 502)
-            }
-            return errorResponse(c, err, deps.logger)
+            return loginFailure(c, err, config, audit, deps)
           }
           // The password is right; now the second factor, if this account has one. A refusal leaves nothing
           // behind — the session and its connection go — so there is no half-authenticated state to expire.
