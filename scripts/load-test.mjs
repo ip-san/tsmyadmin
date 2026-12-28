@@ -4,6 +4,7 @@
  *
  *   bun run load-test                       every scenario, three rounds, the two tools by turns (about 25 minutes)
  *   bun run load-test -- cells-12 --rounds=1
+ *   bun run load-test -- --postgres         tsmyadmin alone on PostgreSQL, which phpMyAdmin does not support
  *
  * A scenario is `<action>-<people>` (scripts/load-drive.mjs lists the actions): `light-100` is a hundred people doing
  * light things, any other is that many people doing one heavy thing while five more browse.
@@ -16,6 +17,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 
 const NETWORK = 'tsload'
 const MYSQL = 'tsload-mysql'
+const POSTGRES = 'tsload-postgres'
 const LIMITS = ['--cpus', '2', '--memory', '1g', '--memory-swap', '1g']
 const SCENARIOS = ['light-1', 'light-100', 'export-4', 'cells-6', 'cells-12', 'cells-20', 'text-12', 'binary-12']
 const TOOLS = {
@@ -24,7 +26,7 @@ const TOOLS = {
     image: 'tsmyadmin-load',
     env: {
       SESSION_SECRET: 'a-secret-for-the-load-test-only-0123456789',
-      TSMYADMIN_ALLOWED_HOSTS: `${MYSQL}:3306`,
+      TSMYADMIN_ALLOWED_HOSTS: `${MYSQL}:3306,${POSTGRES}:5432`,
       COOKIE_SECURE: '0',
       // Everybody signs in from one address with one account here, which is what these two are there to limit.
       LOGIN_RATE_LIMIT: '100000',
@@ -49,6 +51,21 @@ CREATE TABLE mid (id INT PRIMARY KEY AUTO_INCREMENT, body LONGTEXT);
 INSERT INTO mid (body)
   WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000) SELECT REPEAT(MD5(i), 3200) FROM n;
 ${Array.from({ length: 40 }, (_, i) => `CREATE TABLE t${i + 1} (id INT PRIMARY KEY, a INT, KEY (a));`).join('\n')}
+`
+
+const POSTGRES_SEED = `
+CREATE TABLE big (id INT PRIMARY KEY GENERATED ALWAYS AS IDENTITY, name VARCHAR(80), email VARCHAR(120),
+  note VARCHAR(200), amount DECIMAL(10,2), created TIMESTAMP);
+INSERT INTO big (name, email, note, amount, created)
+  SELECT 'name ' || i, 'user' || i || '@example.com', repeat(md5(i::text), 3), i % 10000 / 7.0,
+    timestamp '2024-01-01' + i * interval '1 minute' FROM generate_series(1, 1000000) i;
+CREATE INDEX ON big (created);
+CREATE TABLE cells (id INT PRIMARY KEY, body TEXT);
+INSERT INTO cells SELECT i, repeat('x', 8000000) FROM generate_series(1, 30) i;
+CREATE TABLE mid (id INT PRIMARY KEY, body TEXT);
+INSERT INTO mid SELECT i, repeat(md5(i::text), 3200) FROM generate_series(1, 1000) i;
+${Array.from({ length: 40 }, (_, i) => `CREATE TABLE t${i + 1} (id INT PRIMARY KEY, a INT);`).join('\n')}
+ANALYZE;
 `
 
 function docker(args, options = {}) {
@@ -84,6 +101,21 @@ async function startMysql() {
   if (!seeded.ok) throw new Error(`the test tables could not be made: ${seeded.err}`)
 }
 
+const psql = (text) =>
+  docker(['exec', '-i', POSTGRES, 'psql', '-h127.0.0.1', '-Upostgres', '-dload', '-qv', 'ON_ERROR_STOP=1'], {
+    input: text,
+  })
+
+async function startPostgres() {
+  must(['network', 'create', NETWORK])
+  const account = ['-e', 'POSTGRES_PASSWORD=load', '-e', 'POSTGRES_DB=load']
+  const limits = ['--cpus', '3', '--memory', '2500m']
+  must(['run', '-d', '--name', POSTGRES, '--network', NETWORK, ...limits, ...account, 'postgres:17'])
+  await until('PostgreSQL', () => psql('SELECT 1').ok)
+  const seeded = psql(POSTGRES_SEED)
+  if (!seeded.ok) throw new Error(`the test tables could not be made: ${seeded.err}`)
+}
+
 /** One tool by itself, fresh: the connections and memory of a previous run would count against it. */
 async function startTool(name) {
   remove(...Object.keys(TOOLS).map((tool) => `tsload-${tool}`))
@@ -97,7 +129,15 @@ async function startTool(name) {
 function measure(name, scenario) {
   const box = `tsload-${name}`
   const mount = `${import.meta.dirname}:/load:ro`
-  const drive = ['oven/bun:1.5', 'bun', '/load/load-drive.mjs', name, TOOLS[name].url, scenario]
+  const drive = [
+    'oven/bun:1.5',
+    'bun',
+    '/load/load-drive.mjs',
+    name,
+    TOOLS[name].url,
+    scenario,
+    postgres ? 'postgres' : 'mysql',
+  ]
   const run = docker(['run', '--rm', '--network', NETWORK, '--cpus', '3', '--memory', '1g', '-v', mount, ...drive])
   const peak = Number(docker(['exec', box, 'cat', '/sys/fs/cgroup/memory.peak']).out)
   const died = docker(['inspect', '-f', '{{.State.Running}}', box]).out !== 'true'
@@ -114,17 +154,19 @@ function measure(name, scenario) {
 const args = process.argv.slice(2)
 const rounds = Number(args.find((a) => a.startsWith('--rounds='))?.slice(9) ?? 3)
 const named = args.filter((a) => !a.startsWith('--'))
+const postgres = args.includes('--postgres')
+const tools = postgres ? ['tsmyadmin'] : Object.keys(TOOLS)
 const scenarios = named.length > 0 ? named : SCENARIOS
 try {
   must(['build', '-q', '-t', TOOLS.tsmyadmin.image, '.'], { cwd: `${import.meta.dirname}/..` })
-  await startMysql()
+  await (postgres ? startPostgres() : startMysql())
   for (let round = 1; round <= rounds; round++)
     for (const scenario of scenarios)
-      for (const name of Object.keys(TOOLS)) {
+      for (const name of tools) {
         await startTool(name)
         measure(name, scenario)
       }
 } finally {
-  remove(MYSQL, ...Object.keys(TOOLS).map((tool) => `tsload-${tool}`))
+  remove(MYSQL, POSTGRES, ...Object.keys(TOOLS).map((tool) => `tsload-${tool}`))
   docker(['network', 'rm', NETWORK])
 }

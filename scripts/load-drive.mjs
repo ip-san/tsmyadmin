@@ -2,13 +2,16 @@
  * The people of a load test (scripts/load-test.mjs runs this in a container beside the two tools): signs in to one
  * tool as many times as asked and repeats what a person does there. Prints one JSON line per measurement.
  *
- *   bun load-drive.mjs <tsmyadmin|phpmyadmin> <base url> <scenario>
+ *   bun load-drive.mjs <tsmyadmin|phpmyadmin> <base url> <scenario> [postgres]
  *
  * An answer counts only when it holds the data asked for: a refusal is fast, and would look like speed.
  */
-const [tool, base, scenario] = process.argv.slice(2)
+const [tool, base, scenario, server = 'mysql'] = process.argv.slice(2)
+const POSTGRES = server === 'postgres'
 const OURS = tool === 'tsmyadmin'
-const ACCOUNT = { host: 'tsload-mysql', port: 3306, user: 'root', password: 'load' }
+const ACCOUNT = POSTGRES
+  ? { dialect: 'postgres', host: 'tsload-postgres', port: 5432, user: 'postgres', password: 'load', database: 'load' }
+  : { dialect: 'mysql', host: 'tsload-mysql', port: 3306, user: 'root', password: 'load' }
 const api = '/api/databases/load'
 
 /** The cookies of `old` with those the response sets. */
@@ -30,7 +33,7 @@ async function signInHere() {
   const res = await fetch(`${base}/api/session`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', origin: base },
-    body: JSON.stringify({ dialect: 'mysql', ...ACCOUNT }),
+    body: JSON.stringify(ACCOUNT),
   })
   if (res.status !== 201) throw new Error(`sign-in failed: ${res.status} ${await res.text()}`)
   return { cookie: cookies(res), token: '' }
@@ -143,7 +146,12 @@ const ACTIONS = {
     ),
   /** A SELECT over a thousand rows of 100 kB, as text and as binary. */
   text: (who) => runSql(who, 'SELECT * FROM mid', 'c4ca4238a0b9'),
-  binary: (who) => runSql(who, 'SELECT id, CAST(body AS BINARY) AS body FROM mid', OURS ? '$bin' : 'BLOB'),
+  binary: (who) =>
+    runSql(
+      who,
+      `SELECT id, ${POSTGRES ? "convert_to(body, 'UTF8')" : 'CAST(body AS BINARY)'} AS body FROM mid`,
+      OURS ? '$bin' : 'BLOB'
+    ),
   /** A million rows as SQL. */
   export: (who) =>
     OURS
