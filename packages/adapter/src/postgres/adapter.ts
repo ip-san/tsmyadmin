@@ -10,6 +10,7 @@ import type {
   EventInfo,
   ExplainResult,
   HypotheticalIndex,
+  IndexComment,
   KeyValue,
   KillMode,
   LockWaitReport,
@@ -40,11 +41,19 @@ import { from as copyFrom } from 'pg-copy-streams'
 import { BaseAdapter } from '../base.ts'
 import { type Canceller, type Conn, firstResult, poolBusyError, type RawResult } from '../driver.ts'
 import { driverValueToCell, type QueryOptions, UNCAPPED } from '../sql/cells.ts'
+import { pgIndexCommentSql } from '../sql/ddl-common.ts'
 import { explainableStatement, explainResult, measurableStatement, parseJsonCell } from '../sql/explain-statement.ts'
 import { hypopgSchema, pgHypotheticalPlan } from '../sql/hypopg.ts'
 import { pgLiteral } from '../sql/literal.ts'
 import { quoteIdent, quoteTable } from '../sql/quote.ts'
-import { AdapterError, type AdapterErrorCode, type ConnectionConfig, type RowBatch } from '../types.ts'
+import { pgTransport, tlsError } from '../tls.ts'
+import {
+  AdapterError,
+  type AdapterErrorCode,
+  type ConnectionConfig,
+  type ExplainOptions,
+  type RowBatch,
+} from '../types.ts'
 import { pgCreateStatements, pgTableCatalog } from './create-statements.ts'
 import { pgDdl } from './ddl.ts'
 import { parsePgPlan, pgExecutionMs } from './explain.ts'
@@ -52,6 +61,7 @@ import { pgExporter } from './export.ts'
 import {
   pgDescribeTable,
   pgListForeignKeys,
+  pgListIndexComments,
   pgListPartitions,
   pgListSchemas,
   pgListTables,
@@ -101,6 +111,10 @@ interface PgTxStatus {
   getTransactionStatus?(): string | null
 }
 
+const SERVER_VERSION_NUM = "SELECT current_setting('server_version_num')"
+const EXPLAIN_ESTIMATE = 'EXPLAIN (FORMAT JSON)'
+const EXPLAIN_GENERIC = 'EXPLAIN (GENERIC_PLAN, FORMAT JSON)'
+
 export class PostgresAdapter extends BaseAdapter {
   readonly dialect = 'postgres' as const
   readonly ddl = pgDdl
@@ -127,6 +141,7 @@ export class PostgresAdapter extends BaseAdapter {
       port: this.config.port,
       user: this.config.user,
       password: this.config.password,
+      ...pgTransport(this.config),
       database,
       // Visible in pg_stat_activity: the process list marks the tool's own connections.
       application_name: 'tsmyadmin',
@@ -351,6 +366,7 @@ export class PostgresAdapter extends BaseAdapter {
       port: this.config.port,
       user: this.config.user,
       password: this.config.password,
+      ...pgTransport(this.config),
       database: this.defaultDatabase(),
       connectionTimeoutMillis: 10_000,
     })
@@ -485,19 +501,25 @@ export class PostgresAdapter extends BaseAdapter {
     return this.withConn(ns, (conn) => pgListForeignKeys(conn, ns))
   }
 
+  listIndexComments(ns: Namespace): Promise<IndexComment[]> {
+    return this.withConn(ns, (conn) => pgListIndexComments(conn, ns))
+  }
+
   tableUsage(ns: Namespace): Promise<TableUsageReport> {
     return this.withConn(ns, (conn) => pgTableUsage(conn, ns))
   }
 
   /** READ ONLY, which EXPLAIN without ANALYZE keeps to even for an UPDATE: a function the planner folds cannot write. */
-  async explainPlan(ns: Namespace, sql: string): Promise<ExplainResult> {
+  async explainPlan(ns: Namespace, sql: string, opts?: ExplainOptions): Promise<ExplainResult> {
     const statement = explainableStatement(sql, 'postgres')
     return this.withConn(ns, async (conn) => {
+      // GENERIC_PLAN is PostgreSQL 16's: an older server would refuse the option with a syntax error.
+      if (opts?.generic && Number(firstResult(await conn.query(SERVER_VERSION_NUM)).rows[0]?.[0]) < 160000)
+        throw new AdapterError('UNSUPPORTED', 'A plan without values needs PostgreSQL 16 or later')
+      const explain = opts?.generic ? EXPLAIN_GENERIC : EXPLAIN_ESTIMATE
       await conn.query('BEGIN READ ONLY')
       try {
-        const raw = parseJsonCell(
-          firstResult(await conn.query(`EXPLAIN (FORMAT JSON) ${statement}`)).rows[0]?.[0] ?? null
-        )
+        const raw = parseJsonCell(firstResult(await conn.query(`${explain} ${statement}`)).rows[0]?.[0] ?? null)
         // Whether the same plan can be read with indexes assumed (HypoPG in this database).
         // Not knowing (the catalog not readable) leaves it unsaid, rather than failing the estimate.
         const hypopg = await hypopgSchema(conn).then(
@@ -614,7 +636,7 @@ export class PostgresAdapter extends BaseAdapter {
   /**
    * PostgreSQL has no SHOW CREATE TABLE; the DDL is reconstructed from the catalog (columns, defaults,
    * collations, identity options, PK, indexes, constraints as the server prints them, UNLOGGED, storage
-   * parameters, INHERITS, PARTITION BY with the partitions, comments). Not covered: ownership/grants, policies,
+   * parameters, INHERITS, PARTITION BY with the partitions, comments on the table, its columns and its indexes). Not covered: ownership/grants, policies,
    * tablespaces, user-defined types (a domain or composite type is not dumped, so a routine built on one cannot be
    * restored into an empty database).
    */
@@ -651,18 +673,22 @@ export class PostgresAdapter extends BaseAdapter {
             `COMMENT ON ${schema.kind === 'materialized_view' ? 'MATERIALIZED VIEW' : 'VIEW'} ${t} IS ${pgLiteral(comment)}`
           )
         }
-        // A materialized view's indexes (REFRESH … CONCURRENTLY needs its unique index back).
+        // A materialized view's indexes (REFRESH … CONCURRENTLY needs its unique index back), with their comments.
         if (schema.kind === 'materialized_view') {
           const idx = firstResult(
             await conn.query(
               // Not one a failed concurrent build left unusable (as the tables' indexes in the dump).
-              `SELECT x.indexdef FROM pg_indexes x
+              `SELECT x.indexdef, x.indexname, obj_description(i.indexrelid, 'pg_class') FROM pg_indexes x
                JOIN pg_index i ON i.indexrelid = format('%I.%I', x.schemaname, x.indexname)::regclass
                WHERE x.schemaname = $1 AND x.tablename = $2 AND i.indisvalid ORDER BY x.indexname`,
               [ns.schema ?? 'public', table]
             )
           )
-          for (const r of idx.rows) out.push(String(r[0] ?? ''))
+          for (const r of idx.rows) {
+            out.push(String(r[0] ?? ''))
+            const comment = typeof r[2] === 'string' ? r[2] : undefined
+            out.push(...pgIndexCommentSql(ns, { name: String(r[1] ?? ''), comment }))
+          }
         }
         return out
       }
@@ -711,6 +737,8 @@ export class PostgresAdapter extends BaseAdapter {
 
   toAdapterError(err: unknown): AdapterError {
     if (err instanceof AdapterError) return err
+    const tls = tlsError(err)
+    if (tls) return tls
     const e = err as { code?: unknown; message?: unknown; detail?: unknown; hint?: unknown; position?: unknown }
     // pg-pool's wording when every connection stayed busy (or a new one did not open) for connectionTimeoutMillis.
     if (e.code === undefined && e.message === 'timeout exceeded when trying to connect') return poolBusyError()

@@ -23,6 +23,66 @@ export function describeDumpAndExport(env: ConformanceEnv): void {
     })
 
     it.skipIf(dialect !== 'postgres')(
+      "does not name a primary key the server named, a long or multibyte table's cut name included (PostgreSQL)",
+      async () => {
+        // 63 bytes, and 3-byte characters past the cut: the server names each key after its name cut to fit.
+        const names = [`${scratch}_l`.padEnd(63, 'l'), `${scratch}_${'あ'.repeat(20)}`]
+        try {
+          for (const name of names) {
+            const q = quoteIdent('postgres', name)
+            await execOk(`CREATE TABLE ${q} (id INT PRIMARY KEY)`)
+            const create = await env.db.showCreateTable(ns, name)
+            expect(create[0]).toMatch(/\n {2}PRIMARY KEY \("?id"?\)\n/)
+            await execOk(`DROP TABLE ${q}`)
+            await execOk(create.map((c) => `${c};`).join('\n'))
+            expect((await env.db.describeTable(ns, name)).primaryKey).toEqual(['id'])
+          }
+        } finally {
+          for (const name of names)
+            await exec(`DROP TABLE IF EXISTS ${quoteIdent('postgres', name)}`, { stopOnError: false })
+        }
+      }
+    )
+
+    it("keeps an index's comment through a dump and a restore (a materialized view's and a named primary key's too, on PostgreSQL)", async () => {
+      const t = `${scratch}_idxc`
+      const mv = `${t}_mv`
+      const comment = (name: string, on: string) => `COMMENT ON INDEX ${name} IS 'it''s ${on}'`
+      await execOk(
+        dialect === 'postgres'
+          ? `CREATE TABLE ${t} (id INT, a INT, CONSTRAINT ${t}_key PRIMARY KEY (id), CONSTRAINT ${t}_ukey UNIQUE (a));
+             CREATE INDEX ${t}_a ON ${t} (a);
+             ${comment(`${t}_a`, t)}; ${comment(`${t}_ukey`, t)}; ${comment(`${t}_key`, t)};
+             CREATE MATERIALIZED VIEW ${mv} AS SELECT id FROM ${t};
+             CREATE UNIQUE INDEX ${mv}_id ON ${mv} (id); ${comment(`${mv}_id`, mv)}`
+          : `CREATE TABLE ${t} (id INT PRIMARY KEY, a INT, UNIQUE KEY ${t}_ukey (a) COMMENT 'it''s ${t}',
+               KEY ${t}_a (a) COMMENT 'it''s ${t}')`
+      )
+      const commentOf = async (table: string, index: string) =>
+        (await env.db.describeTable(ns, table)).indexes.find((i) => i.name === index)?.comment
+      try {
+        const create = await env.db.showCreateTable(ns, t)
+        const views = dialect === 'postgres' ? await env.db.showCreateTable(ns, mv) : []
+        if (dialect === 'postgres') await execOk(`DROP MATERIALIZED VIEW ${mv}`)
+        await execOk(`DROP TABLE ${t}`)
+        await execOk([...create, ...views].map((c) => `${c};`).join('\n'))
+        expect(await commentOf(t, `${t}_a`)).toBe(`it's ${t}`)
+        // A constraint's own index is created by the constraint, and commented after it.
+        expect(await commentOf(t, `${t}_ukey`)).toBe(`it's ${t}`)
+        if (dialect === 'postgres') expect(await commentOf(mv, `${mv}_id`)).toBe(`it's ${mv}`)
+        // A primary key named by hand keeps its name, and so its comment (PostgreSQL; MySQL's is always PRIMARY).
+        if (dialect === 'postgres') expect(await commentOf(t, `${t}_key`)).toBe(`it's ${t}`)
+      } finally {
+        await exec(
+          dialect === 'postgres'
+            ? `DROP MATERIALIZED VIEW IF EXISTS ${mv}; DROP TABLE IF EXISTS ${t}`
+            : `DROP TABLE IF EXISTS ${t}`,
+          { stopOnError: false }
+        )
+      }
+    })
+
+    it.skipIf(dialect !== 'postgres')(
       'keeps CHECK / UNIQUE constraints, deferrable keys, collations, identity options and matview indexes (PostgreSQL)',
       async () => {
         const t = `${scratch}_cons`
@@ -73,6 +133,8 @@ export function describeDumpAndExport(env: ConformanceEnv): void {
            CREATE INDEX ${part}_d_idx ON ${part} (d);
            CREATE INDEX "${part} spaced" ON ${part} (d);
            CREATE INDEX ${part}_2024_id_idx ON ${part}_2024 (id);
+           COMMENT ON INDEX ${part}_2024_id_idx IS 'its own';
+           COMMENT ON INDEX ${part}_d_idx IS 'the parent''s';
            ALTER TABLE ${part}_2024 ADD CONSTRAINT ${part}_2024_chk CHECK (id > 0);
            ALTER TABLE ${part}_2024 ADD PRIMARY KEY (id, d)`
         )
@@ -111,6 +173,12 @@ export function describeDumpAndExport(env: ConformanceEnv): void {
           )
           expect(partitioned.join('\n')).not.toContain('ON ONLY')
           expect(partitioned).toContainEqual(`CREATE INDEX ${part}_2024_id_idx ON public.${part}_2024 USING btree (id)`)
+          // A partition's own index keeps its comment; the parent's is commented once, by its own name.
+          expect(partitioned).toContainEqual(`COMMENT ON INDEX "public"."${part}_2024_id_idx" IS 'its own'`)
+          expect(partitioned.filter((s) => s.startsWith('COMMENT ON INDEX'))).toEqual([
+            `COMMENT ON INDEX "public"."${part}_2024_id_idx" IS 'its own'`,
+            `COMMENT ON INDEX "public"."${part}_d_idx" IS 'the parent''s'`,
+          ])
           expect(partitioned).toContainEqual(
             `ALTER TABLE "public"."${part}_2024" ADD CONSTRAINT "${part}_2024_chk" CHECK ((id > 0))`
           )

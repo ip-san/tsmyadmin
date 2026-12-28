@@ -1,28 +1,42 @@
-import { useQueries, useQuery } from '@tanstack/react-query'
-import type { ExplainResult, PlanNode, RelationDef } from '@tsmyadmin/shared'
-import { diagramFor, overlayUpTo } from '@/components/schema-diagram/overlay.ts'
-import { SchemaDiagram } from '@/components/schema-diagram/SchemaDiagram.tsx'
-import { DiagramLegend, StepNarration } from '@/components/schema-diagram/StepNarration.tsx'
-import { useStepPlayer } from '@/components/schema-diagram/use-step-player.ts'
+import { useQuery } from '@tanstack/react-query'
+import { capabilities, type Dialect } from '@tsmyadmin/shared'
 import { Button } from '@/components/ui/Button.tsx'
 import { ErrorBox, Notice, Spinner } from '@/components/ui/Feedback.tsx'
 import { locale } from '@/config/locale-screens.ts'
-import { explainQuery, foreignKeysQuery, structureQuery } from '@/lib/queries.ts'
+import { isApiError } from '@/lib/api.ts'
+import { namedParameters } from '@/lib/logged-statement.ts'
+import { explainQuery, foreignKeysQuery } from '@/lib/queries.ts'
+import { useDialect } from '@/lib/session.ts'
+import { findParameters, positionalParameters } from '@/lib/sql-prepare.ts'
 import { useRowEstimates } from '@/lib/use-row-estimates.ts'
-import { AssumedIndex } from './AssumedIndex.tsx'
-import { IndexTrial } from './IndexTrial.tsx'
 import { MeasurePlan } from './MeasurePlan.tsx'
-import { PlanTour } from './PlanTour.tsx'
-import { forecastOf } from './plan-forecast.ts'
-import { indexCandidates } from './plan-index.ts'
-import { misestimate } from './plan-measure.ts'
-import { planReads, planSteps } from './plan-steps.ts'
-import { type AssumedCompare, useAssumedCompare } from './use-assumed-compare.ts'
-import { type AssumedPlan, useAssumedPlan } from './use-assumed-plan.ts'
-import { type IndexTrial as Trial, useIndexTrial } from './use-index-trial.ts'
+import { PlanStory } from './PlanStory.tsx'
+import { useMeasureRuns } from './plan-runs.ts'
+import { readRows, statsSigns } from './plan-stats.ts'
+import { isLimited } from './plan-tour.ts'
+import { StatsRefresh } from './StatsRefresh.tsx'
+import { useAssumedCompare } from './use-assumed-compare.ts'
+import { useAssumedPlan } from './use-assumed-plan.ts'
+import { useForecastStart } from './use-forecast-start.ts'
+import { useIndexTrial } from './use-index-trial.ts'
 import { useMeasuredPlan } from './use-measured-plan.ts'
+import { useStatsRefresh } from './use-stats-refresh.ts'
 
 const t = locale.plan
+
+/**
+ * The statement planned: as it is, or, with `:name` values not given, as the server's `$1`, `$2`… planned for any
+ * value (`generic`, where the server can); `missing` where it cannot be planned without them.
+ */
+export function plannedStatement(sql: string, dialect: Dialect): { sql: string; generic: boolean; missing: boolean } {
+  const forAny = capabilities(dialect).genericPlan
+  // The server's own `$1` written in the editor is a parameter too: named first, so the numbers do not collide.
+  const text = forAny ? namedParameters(sql) : sql
+  if (findParameters(text).length === 0) return { sql, generic: false, missing: false }
+  return forAny
+    ? { sql: positionalParameters(text), generic: true, missing: false }
+    : { sql, generic: false, missing: true }
+}
 
 /**
  * The plan of one statement, estimated on the server: the tree as the server gave it, and the tables it reads drawn
@@ -44,12 +58,33 @@ export function PlanView({
   scope: string
   onClose: () => void
 }) {
-  const plan = useQuery(explainQuery(db, schema, sql))
+  const statement = plannedStatement(sql, useDialect())
+  const plan = useQuery({
+    ...explainQuery(db, schema, statement.sql, statement.generic),
+    enabled: !statement.missing,
+  })
   const relations = useQuery(foreignKeysQuery(db, schema))
-  const measure = useMeasuredPlan(db, schema, sql)
-  const trial = useIndexTrial(db, schema, sql, scope)
+  const [runs, setRuns] = useMeasureRuns()
+  const measure = useMeasuredPlan(db, schema, sql, runs)
+  // Measured after as many times as before was (however the choice has changed since): the medians compare.
+  const trial = useIndexTrial(db, schema, sql, scope, measure.times.length > 0 ? measure.times.length : runs)
   const assumed = useAssumedPlan(db, schema, sql)
   const compared = useAssumedCompare(db, schema, sql)
+  // Statistics taken again: what was measured or assumed under the old ones is put away.
+  const stats = useStatsRefresh(db, schema, () => {
+    const had = measure.result !== null
+    measure.clear()
+    assumed.clear()
+    return { cleared: had, planAt: plan.dataUpdatedAt }
+  })
+  // Nothing is measured or tried while statistics are taken: what it measured would be under neither.
+  const analyzing = stats.flow.running
+  // Built from here or from trying it without building it, the index keeps what the server expected of it.
+  const build = useForecastStart(db, schema, sql, plan.data, assumed, compared, (c, f) => {
+    if (!analyzing) trial.start(c, f)
+  })
+  // The presentation says each table's size: it waits for the list, and goes on without it if it cannot be read.
+  const estimates = useRowEstimates(db, schema, stats.since)
   return (
     <section aria-label={t.title} className="space-y-3 rounded border border-line bg-surface p-3">
       <div className="flex items-center justify-between gap-2">
@@ -58,28 +93,60 @@ export function PlanView({
           {t.close}
         </Button>
       </div>
-      {plan.isPending || relations.isPending ? (
+      {statement.missing ? (
+        <Notice>{t.valuesNeeded}</Notice>
+      ) : plan.isPending || relations.isPending ? (
         <Spinner label={t.loading} />
       ) : plan.isError ? (
-        <ErrorBox error={plan.error} />
+        // A server before PostgreSQL 16 plans only with the values: said as such, not as a failure.
+        statement.generic && isApiError(plan.error, 'UNSUPPORTED') ? (
+          <Notice>{t.genericUnsupported}</Notice>
+        ) : statement.generic ? (
+          // Planned for any value, a parameter's type may not follow from the statement (`SELECT $1`): values mend it.
+          <div className="space-y-2">
+            <ErrorBox error={plan.error} />
+            <Notice>{t.genericFailed}</Notice>
+          </div>
+        ) : (
+          <ErrorBox error={plan.error} />
+        )
       ) : relations.isError ? (
         <ErrorBox error={relations.error} onRetry={() => void relations.refetch()} />
       ) : (
         <>
           {/* While an index is tried, the run before stays the one it is compared with: measured again there. */}
-          {trial.tried ? null : (
+          {/* Planned for any value, it cannot run: there are no values to run it with. */}
+          {trial.tried || statement.generic ? null : (
             <MeasurePlan
+              runs={runs}
+              onRuns={setRuns}
               // Measured, the run is what is shown: the plan with an index assumed is put away first.
               measure={{
                 ...measure,
-                run: () => {
+                run: async () => {
+                  if (analyzing) return
                   assumed.clear()
                   return measure.run()
                 },
               }}
             />
           )}
+          {/* Kept while an index is tried (its status stays), with nothing to take: the run compared with stays. */}
+          <StatsRefresh
+            stats={stats}
+            signs={
+              trial.tried
+                ? []
+                : statsSigns(plan.data.plan, isLimited(plan.data.plan), measure.result?.plan ?? null, estimates.rows)
+            }
+            rowsNow={(table) => readRows(plan.data.plan, table)}
+            // Read again after this refresh, not on any other read of the plan.
+            rereading={plan.dataUpdatedAt === stats.refreshed?.planAt}
+            busy={measure.step === 'running' || trial.tried !== null}
+          />
           <PlanStory
+            generic={statement.generic}
+            estimates={estimates}
             db={db}
             schema={schema}
             // The plan with an index assumed is shown for as long as it is asked for ("back to the plan as it is").
@@ -87,179 +154,12 @@ export function PlanView({
             estimate={plan.data}
             assumed={assumed}
             compared={compared}
+            build={build}
             relations={relations.data}
-            trial={measure.result ? { state: trial, before: measure.result } : null}
+            trial={measure.result ? { state: trial, before: measure.result, beforeTimes: measure.times } : null}
           />
         </>
       )}
     </section>
-  )
-}
-
-function PlanStory({
-  db,
-  schema,
-  result,
-  estimate,
-  assumed,
-  compared,
-  relations,
-  trial,
-}: {
-  db: string
-  schema?: string | undefined
-  result: ExplainResult
-  /** The plan estimated, as it is: what an index assumed is compared with. */
-  estimate: ExplainResult
-  assumed: AssumedPlan
-  compared: AssumedCompare
-  relations: readonly RelationDef[]
-  /** An index to try, offered once the statement was measured (the run before). */
-  trial: { state: Trial; before: ExplainResult } | null
-}) {
-  const reads = planReads(result.plan)
-  const tables = [...new Set(reads.map((r) => r.node.table))]
-  // PostgreSQL names an index but not its columns: the tables' structure has them.
-  const structures = useQueries({ queries: tables.map((table) => structureQuery({ db, schema, table })) })
-  // An index assumed is in no table's structure: its columns are the ones asked for.
-  const indexColumns = (table: string, index: string) =>
-    (assumed.candidate?.table === table && assumed.candidate.name === index ? assumed.candidate.columns : null) ??
-    structures[tables.indexOf(table)]?.data?.indexes.find((i) => i.name === index)?.columns ??
-    []
-  const steps = planSteps(reads, indexColumns)
-  // The plan shown has an index that is not there: said under it, and presented as an estimate beside the plan as is.
-  const assuming = assumed.candidate !== null && result === assumed.result ? assumed.candidate : null
-  // The presentation says each table's size: it waits for the list, and goes on without it if it cannot be read.
-  const estimates = useRowEstimates(db, schema)
-  const player = useStepPlayer(steps.length)
-  const extra = new Map<string, string[]>()
-  for (const c of steps.flatMap((s) => s.columns ?? [])) extra.set(c.table, [...(extra.get(c.table) ?? []), c.column])
-  const diagram = diagramFor(tables, relations, extra)
-  const current = reads[player.index]?.path
-  const shapeOf = (table: string) => {
-    const s = structures[tables.indexOf(table)]?.data
-    return s
-      ? { columns: s.columns.map((c) => c.name), indexes: s.indexes, unusable: s.unusableIndexes ?? [] }
-      : undefined
-  }
-  // Indexes a build left unusable on the tables read: each costs writes and blocks its name.
-  const leftovers = tables.flatMap((table) =>
-    (structures[tables.indexOf(table)]?.data?.unusableIndexes ?? []).map((name) => ({ table, name }))
-  )
-  return (
-    <div className="space-y-3">
-      <AssumedIndex
-        assumed={assumed}
-        compared={compared}
-        before={estimate}
-        candidates={indexCandidates(estimate.plan, shapeOf)}
-        // Built for real through the trial, once there is a run to compare with and nothing is tried yet.
-        onBuild={
-          trial && !trial.state.tried
-            ? (c) => {
-                // What was said of it without building it, set beside the run once it is built.
-                const said =
-                  assumed.result && assumed.candidate?.name === c.name
-                    ? forecastOf(estimate, assumed.result, c.name)
-                    : undefined
-                assumed.clear()
-                trial.state.start(c, said)
-              }
-            : undefined
-        }
-      />
-      {trial ? (
-        <IndexTrial
-          trial={trial.state}
-          before={trial.before}
-          candidates={indexCandidates(trial.before.plan, shapeOf)}
-          leftovers={leftovers}
-        />
-      ) : null}
-      {reads.length > 0 ? (
-        <PlanTour
-          plan={result.plan}
-          relations={relations}
-          indexColumns={indexColumns}
-          rows={estimates.rows}
-          measuredMs={result.measured ? result.measured.ms : undefined}
-          trial={
-            trial?.state.after && trial.state.tried && result === trial.state.after
-              ? { before: trial.before, index: trial.state.tried, forecast: trial.state.forecast ?? undefined }
-              : undefined
-          }
-          // Used or not as the panel above says it: by the server's own name for the index assumed.
-          assumed={
-            assuming
-              ? { before: estimate, index: assuming, used: result.assumed?.includes(assuming.name) ?? false }
-              : undefined
-          }
-          ready={structures.every((s) => !s.isPending) && !estimates.pending}
-        />
-      ) : null}
-      <div className="grid gap-3 lg:grid-cols-2">
-        <figure tabIndex={0} className="min-w-0 overflow-auto">
-          <figcaption className="mb-1 text-xs font-semibold text-ink-sub">{t.tree}</figcaption>
-          <ul className="font-mono text-xs">
-            <PlanTree node={result.plan} path="0" current={current} />
-          </ul>
-        </figure>
-        <div className="min-w-0 space-y-2">
-          {reads.length > 0 ? (
-            <>
-              <SchemaDiagram {...diagram} overlay={overlayUpTo(steps, player.index)} label={t.diagram} />
-              <DiagramLegend tones={['index', 'scan']} />
-            </>
-          ) : (
-            <Notice>{t.noReads}</Notice>
-          )}
-        </div>
-      </div>
-      {steps.length > 0 ? <StepNarration steps={steps} player={player} /> : null}
-      <p className="text-xs text-ink-sub">
-        {result.measured ? t.notesMeasured : assuming ? t.notesAssumed(assuming.name) : t.notes}
-      </p>
-      <details className="text-xs">
-        <summary className="cursor-pointer text-ink-sub">{t.raw}</summary>
-        {result.rawTruncated ? <p className="text-ink-sub">{t.rawTruncated}</p> : null}
-        <pre tabIndex={0} className="mt-1 max-h-80 overflow-auto rounded bg-surface-sub p-2 text-ink">
-          {result.raw}
-        </pre>
-      </details>
-    </div>
-  )
-}
-
-/** The tree as the server gave it; the node read at the current step is marked. */
-function PlanTree({ node, path, current }: { node: PlanNode; path: string; current: string | undefined }) {
-  const here = path === current
-  const ms = node.actual?.ms ?? null
-  // A step far off its estimate is marked in the tree too, where the eye goes first.
-  const off = misestimate(node)
-  const facts = [
-    node.table ? `${node.table}${node.alias ? ` ${node.alias}` : ''}` : null,
-    node.index ? `[${node.index}]` : null,
-    node.estRows === null ? null : t.rows(Math.round(node.estRows)),
-    node.actual ? t.actual(node.actual.rows, node.actual.loops, ms === null ? null : t.duration(ms)) : null,
-    off ? t.off(off.factor, off.more) : null,
-  ].filter(Boolean)
-  return (
-    <li className="ml-3 border-l border-line pl-2">
-      <span
-        aria-current={here ? 'step' : undefined}
-        className={`inline-block rounded px-1 ${here ? 'bg-row-hover font-semibold text-ink' : 'text-ink'}`}
-      >
-        {node.op}
-        {facts.length > 0 ? <span className="text-ink-sub"> — {facts.join(' · ')}</span> : null}
-      </span>
-      {node.detail ? <div className="break-all text-ink-sub">{node.detail}</div> : null}
-      {node.children.length > 0 ? (
-        <ul>
-          {node.children.map((c, i) => (
-            <PlanTree key={`${path}.${i}`} node={c} path={`${path}.${i}`} current={current} />
-          ))}
-        </ul>
-      ) : null}
-    </li>
   )
 }

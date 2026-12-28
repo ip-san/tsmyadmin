@@ -9,6 +9,7 @@ import {
   DeleteImpactSchema,
   DependencyReportSchema,
   ExplainResultSchema,
+  IndexCommentSchema,
   QueryBuilderResultSchema,
   RelationDefSchema,
   SEARCH_TERM_MAX,
@@ -291,6 +292,21 @@ describe('explain', () => {
     })
     const empty = await h.req('/api/databases/shop/explain', { method: 'POST', body: JSON.stringify({ sql: '' }) })
     expect(empty.status).toBe(400)
+  })
+
+  it('asks for a plan for any value where the statement says its values are not given', async () => {
+    const h = harness()
+    stores.push(h.store)
+    await h.login()
+    const explain = (body: object) =>
+      h.req('/api/databases/shop/explain', { method: 'POST', body: JSON.stringify(body) })
+    expect((await explain({ sql: 'SELECT * FROM users WHERE id = $1', generic: true })).status).toBe(200)
+    expect(h.adapter.calls.at(-1)?.args).toEqual([
+      { database: 'shop' },
+      'SELECT * FROM users WHERE id = $1',
+      { generic: true },
+    ])
+    expect((await explain({ sql: 'SELECT 1', generic: 'yes' })).status).toBe(400)
   })
 
   it('measures a plan by running it, within the time asked for or 30 seconds, never past 5 minutes', async () => {
@@ -609,6 +625,19 @@ describe('sql & ddl', () => {
     RelationDefSchema.array().parse(await res.json())
     expect(h.adapter.calls.at(-1)).toMatchObject({
       method: 'listForeignKeys',
+      args: [{ database: 'shop', schema: 'app' }],
+    })
+  })
+
+  it('lists the indexes of a database that have a comment, for the indexes tried from a plan', async () => {
+    const h = harness()
+    stores.push(h.store)
+    await h.login()
+    const res = await h.req('/api/databases/shop/index-comments?schema=app')
+    expect(res.status).toBe(200)
+    IndexCommentSchema.array().parse(await res.json())
+    expect(h.adapter.calls.at(-1)).toMatchObject({
+      method: 'listIndexComments',
       args: [{ database: 'shop', schema: 'app' }],
     })
   })

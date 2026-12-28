@@ -1,4 +1,4 @@
-<!-- translated-from: docs/operations.md sha256:65da157ed00b73de28f2de6f4fe12c116c5b5acab7a91c66faaef57791204d2b -->
+<!-- translated-from: docs/operations.md sha256:ddd69457360196f893ed9e86a729a23fbfd7676bd9e945c0045da5014be61b6b -->
 
 # Operations guide
 
@@ -83,6 +83,8 @@ Every response carries an `X-Request-Id`. When a user reports a problem, look th
 | `UNAUTHENTICATED` | 401 | There is no session, or it expired. The screen returns to the login page by itself |
 | `AUTH_FAILED` | 401 | The database credentials are wrong. No detail is returned, so the target's egress address is not disclosed |
 | `CONNECTION_FAILED` | 502 | The target database cannot be reached. See *When the target database restarts or fails* below |
+| `DB_TLS_REQUIRED` | 502 | A MySQL login without TLS, where asking for the public key is not allowed. Set `TSMYADMIN_DB_TLS_HOSTS` (*TLS to the databases* in `docs/en/deployment.md`) |
+| `DB_TLS_FAILED` | 502 | The database has no TLS, or its certificate cannot be verified. The cause is in the log, as `reason` on `login.failed` |
 | `HOST_NOT_ALLOWED` | 403 | The target is not in `TSMYADMIN_ALLOWED_HOSTS` |
 | `INSECURE_TRANSPORT` | 400 | As above: a `Secure` cookie was about to be issued over plain HTTP |
 | `RATE_LIMITED` | 429 | The sign-in rate limit. Retry after `Retry-After` seconds |

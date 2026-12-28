@@ -3,6 +3,15 @@ import type { Widen } from './ja.ts'
 
 /** A planner cost, as the server's own units: whole above 10, one decimal below. */
 const costSaid = (c: number) => c.toLocaleString('ja-JP', { maximumFractionDigits: c >= 10 ? 0 : 1 })
+/** How many candidates were estimated each alone, and how many all together (0: not). */
+const compareHow = (alone: number, together: number) =>
+  alone > 0 && together > 0
+    ? alone === together
+      ? `${alone} 個を 1 つずつと全部一緒に`
+      : `${alone} 個を 1 つずつと、${together} 個を全部一緒に`
+    : together > 0
+      ? `${together} 個を全部一緒に`
+      : `${alone} 個を 1 つずつ`
 
 /**
  * The Japanese strings of the screens behind the login, the part of `ja` that first paint does not need. Loaded with
@@ -327,19 +336,54 @@ export const jaScreens = {
     noReads: 'この計画には、テーブルを読む段がありません（表を使わない文か、サーバーが計画の段階で答えを出しました）',
     notes:
       '推定です（文は実行していません）。テーブルが小さいと、インデックスがあっても全件を読む計画になることがあります',
+    notesGeneric:
+      '値を決めずに立てた計画です（PostgreSQL の GENERIC_PLAN。文は実行していません）。実際の値によっては、別の計画になることがあります。実際に実行して測るには、「実行のオプション」で値を入れてから、もう一度「図で見る」を押してください',
+    genericFailed:
+      '値を決めずに計画を立てられませんでした（パラメーターの型が文から決まらないときなど）。「実行のオプション」で値を入れてから「図で見る」を押してください',
+    valuesNeeded:
+      'この文には値の入っていないパラメーター（:p1 など）があります。「実行のオプション」で値を入れてから「図で見る」を押してください（値を決めずに計画を立てられるのは、PostgreSQL 16 以降です）',
+    genericUnsupported:
+      'このサーバーは、値を決めずに計画を立てられません（PostgreSQL 16 以降でできます）。「実行のオプション」で値を入れてから「図で見る」を押してください',
     raw: 'サーバーが返した計画（JSON）',
     rawTruncated: '長いので途中で切っています',
     measure: '実際に実行して測る',
     measureHint: 'この文を実際に実行して、段ごとの実際の行数と時間を測ります（読むだけの文に限ります）',
     measureGroup: '実行して測る前の確認',
-    measureConfirm: (seconds: number) =>
-      `この文を実際に実行して測ります。読むだけの文（SELECT・TABLE・VALUES）に限り、読み取り専用のトランザクションで実行して、最後に取り消します。ただし文が読む行は本当に読むので、大きなテーブルではサーバーに負荷がかかります（${seconds} 秒で止めます。実行中は「やめる」で止められます）。本番のサーバーでは、時間帯に気をつけてください`,
+    statsGroup: '統計の取り直し',
+    statsIntro:
+      'サーバーは、テーブルの統計（行数や値の散らばり）から行数を見込んで、読み方を選びます。統計が古いと見込みを誤り、遅い読み方を選ぶことがあります。取り直すと、計画が変わることがあります（条件の列どうしの値が連動しているときは、取り直しても見込みが合わないことがあります。MySQL でパーティションを絞って読むときは、統計が新しくても計画とテーブル一覧の行数が違って見えます）',
+    statsList: (table: string, plan: number, list: number) =>
+      `${table}: 計画の見込みは ${plan.toLocaleString('ja-JP')} 行、テーブル一覧の見込みは約 ${list.toLocaleString('ja-JP')} 行で、2 倍以上違います`,
+    statsMeasured: (table: string, expected: number, actual: number) =>
+      `${table}: 見込み ${expected.toLocaleString('ja-JP')} 行に対して、実際は ${actual.toLocaleString('ja-JP')} 行でした`,
+    statsTaken: (table: string) => `${table}: 統計を取り直しました`,
+    statsRefresh: (table: string) => `${table} の統計を取り直す`,
+    statsHint:
+      'テーブルの統計を取り直します（データは変えません）。大きなテーブルでは、読むのに時間がかかることがあります。終わると、計画を読み直します',
+    statsRereading: (table: string) => `${table} の統計を取り直しました。計画を読み直しています`,
+    statsDone: (table: string, before: number | null, after: number | null, cleared: boolean) =>
+      `${table} の統計を取り直しました。${
+        before !== null && after !== null
+          ? `計画の ${table} の見込みは ${before.toLocaleString('ja-JP')} 行 → ${after.toLocaleString('ja-JP')} 行です`
+          : after === null
+            ? `計画は ${table} を読む段がなくなりました`
+            : `計画の ${table} の見込みは ${after.toLocaleString('ja-JP')} 行です`
+      }${cleared ? '。測った結果は取り直す前の統計によるものなので、消しました。もう一度測ると、今の統計の計画を測れます' : ''}`,
+    measureConfirm: (seconds: number, runs: number) =>
+      `この文を実際に${runs > 1 ? ` ${runs} 回続けて` : ''}実行して測ります。読むだけの文（SELECT・TABLE・VALUES）に限り、読み取り専用のトランザクションで実行して、最後に取り消します。ただし文が読む行は本当に読むので、大きなテーブルではサーバーに負荷がかかります（1 回ごとに ${seconds} 秒で止めます。実行中は「やめる」で止められます）。本番のサーバーでは、時間帯に気をつけてください`,
     measureRun: '実行して測る',
     measureCancel: 'やめる',
     measureStopping: '測るのを止めています…',
     measureStopped: '測るのを止めました（前に測った結果があれば、そのまま出しています）',
     measuring: '実行して測っています…',
+    measuringOf: (at: number, of: number) => `実行して測っています（${of} 回中 ${at} 回目）…`,
     measured: (time: string | null) => `実際に実行して測った計画を出しています${time ? `（実行 ${time}）` : ''}`,
+    measuredRuns: (count: number, median: string, min: string, max: string) =>
+      `実際に実行して測った計画を出しています（${count} 回の中央値 ${median}。最短 ${min}・最長 ${max}。木は最後の 1 回）`,
+    measureRuns: '測る回数',
+    measureRunsHint:
+      '前と後を何回か測ると、1 回目だけ読み込みで遅い・ほかの負荷で 1 回だけ遅い、といった揺れに左右されず、中央値で比べられます（そのぶんサーバーで何回も実行します）',
+    runsOption: (n: number) => `${n} 回`,
     duration: (ms: number) =>
       ms < 1
         ? '1 ミリ秒未満'
@@ -371,6 +415,8 @@ export const jaScreens = {
     trialOnline: '書き込みを止めずに作る',
     trialOnlineNote:
       '作るあいだも、テーブルへの書き込みを止めません（そのぶん時間がかかります）。本番に近いサーバーで試すときは、付けたままにしてください',
+    trialBefore: (table: string, name: string) =>
+      `${table} の ${name} は、前に実行計画で試したインデックスです（ほかのブラウザで作ったものも含みます）。使わないなら消してください`,
     trialLeftover: (table: string, name: string) =>
       `${table} の ${name} は、作る途中で止まり、使えないまま残っています。読み出しには使われず、書き込みのたびに手間だけかかります`,
     trialUndoHint: '試したインデックスを消します。計画は試す前に戻ります',
@@ -407,6 +453,9 @@ export const jaScreens = {
     compareColIndexes: 'あるものとしたインデックス',
     compareColCost: '見込みのコスト',
     compareColUsed: 'サーバーが使う見込みか',
+    compareColNext: 'この候補で',
+    compareShow: (name: string) => `${name} があるものとした計画を見る`,
+    compareBuild: (name: string) => `${name} を本当に作って測る`,
     compareNone: 'なし（いまの計画）',
     compareOne: (name: string, table: string, columns: readonly string[]) =>
       `${name}（${table} の ${columns.join(', ')}）`,
@@ -427,10 +476,20 @@ export const jaScreens = {
     triedItem: (table: string, name: string, columns: readonly string[]) =>
       `${table} の ${name}（${columns.join(', ')}）`,
     triedDropHint: '「インデックスを試す」で作ったインデックスを消します',
+    trialForecasting: '作る前に、作らずに試した見込みをサーバーに尋ねています…',
     trialMeasuring: 'インデックスを作りました。同じ文をもう一度実行して測っています…',
+    trialMeasuringOf: (at: number, of: number) =>
+      `インデックスを作りました。同じ文をもう一度実行して測っています（${of} 回中 ${at} 回目）…`,
     trialDone: (name: string) => `${name} を作って測り直しました`,
-    trialTotal: (before: string | null, after: string | null, factor: number | null) =>
-      `実行の時間: 前 ${before ?? '不明'} → 後 ${after ?? '不明'}${factor === null ? '' : factor >= 1.1 ? `（1 回ずつの計測で、約 ${factor < 10 ? factor.toFixed(1) : Math.round(factor).toLocaleString('ja-JP')} 倍速い）` : factor <= 1 / 1.1 ? `（1 回ずつの計測で、約 ${(1 / factor).toFixed(1)} 倍遅い）` : '（1 回ずつの計測で、ほぼ同じ）'}`,
+    trialTotal: (
+      before: string | null,
+      after: string | null,
+      factor: number | null,
+      runs: readonly [number, number] = [1, 1]
+    ) => {
+      const how = runs[0] === 1 && runs[1] === 1 ? '1 回ずつの計測で' : `前 ${runs[0]} 回・後 ${runs[1]} 回の中央値で`
+      return `実行の時間: 前 ${before ?? '不明'} → 後 ${after ?? '不明'}${factor === null ? '' : factor >= 1.1 ? `（${how}、約 ${factor < 10 ? factor.toFixed(1) : Math.round(factor).toLocaleString('ja-JP')} 倍速い）` : factor <= 1 / 1.1 ? `（${how}、約 ${(1 / factor).toFixed(1)} 倍遅い）` : `（${how}、ほぼ同じ）`}`
+    },
     trialRead: (index: string | null, rows: number | null, time: string | null) =>
       `${index ? `インデックス ${index} で` : '全件'}${rows === null ? '' : ` ${Math.round(rows).toLocaleString('ja-JP')} 行`}${time ? ` · ${time}` : ''}`,
     forecastSaid: (costBefore: number | null, costAfter: number | null, used: boolean) =>
@@ -460,6 +519,7 @@ export const jaScreens = {
       measured: '見込みと実際',
       trial: 'インデックスを足す前と後',
       assumed: 'インデックスがあるものとした見込み',
+      compare: '候補をまとめて比べた見込み',
     },
     open: 'プレゼンで見る',
     openHint:
@@ -481,7 +541,7 @@ export const jaScreens = {
     measuredSummary: (off: number, ratio: number, heaviest: string | null, percent: number | null) =>
       `見込みと実際の行数が ${ratio} 倍以上違った段は${off === 0 ? 'ありません' : ` ${off.toLocaleString('ja-JP')} つです`}。${heaviest ? `テーブルを読む段で、いちばん時間がかかったのは ${heaviest} です${percent === null ? '' : `（実行の約 ${percent}%）`}` : ''}`,
     staleStats: (table: string, plan: number, list: number) =>
-      `${table} の全件を読む行数が、計画の推定（${plan.toLocaleString('ja-JP')} 行）とテーブル一覧の推定（約 ${list.toLocaleString('ja-JP')} 行）で 2 倍以上違います。どちらかの統計が古いのかもしれません。ANALYZE（MySQL は ANALYZE TABLE）で取り直すと、計画が変わることがあります（MySQL でパーティションを絞って読むときも、違って見えます）`,
+      `${table} の全件を読む行数が、計画の推定（${plan.toLocaleString('ja-JP')} 行）とテーブル一覧の推定（約 ${list.toLocaleString('ja-JP')} 行）で 2 倍以上違います。どちらかの統計が古いのかもしれません。ANALYZE（MySQL は ANALYZE TABLE。実行計画の「統計を取り直す」からもできます）で取り直すと、計画が変わることがあります（MySQL でパーティションを絞って読むときも、違って見えます）`,
     tones: {
       index: 'インデックスで絞って読むテーブル',
       scan: '全件を読むテーブル（インデックスの端から端までを含む）',
@@ -555,12 +615,28 @@ export const jaScreens = {
     trialTimeTitle: '実行の時間を比べる',
     trialNotRead: '読まなくなりました',
     trialForecastTitle: '作る前の見込みと比べる',
+    trialHonestRuns: (before: number, after: number) =>
+      `前は ${before} 回、後は ${after} 回測った中央値で比べています。1 回目は行をディスクから読むので遅いことがあり、中央値はその揺れに左右されにくくなります。木と段ごとの時間は、それぞれ最後の 1 回です。どちらかが 1 ミリ秒未満のときは、何倍とは言いません`,
     trialHonest:
       '前も後も 1 回ずつの計測です。後の実行は、前の実行で読んだ行がキャッシュに載っていて、速く見えることがあります。どちらかが 1 ミリ秒未満のときは、何倍とは言いません',
     trialWriteCost:
       'インデックスは、行を足す・変える・消すたびに更新されます。読むのが速くなる代わりに、書き込みは少し遅くなり、場所も取ります。よく実行する文に役立つなら残します',
     assumedIntro: (name: string) =>
       `インデックス ${name} があるものとして、サーバーが立て直した計画（見込み）です。インデックスは作っておらず、文も実行していません。最後の章で、元の計画と比べます`,
+    compareIntro: (alone: number, together: number) =>
+      `「候補をまとめて比べた見込み」の章で、インデックスの候補 ${compareHow(alone, together)}、あるものとして見積もらせた結果を並べます（作ってはいません）`,
+    compareOpenTitle: '候補をまとめて比べる（見込み）',
+    compareOpen: (alone: number, together: number, cost: number | null) =>
+      `インデックスの候補 ${compareHow(alone, together)}、あるものとしてサーバーに見積もらせました。何も作らず、文も実行していません。${cost === null ? '' : `いまの計画の見込みのコストは ${costSaid(cost)} です。`}印を付けたカラムが、候補のカラムです`,
+    compareOneTitle: (name: string) => `${name} だけがあるとき`,
+    compareOne: (table: string, was: string | null, now: string | null, used: boolean) =>
+      `${table} の読み方の見込み: ${was ?? '—'} → ${now ?? '読まない'}。${used ? 'サーバーはこのインデックスで読む見込みです' : 'サーバーはこのインデックスを使わない見込みです'}`,
+    compareAllTitle: '候補すべてを同時に',
+    compareAll: (used: readonly string[], unused: readonly string[]) =>
+      `候補を全部作ったときの見込みです。${used.length > 0 ? `使う見込み: ${used.join(', ')}。` : 'どの候補も使わない見込みです。'}${unused.length > 0 && used.length > 0 ? `使わない見込み: ${unused.join(', ')}。` : ''}`,
+    compareUnusedHint: (names: readonly string[]) =>
+      `${names.join(', ')} は、全部一緒にあっても使わない見込みです。作っても書き込みを遅くするだけなので、作らないことを考えてください`,
+    compareFailedNote: (names: readonly string[]) => `見積もれなかった候補: ${names.join(', ')}`,
     assumedBeforeTitle: 'いまの計画（見込み）',
     assumedBefore: (table: string, read: string | null, name: string, columns: readonly string[]) =>
       `${read ? `いまの ${table} の読み方の見込み: ${read}。` : ''}${table} に、インデックス ${name}（${columns.join(', ')}）があるものとして、サーバーに計画を立て直させました（作ってはいません）。印を付けたカラムが、インデックスのカラムです`,
@@ -796,6 +872,9 @@ export const jaScreens = {
     onDelete: 'ON DELETE',
     noIndexes: 'インデックスはありません',
     unusableIndexes: '使えないインデックス',
+    triedIndex: '実行計画で試した',
+    triedIndexNote:
+      '実行計画の「インデックスを試す」で作ったインデックスです（インデックスのコメントで見分けています）。使わないなら消してください。インデックスは書き込みのたびに更新されます',
     unusableIndexesNote:
       'インデックスを作る途中で失敗して、残ったものです。読み出しには使われず、書き込みのたびに手間だけかかります。消してから作り直してください',
     noForeignKeys: '外部キーはありません',
@@ -1261,7 +1340,19 @@ export const jaScreens = {
     stopUnclear:
       '止めたかどうかの答えが、サーバーから返りませんでした。最後まで実行したか、途中で止まったかは分かりません。構造を読み直したので、確かめてください',
     stopped:
-      '実行を止めました。止めたときに実行中だった文は取り消され、それより前の文は実行済みのまま、あとの文は実行していません。PostgreSQL で書き込みを止めずにインデックスを作る途中だったときは、使えないインデックスが残ることがあります（テーブルの「構造」の「使えないインデックス」から消せます）',
+      '実行を止めました。止めたときに実行中だった文は取り消され、それより前の文は実行済みのまま、あとの文は実行していません。PostgreSQL で書き込みを止めずにインデックスを作る途中だったときは、使えないインデックスが残ることがあります（もう一度「実行する」を押すと、それを先に消す SQL を示します）',
+    rerunStopped:
+      'このまま「実行する」を押すと、今のサーバーで SQL を作り直し、止める前に実行済みだった文も含めて、最初から全部を実行し直します（実行済みの文は失敗するか、同じ変更をもう一度します。SQL が変わるときは、実行せずに新しい SQL を示します）。構造を確かめてから、残りの文だけを SQL タブで実行してください',
+    rerunAll:
+      'このまま「実行する」を押すと、今のサーバーで SQL を作り直し、止める前に実行済みだった文も含めて、最初から全部を実行し直します（実行済みの文は失敗するか、同じ変更をもう一度します。SQL が変わるときは、実行せずに新しい SQL を示します）',
+    restIntro: (n: number) =>
+      `サーバーの結果では、まだ実行していない文は次の ${n} 文です（止まった文と、一緒に取り消されたトランザクションを含みます）。構造を確かめてから、これだけを実行できます`,
+    restSql: 'まだ実行していない文',
+    runRest: '残りの文だけ実行する',
+    rerunUnclear:
+      'このまま「実行する」を押すと、今のサーバーで SQL を作り直し、最初から全部を実行し直します（SQL が変わるときは、実行せずに新しい SQL を示します）。最後まで実行済みだったときは、失敗するか、同じ変更をもう一度します。先に構造を確かめてください',
+    revised:
+      'サーバーの今の状態に合わせて、SQL を作り直しました（途中で止まって残った使えないインデックスを、先に消すなど）。確かめてから「実行する」を押してください',
     rolledBack: '先行して成功した文も取り消しました（何も反映されていません）',
     serverNotice: 'サーバーからの通知',
     columnName: 'カラム名',
@@ -2059,9 +2150,19 @@ export const jaScreens = {
   },
   diagnostics: {
     empty: '記録はまだありません。',
+    plan: '実行計画を見る',
+    planLabel: (table: string, n: number) => `${table}: ${n} 行目の文の実行計画を見る`,
+    planHint: '記録された文を、そのデータベースの SQL タブに入れて、実行計画を図で見ます（文は実行しません）',
+    fillValues:
+      '値は記録されていないので、$1 などを :p1 などにしてあります。「実行のオプション」で値を入れてから「図で見る」を押してください',
+    planForAny:
+      '値は記録されていないので、$1 などを :p1 などにしてあります。PostgreSQL 16 以降は、値を決めずに計画を立てて図にします。15 以前のときと、実際に実行して測るときは、「実行のオプション」で値を入れてください',
+    othersHidden:
+      '「<insufficient privilege>」の行は、ほかのユーザーが実行した文です（時間は数えますが、本文は読めません）。本文を見るには、このアカウントに pg_read_all_stats ロールを付けてください（GRANT pg_read_all_stats TO <ユーザー>）。',
     columns: {
       time: '時刻',
       statement: '文',
+      database: 'データベース',
       runs: '回数',
       totalSeconds: '合計（秒）',
       maxSeconds: '最大（秒）',
@@ -2102,12 +2203,14 @@ export const jaScreens = {
       },
       statements: {
         ok: '',
-        disabled: '',
+        disabled:
+          'performance_schema か、その文の集計（setup_consumers の statements_digest）が無効です。MySQL 8 は、有効にすると負荷の高い文をここで見られます（既定で有効）。MariaDB は文の例を残さないので、スロークエリログを使ってください。',
         notTable: '',
-        denied: 'pg_stat_statements を読む権限がありません。',
+        denied: '負荷の高い文を読む権限がありません（PostgreSQL は pg_stat_statements、MySQL は performance_schema）。',
         noExtension:
           '拡張 pg_stat_statements が使えません。shared_preload_libraries に加えて再起動し、CREATE EXTENSION pg_stat_statements を実行すると、負荷の高い文をここで見られます。',
-        unsupported: 'この機能は PostgreSQL のものです。',
+        unsupported:
+          'このサーバーは、実行された文の例（performance_schema の QUERY_SAMPLE_TEXT）を残しません（MySQL 8.0 以降で使えます。MariaDB は、スロークエリログを使ってください）。',
       },
       engineStatus: {
         ok: '',
@@ -2136,6 +2239,8 @@ export const jaScreens = {
       },
       every: '読み取り間隔',
       waiting: 'まだ実行された文はありません。アプリを動かすと、ここに流れます。',
+      othersHidden:
+        'ほかのユーザーが実行した文は、本文が読めないので流しません（アプリが別のユーザーで接続しているなら、ここには何も流れません）。見るには、このアカウントに pg_read_all_stats ロールを付けてください（GRANT pg_read_all_stats TO <ユーザー>）。',
       turnOn: '一般ログを有効にする…',
       turnOff: '一般ログを無効にする…',
       onHint:
@@ -2147,7 +2252,7 @@ export const jaScreens = {
     logsTitle: '記録された文',
     slowLog: 'スロークエリログ',
     generalLog: '一般ログ',
-    statements: '負荷の高い文（pg_stat_statements）',
+    statements: { mysql: '負荷の高い文（performance_schema）', postgres: '負荷の高い文（pg_stat_statements）' },
     innodb: 'InnoDB の状態',
     events: 'イベント',
     showEvents: 'イベントを見る',
@@ -2402,6 +2507,9 @@ export const jaScreens = {
       'これは tsmyadmin 自身の接続です。終了すると進行中の操作が失敗することがあります（接続は自動的に張り直されます）。',
     selfConnection: 'このツール',
     selfConnectionHint: 'tsmyadmin 自身の接続（自分のセッションを含む）',
+    queryHidden: '（読めません）',
+    processesHidden:
+      'ほかのユーザーの接続は、状態・接続元・実行中の文が読めません（「（読めません）」の行）。見るには、このアカウントに pg_read_all_stats ロールを付けてください（GRANT pg_read_all_stats TO <ユーザー>）。',
     cancelQuery: '実行中のクエリを中断',
     cancelQueryHint: '実行中の文だけを止めます。接続・トランザクション・一時テーブルはそのまま残ります。',
     cancelled: (id: string) => `プロセス ${id} の実行中のクエリを中断しました`,
@@ -2416,6 +2524,8 @@ export const jaScreens = {
     lockWaitsHint:
       'ほかの接続のトランザクションが持っているロックを待っている接続です。ブロックしている側を強制終了すると、そのトランザクションはロールバックされます。',
     lockWaitsNone: 'ロック待ちはありません',
+    lockWaitsHidden:
+      'ほかのユーザーの接続は、文と状態（トランザクションを開いたまま止まっているか、開いてからの秒数）が読めません。見るには、このアカウントに pg_read_all_stats ロールを付けてください（GRANT pg_read_all_stats TO <ユーザー>）。',
     lockWaitsDenied:
       'このアカウントにはロックの情報を読む権限がありません（MySQL / MariaDB は PROCESS 権限と performance_schema の参照権限が要ります）。',
     lockWaitsUnsupported: 'このサーバーではロック待ちを読めません（performance_schema が無効など）。',

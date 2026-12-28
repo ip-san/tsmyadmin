@@ -18,6 +18,10 @@ interface Env {
   REDIS_URL?: string
   TSMYADMIN_ALLOWED_HOSTS: string
   TSMYADMIN_SERVERS?: string
+  TSMYADMIN_DB_TLS_HOSTS?: string
+  /** The PEM text itself: a container here has no file to point at. */
+  TSMYADMIN_DB_TLS_CA?: string
+  TSMYADMIN_MYSQL_KEY_RETRIEVAL?: string
   TSMYADMIN: DurableObjectNamespace<TsmyadminContainer>
 }
 
@@ -55,6 +59,11 @@ export class TsmyadminContainer extends Container<Env> {
       ...(env.REDIS_URL ? { REDIS_URL: env.REDIS_URL } : {}),
       TSMYADMIN_ALLOWED_HOSTS: env.TSMYADMIN_ALLOWED_HOSTS,
       ...(env.TSMYADMIN_SERVERS ? { TSMYADMIN_SERVERS: env.TSMYADMIN_SERVERS } : {}),
+      ...(env.TSMYADMIN_DB_TLS_HOSTS ? { TSMYADMIN_DB_TLS_HOSTS: env.TSMYADMIN_DB_TLS_HOSTS } : {}),
+      ...(env.TSMYADMIN_DB_TLS_CA ? { TSMYADMIN_DB_TLS_CA: env.TSMYADMIN_DB_TLS_CA } : {}),
+      ...(env.TSMYADMIN_MYSQL_KEY_RETRIEVAL
+        ? { TSMYADMIN_MYSQL_KEY_RETRIEVAL: env.TSMYADMIN_MYSQL_KEY_RETRIEVAL }
+        : {}),
     }
   }
 }

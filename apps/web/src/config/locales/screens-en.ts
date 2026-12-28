@@ -3,6 +3,11 @@ import type { ScreensLocale } from './screens-ja.ts'
 
 /** A planner cost, as the server's own units: whole above 10, one decimal below. */
 const costSaid = (c: number) => c.toLocaleString('en-US', { maximumFractionDigits: c >= 10 ? 0 : 1 })
+/** How many candidates were estimated each alone, and how many all together (0: not). */
+const compareHow = (alone: number, together: number) =>
+  alone === 0
+    ? `all ${together} candidate indexes assumed together`
+    : `${alone === 1 ? 'the candidate index' : `each of the ${alone} candidate indexes`} assumed alone${together === 0 ? '' : alone === together ? ', and all of them together' : `, and ${together} of them assumed together`}`
 
 /** `1 row` / `2 rows` — English needs the singular that Japanese does not have. */
 const plural = (n: number, one: string, many: string) => `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`
@@ -328,19 +333,54 @@ export const enScreens = {
     noReads: 'No step of this plan reads a table (the statement uses none, or the server answered it while planning)',
     notes:
       'Estimated: the statement is not run. With a small table, the plan may read every row even where an index exists',
+    notesGeneric:
+      "Planned for any value (PostgreSQL's GENERIC_PLAN; the statement is not run). The values it runs with may make another plan. To run and measure it, give the values under Run options and press Show as diagram again",
+    genericFailed:
+      "Could not plan it for any value (a parameter's type may not follow from the statement). Give the values under Run options, then press Show as diagram",
+    valuesNeeded:
+      'This statement has parameters with no value (:p1 and the like). Give them under Run options, then press Show as diagram (a plan for any value takes PostgreSQL 16 or later)',
+    genericUnsupported:
+      'This server cannot plan a statement without its values (PostgreSQL 16 and later can). Give them under Run options, then press Show as diagram',
     raw: 'The plan as the server gave it (JSON)',
     rawTruncated: 'Cut short: it is long',
     measure: 'Run and measure',
     measureHint: "Run this statement for real and measure each step's rows and time (a statement that only reads)",
+    statsGroup: 'Taking statistics again',
+    statsIntro:
+      "The server expects how many rows a step gives from the table's statistics (its rows, how its values spread), and picks how to read by them. Old statistics lead it astray, to a slow way of reading at times. Taken again, the plan may change (where the columns of a condition go together, the expectation may stay off even then; on MySQL, reading only some partitions makes the plan and the table list differ however new the statistics)",
+    statsList: (table: string, plan: number, list: number) =>
+      `${table}: the plan expects ${plan.toLocaleString('en-US')} rows, the table list about ${list.toLocaleString('en-US')}: two times apart or more`,
+    statsMeasured: (table: string, expected: number, actual: number) =>
+      `${table}: ${expected.toLocaleString('en-US')} rows expected, ${actual.toLocaleString('en-US')} read`,
+    statsTaken: (table: string) => `${table}: statistics taken again`,
+    statsRefresh: (table: string) => `Take the statistics of ${table} again`,
+    statsHint:
+      "Takes the table's statistics again (the data is not changed). On a large table, reading it may take a while. Done, the plan is read again",
+    statsRereading: (table: string) => `The statistics of ${table} were taken again. Reading the plan again`,
+    statsDone: (table: string, before: number | null, after: number | null, cleared: boolean) =>
+      `The statistics of ${table} were taken again. ${
+        before !== null && after !== null
+          ? `The plan expects ${before.toLocaleString('en-US')} → ${after.toLocaleString('en-US')} rows of ${table}`
+          : after === null
+            ? `The plan no longer reads ${table}`
+            : `The plan expects ${after.toLocaleString('en-US')} rows of ${table}`
+      }${cleared ? '. The run measured was under the old statistics, so it was put away: measure again to measure the plan under these' : ''}`,
     measureGroup: 'Before running to measure',
-    measureConfirm: (seconds: number) =>
-      `This runs the statement to measure it. Only a statement that reads (SELECT, TABLE, VALUES) is run, in a read-only transaction rolled back at the end. Still, the rows it reads are really read, so a large table loads the server (it is stopped after ${seconds} seconds, or by Cancel while it runs). On a production server, mind the time of day`,
+    measureConfirm: (seconds: number, runs: number) =>
+      `This runs the statement${runs > 1 ? ` ${runs} times in a row` : ''} to measure it. Only a statement that reads (SELECT, TABLE, VALUES) is run, in a read-only transaction rolled back at the end. Still, the rows it reads are really read, so a large table loads the server (each run is stopped after ${seconds} seconds, or by Cancel while it runs). On a production server, mind the time of day`,
     measureRun: 'Run to measure',
     measureCancel: 'Cancel',
     measureStopping: 'Stopping the run…',
     measureStopped: 'The run was stopped (a plan measured before, if any, is still shown)',
     measuring: 'Running to measure…',
+    measuringOf: (at: number, of: number) => `Running to measure (run ${at} of ${of})…`,
     measured: (time: string | null) => `Showing the plan measured by running it${time ? ` (ran in ${time})` : ''}`,
+    measuredRuns: (count: number, median: string, min: string, max: string) =>
+      `Showing the plan measured by running it (median of ${count} runs ${median}; fastest ${min}, slowest ${max}; the tree is the last run)`,
+    measureRuns: 'Runs to measure',
+    measureRunsHint:
+      'Measured a few times, before and after are compared by their medians, not swayed by a first run that reads from disk or one run slowed by other load (the statement runs that many times on the server)',
+    runsOption: (n: number) => `${n} ${n === 1 ? 'run' : 'runs'}`,
     duration: (ms: number) =>
       ms < 1
         ? 'under 1 ms'
@@ -374,6 +414,8 @@ export const enScreens = {
     trialOnline: 'Build without stopping writes',
     trialOnlineNote:
       'Writes to the table go on while the index is made (which takes longer). Keep it on when trying on a server close to production',
+    trialBefore: (table: string, name: string) =>
+      `${name} on ${table} was tried from a query plan before (in this browser or another). Drop it if it is not used`,
     trialLeftover: (table: string, name: string) =>
       `${name} on ${table} stopped part way and was left unusable. Nothing reads through it, yet every write still updates it`,
     compareGroup: 'Compare the candidates (estimate)',
@@ -389,6 +431,9 @@ export const enScreens = {
     compareColIndexes: 'Indexes assumed',
     compareColCost: 'Estimated cost',
     compareColUsed: 'Would the server use it',
+    compareColNext: 'Next step',
+    compareShow: (name: string) => `See the plan with ${name} assumed`,
+    compareBuild: (name: string) => `Build ${name} and measure`,
     compareNone: 'None (the plan as it is)',
     compareOne: (name: string, table: string, columns: readonly string[]) =>
       `${name} (${columns.join(', ')} of ${table})`,
@@ -430,10 +475,21 @@ export const enScreens = {
     assumeBuild: (table: string, columns: readonly string[]) => `Build ${table} (${columns.join(', ')}) and measure`,
     assumeMissing:
       'With the HypoPG extension on PostgreSQL, the plan can be seen as if an index were there, without building it (install the package on the server, then CREATE EXTENSION hypopg in the database as a superuser)',
+    trialForecasting: 'Before building it, asking the server what it expects of it without building it…',
     trialMeasuring: 'The index is made. Running the statement again to measure it…',
+    trialMeasuringOf: (at: number, of: number) =>
+      `The index is made. Running the statement again to measure it (run ${at} of ${of})…`,
     trialDone: (name: string) => `Made ${name} and measured again`,
-    trialTotal: (before: string | null, after: string | null, factor: number | null) =>
-      `Run time: before ${before ?? 'unknown'} → after ${after ?? 'unknown'}${factor === null ? '' : factor >= 1.1 ? ` (one run each: about ${factor < 10 ? factor.toFixed(1) : Math.round(factor).toLocaleString('en-US')} times faster)` : factor <= 1 / 1.1 ? ` (one run each: about ${(1 / factor).toFixed(1)} times slower)` : ' (one run each: about the same)'}`,
+    trialTotal: (
+      before: string | null,
+      after: string | null,
+      factor: number | null,
+      runs: readonly [number, number] = [1, 1]
+    ) => {
+      const how =
+        runs[0] === 1 && runs[1] === 1 ? 'one run each' : `medians of ${runs[0]} runs before, ${runs[1]} after`
+      return `Run time: before ${before ?? 'unknown'} → after ${after ?? 'unknown'}${factor === null ? '' : factor >= 1.1 ? ` (${how}: about ${factor < 10 ? factor.toFixed(1) : Math.round(factor).toLocaleString('en-US')} times faster)` : factor <= 1 / 1.1 ? ` (${how}: about ${(1 / factor).toFixed(1)} times slower)` : ` (${how}: about the same)`}`
+    },
     trialRead: (index: string | null, rows: number | null, time: string | null) =>
       `${index ? `through index ${index}` : 'in full'}${rows === null ? '' : `, ${Math.round(rows).toLocaleString('en-US')} rows`}${time ? ` · ${time}` : ''}`,
     forecastSaid: (costBefore: number | null, costAfter: number | null, used: boolean) =>
@@ -464,6 +520,7 @@ export const enScreens = {
       measured: 'Estimated and actual',
       trial: 'Before and after the index',
       assumed: 'With the index assumed (estimate)',
+      compare: 'The candidates compared (estimate)',
     },
     open: 'Present',
     openHint:
@@ -485,7 +542,7 @@ export const enScreens = {
     measuredSummary: (off: number, ratio: number, heaviest: string | null, percent: number | null) =>
       `${off === 0 ? 'No step' : `${off.toLocaleString('en-US')} ${off === 1 ? 'step' : 'steps'}`} gave rows ${ratio} times off the estimate or more.${heaviest ? ` Of the steps that read a table, the one that took longest reads ${heaviest}${percent === null ? '' : ` (about ${percent}% of the run)`}` : ''}`,
     staleStats: (table: string, plan: number, list: number) =>
-      `The rows of a full read of ${table} are ${plan.toLocaleString('en-US')} by the plan's estimate and about ${list.toLocaleString('en-US')} by the table list's: two times apart or more. One of the two statistics may be old. ANALYZE (ANALYZE TABLE on MySQL) takes them again, and the plan may change (on MySQL, reading only some partitions looks like a gap too)`,
+      `The rows of a full read of ${table} are ${plan.toLocaleString('en-US')} by the plan's estimate and about ${list.toLocaleString('en-US')} by the table list's: two times apart or more. One of the two statistics may be old. ANALYZE (ANALYZE TABLE on MySQL; also from the plan, under Taking statistics again) takes them again, and the plan may change (on MySQL, reading only some partitions looks like a gap too)`,
     tones: {
       index: 'Table read through an index',
       scan: 'Table read in full (or an index end to end)',
@@ -560,12 +617,28 @@ export const enScreens = {
     trialTimeTitle: 'The two runs compared',
     trialNotRead: 'no longer read',
     trialForecastTitle: 'Set beside the forecast',
+    trialHonestRuns: (before: number, after: number) =>
+      `Compared by the medians of ${before} runs before and ${after} after. A first run may read the rows from disk and be slow; the median is little swayed by it. The trees and the steps' times are each the last run. Where either took under a millisecond, no factor is given`,
     trialHonest:
       'Each run was measured once. The second may find the rows the first read already cached, and look faster. Where either took under a millisecond, no factor is given',
     trialWriteCost:
       'An index is updated each time a row is added, changed or deleted: reads get faster, writes a little slower, and it takes space. Keep it if it helps a statement run often',
     assumedIntro: (name: string) =>
       `This is the plan the server would make if the index ${name} were there (an estimate). The index is not built, and the statement was not run. The last chapter sets it beside the plan as it is`,
+    compareIntro: (alone: number, together: number) =>
+      `The chapter "The candidates compared (estimate)" sets out the server's estimates with ${compareHow(alone, together)} (nothing is built)`,
+    compareOpenTitle: 'The candidates compared (estimate)',
+    compareOpen: (alone: number, together: number, cost: number | null) =>
+      `The server was asked to estimate the plan with ${compareHow(alone, together)}. Nothing was built, and the statement was not run. ${cost === null ? '' : `As it is, the plan's estimated cost is ${costSaid(cost)}. `}The marked columns are the candidates' columns`,
+    compareOneTitle: (name: string) => `With ${name} alone`,
+    compareOne: (table: string, was: string | null, now: string | null, used: boolean) =>
+      `${table} would be read ${was ?? '—'} → ${now ?? 'not at all'}. ${used ? 'The server expects to read it through this index' : 'The server would not use this index'}`,
+    compareAllTitle: 'All the candidates together',
+    compareAll: (used: readonly string[], unused: readonly string[]) =>
+      `This is the estimate with all the candidates built. ${used.length > 0 ? `Expected to be used: ${used.join(', ')}.` : 'None of them is expected to be used.'}${unused.length > 0 && used.length > 0 ? ` Not expected to be used: ${unused.join(', ')}.` : ''}`,
+    compareUnusedHint: (names: readonly string[]) =>
+      `${names.join(', ')} would not be used even with all the candidates there: built, ${names.length === 1 ? 'it' : 'they'} would only slow writes down, so consider leaving ${names.length === 1 ? 'it' : 'them'} out`,
+    compareFailedNote: (names: readonly string[]) => `Could not be estimated: ${names.join(', ')}`,
     assumedBeforeTitle: 'The plan as it is (estimate)',
     assumedBefore: (table: string, read: string | null, name: string, columns: readonly string[]) =>
       `${read ? `As it is, ${table} is expected to be read ${read}. ` : ''}The server was asked to plan again as if ${table} had the index ${name} (${columns.join(', ')}), without building it. The marked columns are the index's columns`,
@@ -809,6 +882,9 @@ export const enScreens = {
     onDelete: 'ON DELETE',
     noIndexes: 'No indexes',
     unusableIndexes: 'Unusable indexes',
+    triedIndex: 'Tried from a plan',
+    triedIndexNote:
+      'Made by Try an index on a query plan (told by the index comment). Drop it if it is not used: every write updates an index',
     unusableIndexesNote:
       'Left by an index build that failed part way. Nothing reads through them, yet every write still updates them. Drop them, then make them again',
     noForeignKeys: 'No foreign keys',
@@ -1277,7 +1353,19 @@ export const enScreens = {
     stopUnclear:
       'The server did not answer whether the run was stopped: it may have run to the end or stopped part way. The structure was read again: check it',
     stopped:
-      "The run was stopped. The statement running when it stopped was undone; the statements before it stay done, and the ones after it did not run. On PostgreSQL, an index stopped part way through a build without stopping writes can be left unusable (drop it under Unusable indexes in the table's Structure)",
+      'The run was stopped. The statement running when it stopped was undone; the statements before it stay done, and the ones after it did not run. On PostgreSQL, an index stopped part way through a build without stopping writes can be left unusable (press Run again to see SQL that drops it first)',
+    rerunStopped:
+      'Pressing Run now builds the SQL again on the server as it is, and runs the whole script again from the start, the statements that ran before the stop too (they fail, or make the same change again; where the SQL changes, the new SQL is shown, not run). Check the structure, then run only the rest in the SQL tab',
+    rerunAll:
+      'Pressing Run now builds the SQL again on the server as it is, and runs the whole script again from the start, the statements that ran before the stop too (they fail, or make the same change again; where the SQL changes, the new SQL is shown, not run)',
+    restIntro: (n: number) =>
+      `By the server's results, ${n === 1 ? 'this statement has' : `these ${n} statements have`} not run yet (the one stopped, and any transaction rolled back with it). Check the structure, then run only ${n === 1 ? 'it' : 'these'}`,
+    restSql: 'Statements not run yet',
+    runRest: 'Run the rest',
+    rerunUnclear:
+      'Pressing Run now builds the SQL again on the server as it is, and runs the whole script again from the start (where the SQL changes, the new SQL is shown, not run). If it had run to the end, it fails or makes the same change again. Check the structure first',
+    revised:
+      'The SQL was built again for the server as it is now (dropping first an unusable index a build stopped part way left, say). Check it, then press Run',
     rolledBack: 'The statements that had succeeded were rolled back as well (nothing was applied)',
     serverNotice: 'Server notice',
     columnName: 'Column name',
@@ -2081,10 +2169,20 @@ export const enScreens = {
     },
   },
   diagnostics: {
+    plan: 'Show plan',
+    planLabel: (table: string, n: number) => `${table}: Show plan of statement ${n}`,
+    planHint: "Puts the logged statement in its database's SQL tab and draws its plan (the statement is not run)",
+    fillValues:
+      'Its values were not logged, so $1 and the like are now :p1 and the like. Give them under Run options, then press Show as diagram',
+    planForAny:
+      'Its values were not logged, so $1 and the like are now :p1 and the like. PostgreSQL 16 and later plans it for any value; before 16, or to run and measure it, give them under Run options',
     empty: 'Nothing recorded yet.',
+    othersHidden:
+      "The <insufficient privilege> rows are statements other users ran: their time is counted, but their text can't be read. To see it, give this account the pg_read_all_stats role (GRANT pg_read_all_stats TO <user>).",
     columns: {
       time: 'Time',
       statement: 'Statement',
+      database: 'Database',
       runs: 'Runs',
       totalSeconds: 'Total (s)',
       maxSeconds: 'Longest (s)',
@@ -2126,12 +2224,15 @@ export const enScreens = {
       },
       statements: {
         ok: '',
-        disabled: '',
+        disabled:
+          'performance_schema, or its statement digests (statements_digest in setup_consumers), is off. On MySQL 8, turn it on to see the costly statements here (it is on by default). MariaDB keeps no sample of a statement: use the slow query log.',
         notTable: '',
-        denied: 'You may not read pg_stat_statements.',
+        denied:
+          'You may not read the costly statements (pg_stat_statements on PostgreSQL, performance_schema on MySQL).',
         noExtension:
           'The pg_stat_statements extension is not available. Add it to shared_preload_libraries, restart and run CREATE EXTENSION pg_stat_statements to see the costly statements here.',
-        unsupported: 'This is a PostgreSQL feature.',
+        unsupported:
+          'This server keeps no sample of the statements run (QUERY_SAMPLE_TEXT in performance_schema, from MySQL 8.0). On MariaDB, use the slow query log.',
       },
       engineStatus: {
         ok: '',
@@ -2160,6 +2261,8 @@ export const enScreens = {
       },
       every: 'Read interval',
       waiting: 'Nothing has run yet. Use the application and it shows up here.',
+      othersHidden:
+        "Statements other users ran aren't shown: their text can't be read (if the application connects as another user, nothing shows up here). To see them, give this account the pg_read_all_stats role (GRANT pg_read_all_stats TO <user>).",
       turnOn: 'Turn the general log on…',
       turnOff: 'Turn the general log off…',
       onHint:
@@ -2171,7 +2274,7 @@ export const enScreens = {
     logsTitle: 'Recorded statements',
     slowLog: 'Slow query log',
     generalLog: 'General log',
-    statements: 'Costly statements (pg_stat_statements)',
+    statements: { mysql: 'Costly statements (performance_schema)', postgres: 'Costly statements (pg_stat_statements)' },
     innodb: 'InnoDB status',
     events: 'Events',
     showEvents: 'Show events',
@@ -2427,6 +2530,9 @@ export const enScreens = {
       'This is tsmyadmin’s own connection. Killing it may fail an operation in progress (the connection is re-established automatically).',
     selfConnection: 'tsmyadmin',
     selfConnectionHint: "One of tsmyadmin's own connections (including your session)",
+    queryHidden: '(cannot be read)',
+    processesHidden:
+      "Other users' connections show no state, host or statement (the rows marked “(cannot be read)”). To see them, give this account the pg_read_all_stats role (GRANT pg_read_all_stats TO <user>).",
     cancelQuery: 'Cancel query',
     cancelQueryHint: 'Stops the running statement only. The connection, its transaction and its temporary tables stay.',
     cancelled: (id: string) => `Cancelled the running query of process ${id}`,
@@ -2441,6 +2547,8 @@ export const enScreens = {
     lockWaitsHint:
       'Connections waiting for a lock that another connection’s transaction holds. Killing the blocking connection rolls its transaction back.',
     lockWaitsNone: 'No connection is waiting for a lock',
+    lockWaitsHidden:
+      "Other users' connections show no statement or state (whether one sits idle in a transaction, and for how long it has been open). To see them, give this account the pg_read_all_stats role (GRANT pg_read_all_stats TO <user>).",
     lockWaitsDenied:
       'This account may not read lock information (MySQL / MariaDB need the PROCESS privilege and read access to performance_schema).',
     lockWaitsUnsupported: 'This server does not expose its lock waits (performance_schema is off, for example).',

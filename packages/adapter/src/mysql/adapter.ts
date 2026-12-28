@@ -9,6 +9,7 @@ import type {
   EventInfo,
   ExplainResult,
   HypotheticalIndex,
+  IndexComment,
   KeyValue,
   KillMode,
   LockWaitReport,
@@ -41,7 +42,8 @@ import { type Canceller, type Conn, firstResult, type RawResult, withinAcquireTi
 import type { QueryOptions } from '../sql/cells.ts'
 import { explainableStatement, explainResult, parseJsonCell } from '../sql/explain-statement.ts'
 import { quoteIdent } from '../sql/quote.ts'
-import { AdapterError, type ConnectionConfig, type RowBatch } from '../types.ts'
+import { mysqlTransport } from '../tls.ts'
+import { AdapterError, type ConnectionConfig, type ExplainOptions, type RowBatch } from '../types.ts'
 import { mysqlRecoverLossyDefaults, mysqlShowCreateTable } from './create-statements.ts'
 import { mysqlDdl } from './ddl.ts'
 import { mapMysqlError } from './errors.ts'
@@ -51,6 +53,7 @@ import {
   mysqlDatabaseGrants,
   mysqlDescribeTable,
   mysqlListForeignKeys,
+  mysqlListIndexComments,
   mysqlListPartitions,
   mysqlListTables,
   mysqlTableStats,
@@ -151,6 +154,7 @@ export class MysqlAdapter extends BaseAdapter {
       port: this.config.port,
       user: this.config.user,
       password: this.config.password,
+      ...mysqlTransport(this.config),
       ...(this.config.database ? { database: this.config.database } : {}),
       connectionLimit: 4,
       // performance_schema.session_connect_attrs: the process list marks the tool's own connections.
@@ -400,6 +404,7 @@ export class MysqlAdapter extends BaseAdapter {
         port: this.config.port,
         user: this.config.user,
         password: this.config.password,
+        ...mysqlTransport(this.config),
         connectTimeout: 10_000,
       })
     } catch (err) {
@@ -530,6 +535,9 @@ export class MysqlAdapter extends BaseAdapter {
   listForeignKeys(ns: Namespace): Promise<RelationDef[]> {
     return this.withConn(ns, (conn) => mysqlListForeignKeys(conn, ns))
   }
+  listIndexComments(ns: Namespace): Promise<IndexComment[]> {
+    return this.withConn(ns, (conn) => mysqlListIndexComments(conn, ns))
+  }
   tableUsage(ns: Namespace): Promise<TableUsageReport> {
     return this.withConn(ns, (conn) => mysqlTableUsage(conn, ns.database))
   }
@@ -596,7 +604,9 @@ export class MysqlAdapter extends BaseAdapter {
    * Not READ ONLY: MySQL refuses to EXPLAIN an UPDATE in a read-only transaction. The optimizer may still call a
    * function it can fold to a constant; what that writes is rolled back.
    */
-  async explainPlan(ns: Namespace, sql: string): Promise<ExplainResult> {
+  async explainPlan(ns: Namespace, sql: string, opts?: ExplainOptions): Promise<ExplainResult> {
+    // MySQL and MariaDB plan a statement only with its values.
+    if (opts?.generic) throw new AdapterError('UNSUPPORTED', 'A plan without values needs PostgreSQL 16 or later')
     const statement = explainableStatement(sql, 'mysql')
     return this.withConn(ns, async (conn) => {
       const read = async () =>

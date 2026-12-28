@@ -2,9 +2,11 @@ import type { PlanNode, RelationDef } from '@tsmyadmin/shared'
 import { diagramFor, type Tone } from '@/components/schema-diagram/overlay.ts'
 import { openChapter, overlay, type TourScene, unique, whole } from '@/components/schema-diagram/tour.ts'
 import { locale } from '@/config/locale-screens.ts'
-import { type RowEstimates, rowsOf, rowsReading } from '@/lib/row-estimates.ts'
+import { type RowEstimates, rowsReading } from '@/lib/row-estimates.ts'
 import { heavyShare, MISESTIMATE_RATIO, misestimate, shareOf } from './plan-measure.ts'
+import { staleRead } from './plan-stats.ts'
 import { type PlanRead, planReads, planSteps } from './plan-steps.ts'
+import { type CompareInput, compareCandidates, compareScenes, compareTold } from './plan-tour-compare.ts'
 import { type AssumedInput, assumedScenes, type TrialInput, trialScenes } from './plan-tour-trial.ts'
 
 const t = locale.planTour
@@ -54,27 +56,14 @@ function readHint(read: PlanRead): string | null {
   return n.detail && (join === null || join === 'loopOuter') ? t.filterScan(n.table) : null
 }
 
-/** Below this many rows, a gap between two estimates is noise, not a sign. */
-const STALE_FLOOR = 1000
-/** How far apart the two estimates must be, either way, to be said. */
-const STALE_RATIO = 2
-
-/**
- * Where the plan's rows for a whole table and the table list's estimate are far apart: one of the two counts is
- * old (PostgreSQL scales its count by the table's pages now; MySQL's list is cached apart from the optimizer's).
- * Only a full read with no condition, not split between workers (`Parallel …`: rows per worker): there the plan's
- * rows are the table's. Not in a plan that stops at a limit, to be safe: a server may count only the rows read
- * before it stops (PostgreSQL and MySQL 8.4 count the whole table; MySQL's format 1 has no step for the limit).
- */
+/** The words for a full read whose two estimates are far apart (`staleRead`). */
 function staleHint(read: PlanRead, rows: RowEstimates | undefined, limited: boolean): string | null {
-  const n = read.node
-  if (limited || n.access !== 'fullScan' || n.detail || n.estRows === null || /^parallel /i.test(n.op)) return null
-  const listed = rowsOf(rows, n.table)
-  if (!listed || listed.counted) return null
-  const [plan, list] = [Math.round(n.estRows), listed.n]
-  if (Math.min(plan, list) < STALE_FLOOR || Math.max(plan, list) < STALE_RATIO * Math.min(plan, list)) return null
-  return t.staleStats(n.table, plan, list)
+  const stale = staleRead(read, rows, limited)
+  return stale ? t.staleStats(stale.table, stale.plan, stale.list) : null
 }
+
+/** The plan stops at a limit: a server may count only the rows it reads before it stops. */
+export const isLimited = (plan: PlanNode) => finishes(plan).includes('limit')
 
 export interface PlanTourInput {
   plan: PlanNode
@@ -90,6 +79,8 @@ export interface PlanTourInput {
   trial?: TrialInput | undefined
   /** An index assumed, not built: the plan is the server's estimate with it, told beside the estimate as it is. */
   assumed?: AssumedInput | undefined
+  /** The candidates compared without building any: a chapter of their own, before the summary. */
+  compare?: CompareInput | undefined
 }
 
 /** What a measured read did, beside what was expected of it. */
@@ -118,7 +109,7 @@ function measuredHints(node: PlanNode & { table: string }, totalMs: number | nul
  * each table is said with its size the first time it is read (beside the rows the plan expects from the read: how
  * far it narrows), and a full read whose rows are far from the table's is said as perhaps old statistics.
  */
-export function planTour({ plan, relations, indexColumns, rows, measuredMs, trial, assumed }: PlanTourInput): {
+export function planTour({ plan, relations, indexColumns, rows, measuredMs, trial, assumed, compare }: PlanTourInput): {
   diagram: ReturnType<typeof diagramFor>
   scenes: TourScene[]
 } {
@@ -133,11 +124,19 @@ export function planTour({ plan, relations, indexColumns, rows, measuredMs, tria
         ? { kind: 'assumed', input: assumed }
         : null
   const compared = told?.input
-  const tables = unique([...reads, ...(compared ? planReads(compared.before.plan) : [])].map((r) => r.node.table))
+  const candidates = compare ? compareCandidates(compare) : []
+  const compareSaid = compare ? compareTold(compare) : null
+  const tables = unique([
+    ...[...reads, ...(compared ? planReads(compared.before.plan) : [])].map((r) => r.node.table),
+    // The candidates compared, and every table their plans read.
+    ...candidates.map((c) => c.table),
+    ...(compare?.rows ?? []).flatMap((r) => (r.result ? planReads(r.result.plan).map((x) => x.node.table) : [])),
+  ])
   const extra = new Map<string, string[]>()
   const marked = [
     ...steps.flatMap((s) => s.columns ?? []),
     ...(compared ? compared.index.columns.map((column) => ({ table: compared.index.table, column })) : []),
+    ...candidates.flatMap((c) => c.columns.map((column) => ({ table: c.table, column }))),
   ]
   for (const c of marked) extra.set(c.table, unique([...(extra.get(c.table) ?? []), c.column]))
   const diagram = diagramFor(tables, relations, extra)
@@ -153,7 +152,14 @@ export function planTour({ plan, relations, indexColumns, rows, measuredMs, tria
       title: t.introTitle,
       text: measured ? t.introMeasured(reads.length, order, runTime) : t.intro(reads.length, order),
       frame: [],
-      ...(told ? { notes: [(told.kind === 'trial' ? t.trialIntro : t.assumedIntro)(told.input.index.name)] } : {}),
+      ...(told || compare
+        ? {
+            notes: [
+              ...(told ? [(told.kind === 'trial' ? t.trialIntro : t.assumedIntro)(told.input.index.name)] : []),
+              ...(compareSaid ? [t.compareIntro(compareSaid.alone, compareSaid.together)] : []),
+            ],
+          }
+        : {}),
       overlay: whole(true),
       pulse: [],
     },
@@ -161,7 +167,7 @@ export function planTour({ plan, relations, indexColumns, rows, measuredMs, tria
   // Each table as last read: a later read of the same table is lit as it is read then.
   const lit = new Map<string, readonly [Tone, string]>()
   const hinted: string[] = []
-  const limited = finishes(plan).includes('limit')
+  const limited = isLimited(plan)
   reads.forEach((r, i) => {
     const { node, join, subquery, repeated } = r
     const step = steps[i]
@@ -253,6 +259,9 @@ export function planTour({ plan, relations, indexColumns, rows, measuredMs, tria
     })
   }
 
+  // The candidates compared, then the one index tried or assumed (its chapter stays the last, as its intro says).
+  const compareAt = scenes.length
+  if (compare) scenes.push(...compareScenes(compare, indexColumns))
   // Tried: the run before the index beside this one, after the reads of this one are told.
   const trialAt = scenes.length
   if (told?.kind === 'trial') scenes.push(...trialScenes({ plan, ms: measuredMs ?? null }, told.input, indexColumns))
@@ -279,6 +288,7 @@ export function planTour({ plan, relations, indexColumns, rows, measuredMs, tria
   openChapter(scenes, 0, t.chapters.reads)
   if (finishing.length > 0) openChapter(scenes, finishAt, t.chapters.after)
   if (measured) openChapter(scenes, measuredAt, t.chapters.measured)
+  if (compare) openChapter(scenes, compareAt, t.chapters.compare)
   if (told) openChapter(scenes, trialAt, told.kind === 'trial' ? t.chapters.trial : t.chapters.assumed)
   return { diagram, scenes }
 }

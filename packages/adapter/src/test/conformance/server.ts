@@ -7,6 +7,17 @@ import { EXEC } from './helpers.ts'
 /** Conformance: the blocks of `server` (in the order they have always run in). */
 export function describeServer(env: ConformanceEnv): void {
   const { ctx, ns, dialect, scratch, exec, execOk, isMariaDb } = env
+  /**
+   * Whether the server preloads pg_stat_statements; when it does, the extension is made in the database (like HypoPG,
+   * by the tests, so the fixtures stay plain SQL).
+   */
+  const pgStatStatements = async () => {
+    const first = (await exec('SHOW shared_preload_libraries'))[0]
+    const loaded = first?.kind === 'rows' ? String(first.result.rows[0]?.[0] ?? '') : ''
+    if (!/\bpg_stat_statements\b/.test(loaded)) return false
+    await execOk('CREATE EXTENSION IF NOT EXISTS pg_stat_statements')
+    return true
+  }
   describe('serverInfo', () => {
     it('reports version, uptime and the connected user', async () => {
       const info = await env.db.serverInfo()
@@ -36,14 +47,24 @@ export function describeServer(env: ConformanceEnv): void {
   describe('diagnostics', () => {
     it('answers with a status instead of an error for what this server lacks or the account may not read', async () => {
       if (dialect === 'postgres') {
-        // pg_stat_statements is not installed in the compose server; everything else is MySQL's.
-        expect(['ok', 'noExtension', 'denied']).toContain((await env.db.diagnostics('statements')).status)
-        expect(['ok', 'noExtension', 'denied']).toContain((await env.db.diagnostics('recentStatements')).status)
+        // The compose and CI servers preload pg_stat_statements (an older local image does not: rebuild it); everything
+        // else is MySQL's.
+        if (await pgStatStatements()) {
+          expect((await env.db.diagnostics('statements')).status).toBe('ok')
+          expect((await env.db.diagnostics('recentStatements')).status).toBe('ok')
+        } else {
+          expect(['noExtension', 'denied']).toContain((await env.db.diagnostics('statements')).status)
+          expect(['noExtension', 'denied']).toContain((await env.db.diagnostics('recentStatements')).status)
+        }
         for (const kind of ['slowLog', 'generalLog', 'engineStatus', 'binlogEvents'] as const)
           expect((await env.db.diagnostics(kind)).status).toBe('unsupported')
         return
       }
-      expect((await env.db.diagnostics('statements')).status).toBe('unsupported')
+      // performance_schema's digests: on by default in MySQL 8 (the compose and CI servers), off in MariaDB (and no
+      // sample of a statement there).
+      const statements = (await env.db.diagnostics('statements')).status
+      if (await isMariaDb()) expect(['disabled', 'unsupported']).toContain(statements)
+      else expect(statements).toBe('ok')
       const engine = await env.db.diagnostics('engineStatus')
       expect(['ok', 'denied']).toContain(engine.status)
       if (engine.status === 'ok') expect(engine.text).toMatch(/INNODB/i)
@@ -67,8 +88,7 @@ export function describeServer(env: ConformanceEnv): void {
 
     it('lists what another connection ran, newest first, and leaves out its own statements', async () => {
       if (dialect === 'postgres') {
-        const report = await env.db.diagnostics('recentStatements')
-        if (report.status !== 'ok') return
+        if (!(await pgStatStatements())) return
         // pg_stat_statements is loaded: a statement counted once shows with its call count, the tool's own do not.
         const other = ctx.create()
         const marker = `recentmark_${scratch}`
@@ -127,6 +147,26 @@ export function describeServer(env: ConformanceEnv): void {
       }
     })
 
+    it('lists the costly statements with the database each ran in and its values, where the server keeps them', async () => {
+      if (dialect !== 'mysql') return
+      const marker = `digestmark_${scratch}`
+      // A second long: among the costliest 50 (they are ranked by time) on the test servers.
+      const statement = `SELECT SLEEP(1) AS m, '${marker}' AS k`
+      await execOk(statement)
+      const report = await env.db.diagnostics('statements')
+      // MariaDB keeps no digests by default, nor a sample of a statement: nothing to check there.
+      if (report.status !== 'ok') return
+      expect(report.columns).toEqual(['statement', 'database', 'runs', 'totalSeconds', 'maxSeconds', 'rowsExamined'])
+      // A server whose digest table filled up counts new statements in one row with no text (a long-used one, not CI's).
+      const lost = (await execOk("SHOW GLOBAL STATUS LIKE 'Performance_schema_digest_lost'"))[0]
+      const full = lost?.kind === 'rows' && Number(lost.result.rows[0]?.[1] ?? 0) > 0
+      // As it ran, values and all, in the database it ran in: its plan can be read there.
+      const row = report.rows.find((r) => r[0]?.includes(marker))
+      if (!full) expect(row?.slice(0, 3)).toEqual([statement, ns.database, '1'])
+      // What this tool asks the server about itself is not among them.
+      expect(report.rows.some((r) => /^\s*(SHOW|SET|EXPLAIN)\b/i.test(r[0] ?? ''))).toBe(false)
+    })
+
     it('groups the statements of the slow log table when it is switched on', async () => {
       if (dialect !== 'mysql') return
       const value = async (sql: string) => {
@@ -143,8 +183,9 @@ export function describeServer(env: ConformanceEnv): void {
         await exec(`SET SESSION long_query_time = 0; SELECT '${marker}'`, { stopOnError: false })
         const report = await env.db.diagnostics('slowLog')
         expect(report.status).toBe('ok')
-        expect(report.columns).toEqual(['statement', 'runs', 'totalSeconds', 'maxSeconds', 'rowsExamined'])
-        expect(report.rows.some((r) => r[0]?.includes(marker) && Number(r[1]) >= 1)).toBe(true)
+        expect(report.columns).toEqual(['statement', 'database', 'runs', 'totalSeconds', 'maxSeconds', 'rowsExamined'])
+        // Said with the database it ran in, where its plan is read.
+        expect(report.rows.some((r) => r[0]?.includes(marker) && r[1] === ns.database && Number(r[2]) >= 1)).toBe(true)
       } finally {
         await exec(
           `SET GLOBAL slow_query_log = ${on === 1 || on === '1' ? 1 : 0}; SET GLOBAL log_output = '${String(output).replaceAll("'", '')}'`,
@@ -322,6 +363,31 @@ UPDATE ${t} SET v = 2 WHERE id = 1 /* ${waitMark} */`,
         expect(wait?.mode).toBeTruthy()
         expect(report?.connections.current).toBeGreaterThanOrEqual(2)
         expect(report?.connections.max).toBeGreaterThan(0)
+
+        // PostgreSQL hides other roles' statements, states and wait events from an account without
+        // pg_read_all_stats: the sessions and the wait between them are listed all the same, and said to be hidden.
+        if (dialect === 'postgres') {
+          const name = `ns_${scratch}`
+          const role = quoteIdent(dialect, name)
+          await execOk(
+            `CREATE ROLE ${role} LOGIN PASSWORD 'ns-pw'; GRANT CONNECT ON DATABASE ${quoteIdent(dialect, ns.database)} TO ${role}`
+          )
+          const plain = ctx.createAs(name, 'ns-pw')
+          try {
+            const seen = (await plain.lockWaits()).waits.find((w) => w.blocking.id === holderId)
+            expect(seen?.blocked).toMatchObject({ id: wait?.blocked.id, query: null, hidden: true })
+            expect(seen?.blocking).toMatchObject({ user: wait?.blocking.user, query: null, hidden: true })
+            expect(seen?.table).toContain(t)
+            expect(seen?.mode).toBe(wait?.mode)
+            expect((await plain.listProcesses()).find((p) => p.id === holderId)).toMatchObject({
+              query: null,
+              hidden: true,
+            })
+          } finally {
+            await plain.close()
+            await exec(`DROP OWNED BY ${role}; DROP ROLE IF EXISTS ${role}`, { stopOnError: false })
+          }
+        }
 
         // Ending the holder releases the lock: its script fails, the waiting UPDATE goes through.
         await env.db.killProcess(holderId as string)

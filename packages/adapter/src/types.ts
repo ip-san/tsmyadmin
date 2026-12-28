@@ -18,6 +18,7 @@ import type {
   EventInfo,
   ExplainResult,
   HypotheticalIndex,
+  IndexComment,
   InputCell,
   InsertPreview,
   KeyValue,
@@ -65,6 +66,10 @@ export interface ConnectionConfig {
   database?: string | undefined
   /** MySQL: the connection's collation (default utf8mb4_unicode_ci); its character set is the part before the first `_`. */
   collation?: string | undefined
+  /** Connect over TLS only, with the certificate checked against `ca` (PEM; default: the runtime's CAs) and the host. */
+  tls?: { ca?: string } | undefined
+  /** MySQL without `tls`: let the driver ask the server for the key the password is encrypted with (default: no). */
+  allowPublicKeyRetrieval?: boolean | undefined
 }
 
 export interface ExecuteOptions {
@@ -92,6 +97,8 @@ export type AdapterErrorCode = Extract<
   ApiErrorCode,
   | 'CONNECTION_FAILED'
   | 'AUTH_FAILED'
+  | 'DB_TLS_REQUIRED'
+  | 'DB_TLS_FAILED'
   | 'NOT_FOUND'
   | 'QUERY_FAILED'
   | 'KEY_MISMATCH'
@@ -233,6 +240,12 @@ export interface SqlExporter {
   withoutDefiner(sql: string): string
 }
 
+/** How a plan is estimated (`explainPlan`). */
+export interface ExplainOptions {
+  /** Planned for any value of the statement's `$1`, `$2`… (PostgreSQL 16 and later). */
+  generic?: boolean
+}
+
 export interface DatabaseAdapter {
   readonly dialect: Dialect
   ping(): Promise<void>
@@ -302,6 +315,11 @@ export interface DatabaseAdapter {
   buildQuery(ns: Namespace, spec: QueryBuilderSpec): Promise<QueryBuilderResult>
   /** Every foreign key held by a table of the namespace, ordered by table and constraint name (the designer). */
   listForeignKeys(ns: Namespace): Promise<RelationDef[]>
+  /**
+   * Every index of the namespace's tables that has a comment, ordered by table and index name, in one catalog query.
+   * Usable indexes only (PostgreSQL: one a failed concurrent build left is not listed). Reads only.
+   */
+  listIndexComments(ns: Namespace): Promise<IndexComment[]>
   insertRow(
     ns: Namespace,
     table: string,
@@ -332,9 +350,10 @@ export interface DatabaseAdapter {
   /**
    * The plan the server would follow for one statement, read into the tree both servers share. Estimated only (never
    * ANALYZE), in a transaction that is rolled back. Refuses (`VALIDATION`) more than one statement, or one EXPLAIN
-   * does not take.
+   * does not take. `generic`: the statement has `$1`, `$2`… with no values, and the plan is made for any value
+   * (PostgreSQL 16 and later, `EXPLAIN (GENERIC_PLAN)`); `UNSUPPORTED` where the server cannot.
    */
-  explainPlan(ns: Namespace, sql: string): Promise<ExplainResult>
+  explainPlan(ns: Namespace, sql: string, opts?: ExplainOptions): Promise<ExplainResult>
   /**
    * The estimated plan of one statement as if these indexes were built, without building them (PostgreSQL with the
    * HypoPG extension installed in the database; `canAssume` on an estimate says so). The plan names an index assumed by
@@ -452,6 +471,7 @@ export const ADAPTER_METHOD_NAMES = [
   'prepareDdl',
   'buildQuery',
   'listForeignKeys',
+  'listIndexComments',
   'insertRow',
   'insertPreview',
   'insertRows',

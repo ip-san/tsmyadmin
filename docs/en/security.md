@@ -1,4 +1,4 @@
-<!-- translated-from: docs/security.md sha256:356316b7cd17d9f6162304e2426f05745f318d11f11b6cdc283eabbc5f15d9bd -->
+<!-- translated-from: docs/security.md sha256:59240e121acb17a18671204ad268fef8347922f16df1d22bb858c6c1762648fd -->
 
 # Security model
 
@@ -38,6 +38,10 @@
 The login screen can name only the database hosts listed in `TSMYADMIN_ALLOWED_HOSTS`. The default is local only; use `*` in development only. A connection to a host or port that is not allowed is refused with `403 HOST_NOT_ALLOWED` before any database is touched, and recorded as `login.host_not_allowed`.
 
 An entry is `host[:port]` (`db.internal:5432`, `[::1]:3306`, `*.rds.amazonaws.com:5432`). **Name the port in production**: an entry without one allows every port on that host, which lets an unauthenticated login request tell "connected" from "authentication failed" and so use the service as a port scanner against whatever else listens on an allowed host. In production (`NODE_ENV=production`), an entry without a port warns at startup as `config.allowlist_without_port`. A server preset (`TSMYADMIN_SERVERS`) automatically allows that preset's `host:port` and nothing more.
+
+### Traffic to the databases
+
+Traffic to the databases is not encrypted by default. A server listed in `TSMYADMIN_DB_TLS_HOSTS` is connected to only over TLS, with the certificate's issuer and host name verified. There is no setting that skips the verification, and a failure never falls back to plain text. Asking a MySQL server for its public key (`TSMYADMIN_MYSQL_KEY_RETRIEVAL`) is allowed only to a loopback address in production. For the settings, see *TLS to the databases* in [deployment.md](deployment.md).
 
 ### Docker container discovery (for development)
 

@@ -10,6 +10,7 @@ const config: ConnectionConfig = {
   user: decodeURIComponent(url.username),
   password: decodeURIComponent(url.password),
   database: url.pathname.slice(1),
+  allowPublicKeyRetrieval: true,
 }
 
 describeAdapterConformance({

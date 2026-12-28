@@ -14,7 +14,7 @@ import type {
 } from '@tsmyadmin/shared'
 import { replicationRole } from '@tsmyadmin/shared'
 import { type Conn, firstResult } from '../driver.ts'
-import { joinParts, lockWaitFromRow, str, strOrNull } from '../sql/format.ts'
+import { HIDDEN_STATEMENT, joinParts, lockWaitFromRow, str, strOrNull } from '../sql/format.ts'
 import { AdapterError } from '../types.ts'
 
 export async function pgServerInfo(conn: Conn): Promise<ServerInfo> {
@@ -69,13 +69,23 @@ export async function pgListStatus(conn: Conn): Promise<KeyValue[]> {
   return r.rows.map((row) => ({ name: str(row[0]), value: str(row[1]), description: null }))
 }
 
+/**
+ * The sessions of applications and people. To an account without pg_read_all_stats another role's backend shows no
+ * type (nor state, host or statement): one connected to a database as a role is taken for a session. Most of the
+ * server's own workers have no database (the launchers, the writers) or no role (autovacuum), but not all: another
+ * role's parallel workers, logical replication and an extension's workers in a database (pg_cron) pass as sessions,
+ * which is nearer than leaving every other role's session out.
+ */
+const CLIENT_BACKENDS =
+  "(backend_type = 'client backend' OR (backend_type IS NULL AND datid IS NOT NULL AND usesysid IS NOT NULL))"
+
 export async function pgListProcesses(conn: Conn): Promise<ProcessInfo[]> {
   const r = firstResult(
     await conn.query(
       `SELECT pid, usename, client_addr::text, datname, state, wait_event_type,
               CASE WHEN state = 'active' THEN EXTRACT(EPOCH FROM (now() - query_start))::bigint END, left(query, 65536),
               application_name = 'tsmyadmin'
-       FROM pg_stat_activity WHERE backend_type = 'client backend' ORDER BY pid`
+       FROM pg_stat_activity WHERE ${CLIENT_BACKENDS} ORDER BY pid`
     )
   )
   return r.rows.map((row) => ({
@@ -86,8 +96,9 @@ export async function pgListProcesses(conn: Conn): Promise<ProcessInfo[]> {
     // The wait event only says something while the backend is active; an idle one is just idle.
     state: str(row[4]) === 'active' ? joinParts(row[4], row[5]) : strOrNull(row[4]),
     timeSec: row[6] === null || row[6] === undefined ? null : Number(row[6]),
-    query: strOrNull(row[7]),
+    query: row[7] === HIDDEN_STATEMENT ? null : strOrNull(row[7]),
     self: row[8] === true,
+    ...(row[7] === HIDDEN_STATEMENT ? { hidden: true } : {}),
   }))
 }
 
@@ -107,33 +118,39 @@ export async function pgKillProcess(conn: Conn, id: string, mode: KillMode = 'co
 }
 
 /**
- * Who waits for whom: each backend waiting on a lock (`w`), paired with every backend pg_blocking_pids names (`b`).
- * PostgreSQL keeps no wait start, so the waiter's time is its statement's; the blocker's is its transaction's. The
- * table comes from the waiter's lock on a relation (a row conflict waits on the holder's transaction id, while the
- * tuple lock the waiter took names the table); only tables of this database have a name here.
+ * Who waits for whom: each backend with a lock it has asked for and not been given (`m`: pg_locks, which anyone
+ * reads whole), paired with every backend pg_blocking_pids names (`b`). Not found by its wait event: that is hidden,
+ * with its statement and state, from an account without pg_read_all_stats, which then saw no wait between other
+ * roles at all. The waiter's time is its statement's, or, that hidden, the wait's own (`waitstart`, which is not set
+ * in the first instant of a wait); the blocker's is its transaction's. The table comes from the waiter's lock on a
+ * relation (a row conflict waits on the holder's transaction id, while the tuple lock the waiter took names the
+ * table); only tables of this database have a name here.
  */
-const PG_LOCK_WAITS = `SELECT w.pid, w.usename, w.datname, EXTRACT(EPOCH FROM (now() - w.query_start))::bigint,
+const PG_LOCK_WAITS = `SELECT w.pid, w.usename, w.datname,
+    EXTRACT(EPOCH FROM (now() - coalesce(w.query_start, m.waitstart)))::bigint,
     left(w.query, 65536),
     b.pid, b.usename, b.datname, CASE WHEN b.state = 'active' THEN concat_ws(' / ', b.state, b.wait_event_type) ELSE b.state END,
     coalesce(b.state LIKE 'idle in transaction%', false), EXTRACT(EPOCH FROM (now() - b.xact_start))::bigint,
     left(b.query, 65536), t.rel, m.mode
-  FROM pg_stat_activity w
+  FROM (SELECT DISTINCT ON (l.pid) l.pid, l.mode, l.waitstart FROM pg_locks l WHERE NOT l.granted ORDER BY l.pid) m
+  JOIN pg_stat_activity w ON w.pid = m.pid
   CROSS JOIN LATERAL unnest(pg_blocking_pids(w.pid)) AS bp(pid)
   JOIN pg_stat_activity b ON b.pid = bp.pid
-  LEFT JOIN LATERAL (SELECT l.mode FROM pg_locks l WHERE l.pid = w.pid AND NOT l.granted LIMIT 1) m ON true
   LEFT JOIN LATERAL (SELECT l.relation::regclass::text AS rel FROM pg_locks l
     WHERE l.pid = w.pid AND l.relation IS NOT NULL AND (NOT l.granted OR l.locktype = 'tuple')
       AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
     ORDER BY l.granted LIMIT 1) t ON true
-  WHERE w.wait_event_type = 'Lock'
   ORDER BY 4 DESC NULLS LAST, 1, 6`
 
-/** Lock waits and connection usage. Anyone may call pg_blocking_pids; statements of other accounts may read as null. */
+/**
+ * Lock waits and connection usage. Anyone may call pg_blocking_pids; statements of other accounts may read as null.
+ * Another role's sessions are counted, but not which of them are idle in a transaction (their state is hidden).
+ */
 export async function pgLockWaits(conn: Conn): Promise<LockWaitReport> {
   const usage = firstResult(
     await conn.query(
       `SELECT count(*), count(*) FILTER (WHERE state LIKE 'idle in transaction%'), current_setting('max_connections')
-       FROM pg_stat_activity WHERE backend_type = 'client backend'`
+       FROM pg_stat_activity WHERE ${CLIENT_BACKENDS}`
     )
   ).rows[0]
   const waits = firstResult(await conn.query(PG_LOCK_WAITS)).rows.map(lockWaitFromRow)
@@ -211,6 +228,8 @@ const NOTHING = (status: DiagnosticReport['status']): DiagnosticReport => ({
   text: null,
 })
 const cell = (v: unknown) => (v === null || v === undefined ? null : String(v))
+/** Another role's statement, whose text an account without pg_read_all_stats may not read. */
+const hidden = (row: unknown[]) => row[0] === HIDDEN_STATEMENT
 
 /** The most expensive statements, when pg_stat_statements is installed and loaded. */
 async function pgStatements(conn: Conn): Promise<DiagnosticReport> {
@@ -218,7 +237,8 @@ async function pgStatements(conn: Conn): Promise<DiagnosticReport> {
   if (installed.rows.length === 0) return NOTHING('noExtension')
   const read = (total: string, max: string) =>
     conn.query(
-      `SELECT query, calls, ${total} / 1000, ${max} / 1000, rows FROM pg_stat_statements ORDER BY ${total} DESC LIMIT 50`
+      `SELECT s.query, d.datname, s.calls, s.${total} / 1000, s.${max} / 1000, s.rows
+       FROM pg_stat_statements s LEFT JOIN pg_database d ON d.oid = s.dbid ORDER BY s.${total} DESC LIMIT 50`
     )
   let result: Awaited<ReturnType<typeof read>>
   try {
@@ -229,11 +249,15 @@ async function pgStatements(conn: Conn): Promise<DiagnosticReport> {
     if (!(err instanceof AdapterError && err.nativeCode === '42703')) throw err
     result = await read('total_time', 'max_time')
   }
+  const found = firstResult(result).rows
   return {
     status: 'ok',
-    columns: ['statement', 'runs', 'totalSeconds', 'maxSeconds', 'rows'],
-    rows: firstResult(result).rows.map((row) => row.map(cell)),
+    // The database each ran in: its plan is read there.
+    columns: ['statement', 'database', 'runs', 'totalSeconds', 'maxSeconds', 'rows'],
+    // Another role's statement stays: its time is still the server's.
+    rows: found.map((row) => row.map(cell)),
     text: null,
+    ...(found.some(hidden) ? { othersHidden: true } : {}),
   }
 }
 
@@ -251,7 +275,15 @@ async function pgRecentStatements(conn: Conn): Promise<DiagnosticReport> {
         `SELECT query, SUM(calls) FROM pg_stat_statements WHERE ${OWN_STATEMENTS} GROUP BY query LIMIT 2000`
       )
     )
-    return { status: 'ok', columns: ['statement', 'runs'], rows: r.rows.map((row) => row.map(cell)), text: null }
+    // Every other role's statement is counted under the one hidden text: not one statement, so left out.
+    const shown = r.rows.filter((row) => !hidden(row))
+    return {
+      status: 'ok',
+      columns: ['statement', 'runs'],
+      rows: shown.map((row) => row.map(cell)),
+      text: null,
+      ...(shown.length < r.rows.length ? { othersHidden: true } : {}),
+    }
   } catch (err) {
     // 55000: installed, not preloaded.
     if (err instanceof AdapterError && err.nativeCode === '55000') return NOTHING('noExtension')

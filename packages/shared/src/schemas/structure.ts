@@ -99,6 +99,8 @@ export const IndexDefSchema = z.object({
   definition: z.string().nullable(),
   /** MySQL prefix lengths by column (`name(10)`), so an edited index keeps them. Empty on PostgreSQL. */
   lengths: z.record(z.string(), z.number().int()).default({}),
+  /** The index's comment, so an edited index keeps it (and an index tried from a plan is told apart); null where none. */
+  comment: z.string().nullable().optional(),
 })
 export type IndexDef = z.infer<typeof IndexDefSchema>
 
@@ -131,6 +133,19 @@ export type ReferenceCheck = z.infer<typeof ReferenceCheckSchema>
 /** A foreign key with the table that holds it: every key of a database or schema at once (the designer). */
 export const RelationDefSchema = ForeignKeyDefSchema.extend({ table: z.string() })
 export type RelationDef = z.infer<typeof RelationDefSchema>
+
+/**
+ * An index that has a comment, with its table: every one of a database or schema at once (the SQL tab finds the
+ * indexes tried from a plan by their mark). `partitioned`: its table is partitioned (PostgreSQL), so the index cannot
+ * be dropped without stopping writes.
+ */
+export const IndexCommentSchema = z.object({
+  table: z.string(),
+  name: z.string(),
+  comment: z.string(),
+  partitioned: z.boolean(),
+})
+export type IndexComment = z.infer<typeof IndexCommentSchema>
 
 export const ReferencingKeyDefSchema = z.object({
   name: z.string(),

@@ -149,6 +149,10 @@ export const ApiErrorCodeSchema = z.enum([
   'VALIDATION',
   'CONNECTION_FAILED',
   'AUTH_FAILED',
+  /** MySQL would send the password under a key anyone on the network could have swapped; TLS is needed (502). */
+  'DB_TLS_REQUIRED',
+  /** The database server has no TLS, or its certificate is not trusted or names another host (502). */
+  'DB_TLS_FAILED',
   'NOT_FOUND',
   'QUERY_FAILED',
   'KEY_MISMATCH',

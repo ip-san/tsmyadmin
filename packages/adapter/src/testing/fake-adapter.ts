@@ -16,6 +16,7 @@ import type {
   EventInfo,
   ExplainResult,
   HypotheticalIndex,
+  IndexComment,
   InputCell,
   InsertPreview,
   KeyValue,
@@ -63,6 +64,7 @@ import {
   AdapterError,
   type DatabaseAdapter,
   type ExecuteOptions,
+  type ExplainOptions,
   type InsertRowsOptions,
   type RowBatch,
 } from '../types.ts'
@@ -470,6 +472,21 @@ export class FakeAdapter implements DatabaseAdapter {
     return { total, count: 'exact', columns, sql: `SELECT * FROM ${table}`, deleteSql: `DELETE FROM ${table}` }
   }
 
+  async listIndexComments(ns: Namespace): Promise<IndexComment[]> {
+    this.record('listIndexComments', ns)
+    const db = this.databases[ns.database]
+    if (!db) throw new AdapterError('NOT_FOUND', `Unknown database: ${ns.database}`)
+    return Object.values(db.tables)
+      .flatMap((t) =>
+        t.schema.indexes.flatMap((i) =>
+          i.comment
+            ? [{ table: t.schema.name, name: i.name, comment: i.comment, partitioned: t.schema.partitioned }]
+            : []
+        )
+      )
+      .sort((a, b) => a.table.localeCompare(b.table) || a.name.localeCompare(b.name))
+  }
+
   async listForeignKeys(ns: Namespace): Promise<RelationDef[]> {
     this.record('listForeignKeys', ns)
     const db = this.databases[ns.database]
@@ -693,8 +710,8 @@ export class FakeAdapter implements DatabaseAdapter {
     }
   }
 
-  async explainPlan(ns: Namespace, sql: string): Promise<ExplainResult> {
-    this.record('explainPlan', ns, sql)
+  async explainPlan(ns: Namespace, sql: string, opts?: ExplainOptions): Promise<ExplainResult> {
+    this.record('explainPlan', ns, sql, ...(opts ? [opts] : []))
     const table = /\bFROM\s+(\w+)/i.exec(sql)?.[1] ?? null
     const plan = {
       ...{ op: 'Table', table, alias: null, index: null, indexColumns: [], access: 'fullScan' as const },

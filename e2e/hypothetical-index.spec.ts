@@ -100,9 +100,27 @@ for (const t of TARGETS) {
         await expect(rows.filter({ hasText: `idx_${b}_level（${b} の level）` })).toHaveCount(1)
         await expect(rows.nth(4)).toContainText('候補すべてを同時に')
         await expect(compare.getByText('見積もれませんでした')).toHaveCount(0)
+        // A row goes on to its plan as the server gave it, shown above as trying it alone does.
+        await compare.getByRole('button', { name: `idx_${a}_level があるものとした計画を見る` }).click()
+        const assume = plan.getByRole('region', { name: 'インデックスを作らずに試す（見込み）' })
+        await expect(assume.getByRole('status').first()).toHaveText(
+          `idx_${a}_level があるものとしての計画です（見込み）`
+        )
+        // Not measured yet: nothing to build from a row.
+        await expect(compare.getByRole('button', { name: /を本当に作って測る$/ })).toHaveCount(0)
         const problems = await pageProblems(page)
         expect(problems.axe, JSON.stringify(problems.axe, null, 2)).toEqual([])
         expect(problems.layout, 'layout').toEqual([])
+        // The presentation tells the comparison as a chapter of its own: each candidate alone, then all together.
+        await plan.getByRole('button', { name: 'プレゼンで見る' }).click()
+        const tour = page.getByRole('dialog', { name: '実行計画のプレゼン' })
+        await tour.getByRole('button', { name: /^\d+\. 候補をまとめて比べる（見込み）$/ }).click()
+        await expect(tour.getByText(/第 \d+ 章「候補をまとめて比べた見込み」/)).toBeVisible()
+        await expect(
+          tour.getByRole('button', { name: new RegExp(`^\\d+\\. idx_${a}_level だけがあるとき$`) })
+        ).toHaveCount(1)
+        await expect(tour.getByRole('button', { name: /^\d+\. 候補すべてを同時に$/ })).toHaveCount(1)
+        await tour.getByRole('button', { name: '閉じる' }).click()
       } finally {
         await drop()
       }
@@ -136,6 +154,31 @@ for (const t of TARGETS) {
         await tour.getByRole('button', { name: /^\d+\. 作る前の見込みと比べる$/ }).click()
         await expect(tour.getByRole('heading', { level: 3 })).toHaveText('作る前の見込みと比べる')
         await tour.getByRole('button', { name: '閉じる' }).click()
+      } finally {
+        await drop()
+      }
+    })
+
+    test('built straight from trying the index, it still sets the run beside the forecast', async ({ page }) => {
+      test.skip(t.dialect !== 'postgres', 'HypoPG is PostgreSQL only')
+      await login(page, t)
+      await sqlOn(
+        page,
+        t,
+        'DO $$ BEGIN CREATE EXTENSION IF NOT EXISTS hypopg; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$'
+      )
+      // The trial's own steps log in again.
+      await page.context().clearCookies()
+      const { trial, table, index, drop } = await trialPlan(page, t)
+      try {
+        // Not tried without building it first: the forecast is asked as the build starts.
+        await trial.getByRole('button', { name: `${table}（level）に作って試す` }).click()
+        const make = page.getByRole('dialog', { name: 'インデックスを追加' })
+        await expect(make).toContainText(index)
+        await make.getByRole('button', { name: '実行する' }).click()
+        await expect(trial.getByRole('status').filter({ hasText: `${index} を作って測り直しました` })).toBeVisible()
+        await expect(trial.getByText(/^作る前の見込み（作らずに試した結果）: コスト /)).toBeVisible()
+        await expect(trial.getByText(/^見込み(どおり|では)/)).toBeVisible()
       } finally {
         await drop()
       }

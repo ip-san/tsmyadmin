@@ -2,6 +2,7 @@ import type {
   ColumnDef,
   DatabaseGrant,
   ForeignKeyDef,
+  IndexComment,
   IndexDef,
   Namespace,
   Partitioning,
@@ -67,13 +68,13 @@ const NO_EXPRESSION_COLUMN = new WeakSet<object>()
 async function queryIndexes(conn: Conn, ns: Namespace, table: string) {
   if (!NO_EXPRESSION_COLUMN.has(conn.id)) {
     try {
-      return await conn.query(`${INDEX_COLUMNS}, EXPRESSION ${INDEX_FROM}`, [ns.database, table])
+      return await conn.query(`${INDEX_COLUMNS}, EXPRESSION, INDEX_COMMENT ${INDEX_FROM}`, [ns.database, table])
     } catch (err) {
       if (!(err instanceof AdapterError) || err.nativeCode !== 'ER_BAD_FIELD_ERROR') throw err
       NO_EXPRESSION_COLUMN.add(conn.id)
     }
   }
-  return conn.query(`${INDEX_COLUMNS}, NULL AS EXPRESSION ${INDEX_FROM}`, [ns.database, table])
+  return conn.query(`${INDEX_COLUMNS}, NULL AS EXPRESSION, INDEX_COMMENT ${INDEX_FROM}`, [ns.database, table])
 }
 
 /**
@@ -212,6 +213,24 @@ export async function mysqlListForeignKeys(conn: Conn, ns: Namespace): Promise<R
   return groupForeignKeys(fk.rows)
 }
 
+/** Every index of the database's tables that has a comment (one row per index, not per column). */
+export async function mysqlListIndexComments(conn: Conn, ns: Namespace): Promise<IndexComment[]> {
+  const r = firstResult(
+    await conn.query(
+      `SELECT DISTINCT TABLE_NAME, INDEX_NAME, INDEX_COMMENT FROM information_schema.STATISTICS
+       WHERE TABLE_SCHEMA = ? AND INDEX_COMMENT <> ''
+       ORDER BY TABLE_NAME, INDEX_NAME`,
+      [ns.database]
+    )
+  )
+  return r.rows.map((row) => ({
+    table: String(row[0] ?? ''),
+    name: String(row[1] ?? ''),
+    comment: String(row[2] ?? ''),
+    partitioned: false,
+  }))
+}
+
 export async function mysqlDescribeTable(
   conn: Conn,
   ns: Namespace,
@@ -275,6 +294,8 @@ export async function mysqlDescribeTable(
       columns: [],
       type: strOrNull(row[4]),
       lengths: {},
+      // An index without one says '' (MySQL keeps no NULL here).
+      comment: strOrNull(row[7]) || null,
     }
     // SUB_PART is the prefix length of a column indexed by its first N characters; EXPRESSION a functional part.
     if (row[3] !== null && row[5] !== null) entry.lengths[str(row[3])] = num(row[5]) ?? 0

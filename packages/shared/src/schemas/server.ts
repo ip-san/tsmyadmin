@@ -26,6 +26,11 @@ export const ProcessInfoSchema = z.object({
   query: z.string().nullable(),
   /** One of this tool's own connections (its pools announce themselves as `tsmyadmin`). */
   self: z.boolean().default(false),
+  /**
+   * Another role's session, whose state, host and statement the account may not read (PostgreSQL without
+   * pg_read_all_stats): `query` is null for that reason, not because it runs nothing.
+   */
+  hidden: z.boolean().optional(),
 })
 export type ProcessInfo = z.infer<typeof ProcessInfoSchema>
 
@@ -34,9 +39,14 @@ export const BlockedSessionSchema = z.object({
   id: z.string(),
   user: z.string().nullable(),
   database: z.string().nullable(),
-  /** Seconds it has been waiting (PostgreSQL: since its statement started). */
+  /** Seconds it has been waiting (PostgreSQL: since its statement started, or, that hidden, since the wait began). */
   waitSec: z.number().nullable(),
   query: z.string().nullable(),
+  /**
+   * Another role's session, whose statement, state and times the account may not read (PostgreSQL without
+   * pg_read_all_stats): they are null for that reason.
+   */
+  hidden: z.boolean().optional(),
 })
 /** The session holding the lock: usually a transaction left open, often idle between statements. */
 export const BlockingSessionSchema = z.object({
@@ -51,6 +61,11 @@ export const BlockingSessionSchema = z.object({
   transactionSec: z.number().nullable(),
   /** The statement it runs now, or (where the server keeps it) the last one it ran. */
   query: z.string().nullable(),
+  /**
+   * Another role's session, whose statement, state and times the account may not read (PostgreSQL without
+   * pg_read_all_stats): they are null for that reason.
+   */
+  hidden: z.boolean().optional(),
 })
 export const LockWaitSchema = z.object({
   blocked: BlockedSessionSchema,
@@ -140,6 +155,7 @@ export type DiagnosticKind = z.infer<typeof DiagnosticKindSchema>
 export const DiagnosticColumnSchema = z.enum([
   'time',
   'statement',
+  'database',
   'runs',
   'totalSeconds',
   'maxSeconds',
@@ -163,6 +179,11 @@ export const DiagnosticReportSchema = z.object({
   rows: z.array(z.array(z.string().nullable())),
   /** A report that is one block of text (InnoDB status). */
   text: z.string().nullable(),
+  /**
+   * Some statements ran as other roles, and the account may not read their text (PostgreSQL without
+   * pg_read_all_stats): they are listed as `<insufficient privilege>`, or left out where they cannot be told apart.
+   */
+  othersHidden: z.boolean().optional(),
 })
 export type DiagnosticReport = z.infer<typeof DiagnosticReportSchema>
 /** A logged time as the server prints it (`2026-09-21 10:00:00.123456`): the newest one a caller has seen. */

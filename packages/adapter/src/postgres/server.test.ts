@@ -79,28 +79,56 @@ describe('pgDiagnostics', () => {
     it('lists the statements, with the times in seconds and every value as text', async () => {
       const { conn, asked } = scripted([
         installed,
-        [/FROM pg_stat_statements/, rows([['SELECT 1', 3, 1.5, 0.5, null]])],
+        [/FROM pg_stat_statements/, rows([['SELECT 1', 'app', 3, 1.5, 0.5, null]])],
       ])
       const report = await pgDiagnostics(conn, 'statements')
       expect(report).toMatchObject({
         status: 'ok',
-        columns: ['statement', 'runs', 'totalSeconds', 'maxSeconds', 'rows'],
-        rows: [['SELECT 1', '3', '1.5', '0.5', null]],
+        columns: ['statement', 'database', 'runs', 'totalSeconds', 'maxSeconds', 'rows'],
+        rows: [['SELECT 1', 'app', '3', '1.5', '0.5', null]],
       })
-      expect(asked.at(-1)?.text).toContain('total_exec_time')
+      expect(asked.at(-1)?.text.replace(/\s+/g, ' ')).toBe(
+        'SELECT s.query, d.datname, s.calls, s.total_exec_time / 1000, s.max_exec_time / 1000, s.rows FROM pg_stat_statements s LEFT JOIN pg_database d ON d.oid = s.dbid ORDER BY s.total_exec_time DESC LIMIT 50'
+      )
+    })
+
+    it("keeps another role's statement, whose text it may not read, and says some are hidden", async () => {
+      const { conn } = scripted([
+        installed,
+        [
+          /FROM pg_stat_statements/,
+          rows([
+            ['<insufficient privilege>', 'app', 9, 4, 1, 9],
+            ['SELECT 1', 'app', 3, 1.5, 0.5, 3],
+          ]),
+        ],
+      ])
+      expect(await pgDiagnostics(conn, 'statements')).toMatchObject({
+        status: 'ok',
+        rows: [
+          ['<insufficient privilege>', 'app', '9', '4', '1', '9'],
+          ['SELECT 1', 'app', '3', '1.5', '0.5', '3'],
+        ],
+        othersHidden: true,
+      })
+    })
+
+    it('says nothing is hidden where every text is readable', async () => {
+      const { conn } = scripted([installed, [/FROM pg_stat_statements/, rows([['SELECT 1', 'app', 3, 1.5, 0.5, 3]])]])
+      expect(await pgDiagnostics(conn, 'statements')).not.toHaveProperty('othersHidden')
     })
 
     it('falls back to the older column names (PostgreSQL 12 and earlier)', async () => {
       const { conn, asked } = scripted([
         installed,
         [/total_exec_time/, fail('NOT_FOUND', '42703')],
-        [/total_time/, rows([['SELECT 2', 1, 2, 3, 4]])],
+        [/total_time/, rows([['SELECT 2', 'app', 1, 2, 3, 4]])],
       ])
       expect(await pgDiagnostics(conn, 'statements')).toMatchObject({
         status: 'ok',
-        rows: [['SELECT 2', '1', '2', '3', '4']],
+        rows: [['SELECT 2', 'app', '1', '2', '3', '4']],
       })
-      expect(asked.at(-1)?.text).toContain('total_time')
+      expect(asked.at(-1)?.text).toContain('pg_database d ON d.oid = s.dbid ORDER BY s.total_time DESC')
     })
 
     it('says the extension is missing when it is installed but not preloaded (55000)', async () => {
@@ -133,6 +161,23 @@ describe('pgDiagnostics', () => {
         rows: [['SELECT * FROM t', '7']],
       })
       expect(asked.at(-1)?.text).toMatch(/discard\|rollback/)
+    })
+
+    it("leaves out other roles' statements, counted together under one hidden text, and says some are hidden", async () => {
+      const { conn } = scripted([
+        installed,
+        [
+          /FROM pg_stat_statements/,
+          rows([
+            ['<insufficient privilege>', '40'],
+            ['SELECT * FROM t', '7'],
+          ]),
+        ],
+      ])
+      const report = await pgDiagnostics(conn, 'recentStatements')
+      expect(report).toMatchObject({ status: 'ok', rows: [['SELECT * FROM t', '7']], othersHidden: true })
+      const all = scripted([installed, [/FROM pg_stat_statements/, rows([['SELECT * FROM t', '7']])]])
+      expect(await pgDiagnostics(all.conn, 'recentStatements')).not.toHaveProperty('othersHidden')
     })
 
     it('says the extension is missing when it is installed but not preloaded (55000)', async () => {
