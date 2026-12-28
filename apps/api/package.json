@@ -8,11 +8,12 @@
     "start": "bun src/index.ts"
   },
   "dependencies": {
+    "@hono/bun": "^1.0.3",
     "@hono/zod-validator": "^0.9.3",
     "@simplewebauthn/server": "14.2.1",
     "@tsmyadmin/adapter": "workspace:*",
     "@tsmyadmin/shared": "workspace:*",
-    "hono": "^4.13.28",
+    "hono": "^5.0.6",
     "iconv-lite": "^0.7.3",
     "ioredis": "^6.2.0",
     "uqr": "0.1.3",

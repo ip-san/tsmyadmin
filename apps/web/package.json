@@ -20,7 +20,7 @@
     "@tanstack/react-virtual": "^3.15.4",
     "@tsmyadmin/shared": "workspace:*",
     "codemirror": "^6.0.2",
-    "hono": "^4.13.28",
+    "hono": "^5.0.6",
     "lucide-react": "^1.96.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
