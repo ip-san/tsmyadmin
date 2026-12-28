@@ -10,17 +10,12 @@
 import type { Dialect, Namespace, ProfileStage, StatementResult } from '@tsmyadmin/shared'
 import type { Canceller, Conn, RawResult } from './driver.ts'
 import { DISPLAY } from './sql/cells.ts'
-import { stripLiterals, WRAP_PREFIX, wrapReadOnly } from './sql/read-wrap.ts'
-import { splitStatements, stripLeadingComments } from './sql/split.ts'
+import { WRAP_PREFIX, wrapReadOnly } from './sql/read-wrap.ts'
+import { copyBlock, splitStatements, stripLeadingComments, stripLiterals } from './sql/split.ts'
 import { AdapterError, type ExecuteOptions } from './types.ts'
 
 /** psql meta-command line (`\connect`, `\copy`, `\.`) that reached the server-side splitter. */
 const META_COMMAND = /^\\/
-/**
- * A COPY block as the splitter assembles it: the statement line, then the data lines (each with its newline, so
- * an empty table and one empty-string row stay distinct), then `\.`.
- */
-const COPY_BLOCK = /^(COPY\b[\s\S]*?\bFROM\s+STDIN\b[^\n]*?)[ \t]*;?[ \t]*\r?\n([\s\S]*?)\\\.$/i
 
 interface RunningEntry {
   ns: Namespace
@@ -145,7 +140,7 @@ export class ScriptRunner {
                 let list: RawResult[]
                 const code = stripLiterals(st.sql, this.host.dialect)
                 const copy =
-                  this.host.dialect === 'postgres' ? COPY_BLOCK.exec(stripLeadingComments(st.sql, 'postgres')) : null
+                  this.host.dialect === 'postgres' ? copyBlock(stripLeadingComments(st.sql, 'postgres')) : null
                 try {
                   if (META_COMMAND.test(st.sql)) {
                     throw new AdapterError(
@@ -156,7 +151,7 @@ export class ScriptRunner {
                   }
                   if (copy) {
                     if (!conn.copyFrom) throw new AdapterError('UNSUPPORTED', 'COPY FROM stdin is not supported')
-                    const affectedRows = await conn.copyFrom(copy[1] ?? '', copy[2] ?? '')
+                    const affectedRows = await conn.copyFrom(copy.statement, copy.data)
                     list = [{ hasRows: false, affectedRows, columns: [], rows: [] }]
                   } else {
                     list = await this.runStatement(

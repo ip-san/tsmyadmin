@@ -1,5 +1,12 @@
 import type { DatabaseAdapter } from '@tsmyadmin/adapter'
-import { AdapterError, type Statement, setAssignments, splitStatements, stripLeadingComments } from '@tsmyadmin/adapter'
+import {
+  AdapterError,
+  type Statement,
+  setAssignments,
+  splitStatements,
+  stripLeadingComments,
+  versionCommentBody,
+} from '@tsmyadmin/adapter'
 import type {
   ImportError,
   ImportForm,
@@ -61,8 +68,6 @@ const DIALECT_HEADERS: { pattern: RegExp; dialect: 'mysql' | 'postgres' }[] = [
   { pattern: /^-- (?:MySQL|MariaDB) dump\b/m, dialect: 'mysql' },
   { pattern: /^-- PostgreSQL database dump\b/m, dialect: 'postgres' },
 ]
-/** A mysqldump `/*!40000 ALTER TABLE … *\/` versioned comment: the statement inside runs on MySQL. */
-const VERSION_COMMENT = /^\/\*!\d*\s*([\s\S]*?)\s*\*\/$/
 /** Statements that move the run to another database (or remove one): the result is flagged. */
 const CHANGES_DATABASE = /^(?:USE\s|\\connect\b|\\c\s|CREATE\s+DATABASE\b|DROP\s+DATABASE\b)/i
 const OPENS_TRANSACTION = /^(?:BEGIN\b|START\s+TRANSACTION\b)/i
@@ -77,7 +82,7 @@ const IMPLICIT_COMMIT =
 const CANCEL_CODES = new Set(['ER_QUERY_INTERRUPTED', '57014'])
 const code = (sql: string, dialect: 'mysql' | 'postgres') => {
   const plain = stripLeadingComments(sql, dialect)
-  return VERSION_COMMENT.exec(plain)?.[1] ?? plain
+  return versionCommentBody(plain) ?? plain
 }
 
 export interface ImportSqlOptions {

@@ -271,4 +271,12 @@ describe('readWikiTables', () => {
       { line: 2, cells: [] },
     ])
   })
+
+  it('reads a cell that only looks like attributes in its stride (the time used to double with each `=`)', () => {
+    const text = `${'a=a'.repeat(1000)}'`
+    const started = performance.now()
+    const [t] = readWikiTables(['{|', '|-', `|${text}|b`, '| x=y z="1 2"w=\'3\' | c', '|}'].join('\n'))
+    expect(performance.now() - started).toBeLessThan(1000)
+    expect(t?.rows).toEqual([{ line: 3, cells: [`${text}|b`, 'c'] }])
+  })
 })

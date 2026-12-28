@@ -1,4 +1,4 @@
-import type { ColumnSpec, DdlOp, Namespace } from '@tsmyadmin/shared'
+import { type ColumnSpec, type DdlOp, type Namespace, stripTrailingSemicolons } from '@tsmyadmin/shared'
 import {
   addForeignKeySql,
   columnKeySql,
@@ -23,7 +23,6 @@ function createDatabaseSql(name: string, collation: string | undefined): string 
  * Code as the statement's last part: a trailing `;` would end the statement early (the body of a BEGIN … END
  * block keeps its own).
  */
-const bare = (code: string) => code.trim().replace(/[\s;]+$/, '')
 
 /** `DEFINER = 'user'@'host'` (both parts quoted as literals). */
 const definerClause = (d: { user: string; host: string } | undefined) =>
@@ -46,7 +45,7 @@ function createRoutineSql(ns: Namespace, op: Extract<DdlOp, { op: 'createRoutine
     ...(op.dataAccess ? [op.dataAccess] : []),
     ...(op.sqlSecurity ? [`SQL SECURITY ${op.sqlSecurity}`] : []),
   ]
-  return `${head} ${traits.join(' ')} ${bare(op.body)}`
+  return `${head} ${traits.join(' ')} ${stripTrailingSemicolons(op.body)}`
 }
 
 /** Where an added or changed column goes: first, after a column, or where it is. */
@@ -244,7 +243,7 @@ export const mysqlDdl: DdlBuilder = {
         const cols = op.columns && op.columns.length > 0 ? ` (${op.columns.map(id).join(', ')})` : ''
         const check = op.checkOption ? `\nWITH ${op.checkOption} CHECK OPTION` : ''
         return [
-          `CREATE ${op.orReplace ? 'OR REPLACE ' : ''}${op.algorithm ? `ALGORITHM = ${op.algorithm} ` : ''}${definerClause(op.definer)}${op.sqlSecurity ? `SQL SECURITY ${op.sqlSecurity} ` : ''}VIEW ${quoteTable('mysql', ns, op.name)}${cols} AS ${bare(op.select)}${check}`,
+          `CREATE ${op.orReplace ? 'OR REPLACE ' : ''}${op.algorithm ? `ALGORITHM = ${op.algorithm} ` : ''}${definerClause(op.definer)}${op.sqlSecurity ? `SQL SECURITY ${op.sqlSecurity} ` : ''}VIEW ${quoteTable('mysql', ns, op.name)}${cols} AS ${stripTrailingSemicolons(op.select)}${check}`,
         ]
       }
       case 'createRoutine':
@@ -274,7 +273,7 @@ export const mysqlDdl: DdlBuilder = {
       }
       case 'createTrigger':
         return [
-          `CREATE ${definerClause(op.definer)}TRIGGER ${quoteTable('mysql', ns, op.name)} ${op.timing} ${op.event} ON ${quoteTable('mysql', ns, op.table)} FOR EACH ROW ${bare(op.body)}`,
+          `CREATE ${definerClause(op.definer)}TRIGGER ${quoteTable('mysql', ns, op.name)} ${op.timing} ${op.event} ON ${quoteTable('mysql', ns, op.table)} FOR EACH ROW ${stripTrailingSemicolons(op.body)}`,
         ]
       case 'createEvent': {
         const s = op.schedule
@@ -288,7 +287,7 @@ export const mysqlDdl: DdlBuilder = {
               ].join(' ')
         const comment = op.comment ? ` COMMENT ${mysqlLiteral(op.comment)}` : ''
         return [
-          `CREATE ${definerClause(op.definer)}EVENT ${quoteTable('mysql', ns, op.name)} ON SCHEDULE ${schedule} ON COMPLETION ${op.preserve ? 'PRESERVE' : 'NOT PRESERVE'} ${op.enabled ? 'ENABLE' : 'DISABLE'}${comment} DO ${bare(op.body)}`,
+          `CREATE ${definerClause(op.definer)}EVENT ${quoteTable('mysql', ns, op.name)} ON SCHEDULE ${schedule} ON COMPLETION ${op.preserve ? 'PRESERVE' : 'NOT PRESERVE'} ${op.enabled ? 'ENABLE' : 'DISABLE'}${comment} DO ${stripTrailingSemicolons(op.body)}`,
         ]
       }
       case 'enableEvent':

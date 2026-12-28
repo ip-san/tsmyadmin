@@ -48,8 +48,9 @@ function sequenceOfDefault(def: string | null): string | undefined {
 
 /** `name(identity arguments)` for DROP FUNCTION / PROCEDURE, read from a pg_get_functiondef statement. */
 function pgRoutineSignature(statement: string): string | null {
-  // The name may be quoted (and then contain spaces or parentheses) and schema-qualified.
-  const m = /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:FUNCTION|PROCEDURE)\s+((?:"(?:[^"]|"")*"|[^\s("])+)\(/i.exec(statement)
+  // The name may be quoted (and then contain spaces or parentheses) and schema-qualified. A doubled quote reads as
+  // two quoted parts side by side: allowed inside one as well, the ways to read it would double with each.
+  const m = /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:FUNCTION|PROCEDURE)\s+((?:"[^"]*"|[^\s("])+)\(/i.exec(statement)
   if (!m) return null
   // Argument list up to the matching parenthesis, split at top-level commas; DEFAULT expressions are not part
   // of a signature.

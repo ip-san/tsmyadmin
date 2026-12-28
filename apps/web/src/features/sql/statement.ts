@@ -1,4 +1,4 @@
-import { stripTrailingSemicolons } from '@/lib/sql-text.ts'
+import { stripTrailingSemicolons } from '@tsmyadmin/shared'
 
 /**
  * EXPLAIN only makes sense for exactly one statement. A `;` before the end means several — a conservative

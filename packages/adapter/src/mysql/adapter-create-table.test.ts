@@ -107,4 +107,11 @@ describe('MysqlAdapter.showCreateTable', () => {
       expect((await show([[/SHOW CREATE TABLE/, rows([['t', text]])]])).out).toEqual([text])
     }
   })
+
+  it('reads a long comment full of doubled quotes in its stride (the time used to double with each)', async () => {
+    const text = `CREATE TABLE \`t\` (\n  \`a\` int\n) ENGINE=InnoDB COMMENT='${"''".repeat(1000)}'`
+    const started = performance.now()
+    expect((await show([[/SHOW CREATE TABLE/, rows([['t', text]])]])).out).toEqual([text])
+    expect(performance.now() - started).toBeLessThan(1000)
+  })
 })

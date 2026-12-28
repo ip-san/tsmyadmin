@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { stripLiterals, WRAP_PREFIX, wrapReadOnly } from './read-wrap.ts'
+import { WRAP_PREFIX, wrapReadOnly } from './read-wrap.ts'
+import { stripLiterals } from './split.ts'
 
 const wrapped = (body: string, limit: number) => `${WRAP_PREFIX}${body}\n) AS _tsmyadmin LIMIT ${limit}`
 

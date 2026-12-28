@@ -330,7 +330,8 @@ export function readXmlTables(
   }))
 }
 
-const WIKI_ATTRIBUTES = /^\s*(?:[\w-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'|]+)\s*)+$/
+/** An unquoted value ends at a blank (it may hold `=`): were that optional, the ways to read `a=b=c…` would double with each. */
+const WIKI_ATTRIBUTES = /^\s*(?:[\w-]+\s*=\s*(?:"[^"]*"\s*|'[^']*'\s*|[^\s"'|]+(?:\s+|$)))+$/
 const wikiText = (raw: string): RowCell => {
   const text = decodeEntities(raw.trim().replace(/<br\s*\/?>/gi, '\n'))
   return text === "''NULL''" ? null : text
