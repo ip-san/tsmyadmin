@@ -237,6 +237,8 @@ export class MysqlAdapter extends BaseAdapter {
   private timeoutVariable: 'max_execution_time' | 'max_statement_time' = 'max_execution_time'
   /** Read from the first connection: MariaDB numbers its own errors from 4000 up, where MySQL 8 has other names. */
   private mariadb: boolean | null = null
+  /** Until a server says it does not know information_schema_stats_expiry. */
+  private hasStatsExpiry = true
 
   private async run(
     conn: PoolConnection,
@@ -254,6 +256,25 @@ export class MysqlAdapter extends BaseAdapter {
       if (mapped.code === 'CONNECTION_FAILED') this.broken.add(conn.connection)
       throw mapped
     }
+  }
+
+  /**
+   * The session's sql_mode, and the statistics cache off. MySQL 8 serves information_schema statistics (AUTO_INCREMENT,
+   * TABLE_ROWS, sizes) from a 24-hour cache by default; the structure pages must show what the server has now. One
+   * statement for both: this runs again after every script, and each statement is a round trip. An unknown variable
+   * fails the whole statement, so a server without it (5.7) gets the mode by itself, from then on at once.
+   */
+  private async setSessionMode(conn: PoolConnection): Promise<void> {
+    if (!this.mariadb && this.hasStatsExpiry) {
+      try {
+        await this.run(conn, `${SESSION_SQL_MODE}, SESSION information_schema_stats_expiry = 0`)
+        return
+      } catch (err) {
+        if (!(err instanceof AdapterError && err.nativeCode === 'ER_UNKNOWN_SYSTEM_VARIABLE')) throw err
+        this.hasStatsExpiry = false
+      }
+    }
+    await this.run(conn, SESSION_SQL_MODE)
   }
 
   protected async acquire(ns: Namespace): Promise<Conn> {
@@ -275,16 +296,7 @@ export class MysqlAdapter extends BaseAdapter {
     if (this.currentDatabase.get(core) !== ns.database) {
       try {
         await this.run(conn, `USE ${quoteIdent('mysql', ns.database)}`)
-        await this.run(conn, SESSION_SQL_MODE)
-        // MySQL 8 serves information_schema statistics (AUTO_INCREMENT, TABLE_ROWS, sizes) from a 24-hour cache
-        // by default; the structure pages must show what the server has now. MariaDB / 5.7 lack the variable.
-        if (!this.mariadb) {
-          try {
-            await this.run(conn, 'SET SESSION information_schema_stats_expiry = 0')
-          } catch (err) {
-            if (!(err instanceof AdapterError && err.nativeCode === 'ER_UNKNOWN_SYSTEM_VARIABLE')) throw err
-          }
-        }
+        await this.setSessionMode(conn)
         this.currentDatabase.set(core, ns.database)
       } catch (err) {
         this.currentDatabase.delete(core)

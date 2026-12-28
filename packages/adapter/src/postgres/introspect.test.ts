@@ -2,6 +2,7 @@ import type { Namespace } from '@tsmyadmin/shared'
 import { describe, expect, it } from 'vitest'
 import { rejectsWith } from '../test/ddl-helpers.ts'
 import { rows, scripted } from '../test/scripted-conn.ts'
+import { AdapterError } from '../types.ts'
 import {
   pgDescribeTable,
   pgListForeignKeys,
@@ -19,6 +20,13 @@ import {
 
 const SEP = String.fromCharCode(31)
 const ns: Namespace = { database: 'db', schema: 'app' }
+
+type Part = 'info' | 'cols' | 'idx' | 'fk' | 'refs'
+/** The answer to the one statement that describes a table: each part a JSON array of rows. */
+const described = (over: Partial<Record<Part, unknown[][]>> = {}): [RegExp, ReturnType<typeof rows>] => {
+  const parts = [over.info ?? [['r', null, 10, false, null]], over.cols, over.idx, over.fk, over.refs]
+  return [/^SELECT \(SELECT coalesce\(json_agg/, rows([parts.map((part) => JSON.stringify(part ?? []))])]
+}
 
 describe('pgListSchemas', () => {
   it('lists the names the catalog gives, in its order', async () => {
@@ -155,14 +163,7 @@ describe('pgListForeignKeys', () => {
 })
 
 describe('pgDescribeTable', () => {
-  const script = (over: Partial<Record<'info' | 'cols' | 'idx' | 'fk' | 'refs', unknown[][]>> = {}) =>
-    scripted([
-      [/SELECT c\.relkind, obj_description/, rows(over.info ?? [['r', null, 10, false, null]])],
-      [/LEFT JOIN pg_attrdef/, rows(over.cols ?? [])],
-      [/FROM pg_index i/, rows(over.idx ?? [])],
-      [/con\.conrelid = \$1::regclass/, rows(over.fk ?? [])],
-      [/con\.confrelid = \$1::regclass/, rows(over.refs ?? [])],
-    ])
+  const script = (over: Partial<Record<Part, unknown[][]>> = {}) => scripted([described(over)])
   const describe1 = async (over: Parameters<typeof script>[0] = {}, space = ns) => {
     const s = script(over)
     return { table: await pgDescribeTable(s.conn, space, 't'), asked: s.asked }
@@ -179,11 +180,21 @@ describe('pgDescribeTable', () => {
     )
   })
 
-  it('asks about the table by its quoted name, and by schema, name and separator for the first query', async () => {
+  it('says a table is not there when its quoted name leads nowhere, and passes any other failure on', async () => {
+    const failing = (nativeCode: string) => {
+      const err = new AdapterError('QUERY_FAILED', 'refused', undefined, { nativeCode })
+      return { ...script().conn, query: () => Promise.reject(err) }
+    }
+    for (const code of ['42P01', '3F000'])
+      await rejectsWith(pgDescribeTable(failing(code), ns, 't'), 'NOT_FOUND', /Table not found: app\.t/)
+    await rejectsWith(pgDescribeTable(failing('42501'), ns, 't'), 'QUERY_FAILED', /refused/)
+  })
+
+  it('asks everything in one statement: about the table by schema and name, and by its quoted name', async () => {
     const { asked } = await describe1()
-    expect(asked[0]?.params).toEqual(['app', 't', SEP])
-    expect(asked[1]?.params).toEqual(['"app"."t"'])
-    expect(asked[2]?.params).toEqual(['"app"."t"', SEP])
+    expect(asked.map((q) => q.params)).toEqual([['app', 't', SEP, '"app"."t"']])
+    // The four parts after the first are about that table.
+    expect(asked[0]?.text.match(/\$4::regclass/g)).toHaveLength(4)
   })
 
   it('reads the kind, comment, estimate, partitioning, children and parents of the relation', async () => {
@@ -527,30 +538,9 @@ describe('the questions the PostgreSQL readers ask, and the rows that come back 
   const noSchema: Namespace = { database: 'db' }
 
   it('asks every query of a table about that table: by its quoted name, and the public schema when none is named', async () => {
-    const s = scripted([
-      [/SELECT c\.relkind, obj_description/, rows([['r', null, 1, false, null]])],
-      [/LEFT JOIN pg_attrdef/, rows([])],
-      [/FROM pg_index i/, rows([])],
-      [/con\.conrelid = \$1::regclass/, rows([])],
-      [/con\.confrelid = \$1::regclass/, rows([])],
-    ])
+    const s = scripted([described()])
     await pgDescribeTable(s.conn, noSchema, 't')
-    expect(s.asked.map((q) => q.params)).toEqual([
-      ['public', 't', SEP],
-      ['"public"."t"'],
-      ['"public"."t"', SEP],
-      ['"public"."t"', SEP],
-      ['"public"."t"', SEP],
-    ])
-    const named = scripted([
-      [/SELECT c\.relkind, obj_description/, rows([['r', null, 1, false, null]])],
-      [/LEFT JOIN pg_attrdef/, rows([])],
-      [/FROM pg_index i/, rows([])],
-      [/con\.conrelid = \$1::regclass/, rows([])],
-      [/con\.confrelid = \$1::regclass/, rows([])],
-    ])
-    await pgDescribeTable(named.conn, ns, 't')
-    expect(named.asked.map((q) => q.params?.[0])).toEqual(['app', '"app"."t"', '"app"."t"', '"app"."t"', '"app"."t"'])
+    expect(s.asked.map((q) => q.params)).toEqual([['public', 't', SEP, '"public"."t"']])
   })
 
   it('reads a row that is shorter than the query, an absent value as none', async () => {

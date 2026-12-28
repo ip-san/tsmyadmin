@@ -14,7 +14,8 @@ import type {
 } from '@tsmyadmin/shared'
 import { type Conn, firstResult } from '../driver.ts'
 import { str, strOrNull } from '../sql/format.ts'
-import { COLUMN_HAS_SERIAL_SEQUENCE, SEQUENCE_BEHIND_COLUMN } from '../sql/pg-sequence.ts'
+import { PG_DESCRIBE_TABLE } from '../sql/pg-describe.ts'
+import { SEQUENCE_BEHIND_COLUMN } from '../sql/pg-sequence.ts'
 import { quoteTable } from '../sql/quote.ts'
 import { AdapterError } from '../types.ts'
 
@@ -166,36 +167,28 @@ export async function pgListIndexComments(conn: Conn, ns: Namespace): Promise<In
   }))
 }
 
-export async function pgDescribeTable(conn: Conn, ns: Namespace, table: string): Promise<TableSchema> {
-  const regclass = quoteTable('postgres', ns, table)
-  const info = firstResult(
-    await conn.query(
-      `SELECT c.relkind, obj_description(c.oid, 'pg_class'), c.reltuples,
-              c.relkind <> 'p' AND EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhparent = c.oid),
-              (SELECT string_agg(p.relname, $3 ORDER BY i.inhseqno) FROM pg_inherits i JOIN pg_class p ON p.oid = i.inhparent
-                 WHERE i.inhrelid = c.oid AND p.relnamespace = c.relnamespace AND NOT c.relispartition)
-       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-       WHERE n.nspname = $1 AND c.relname = $2`,
-      [ns.schema ?? 'public', table, SEP]
-    )
-  )
-  const infoRow = info.rows[0]
-  if (!infoRow) throw new AdapterError('NOT_FOUND', `Table not found: ${ns.schema ?? 'public'}.${table}`)
+const tableNotFound = (ns: Namespace, table: string) =>
+  new AdapterError('NOT_FOUND', `Table not found: ${ns.schema ?? 'public'}.${table}`)
 
-  const cols = firstResult(
-    await conn.query(
-      `SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, pg_get_expr(d.adbin, d.adrelid),
-              a.attidentity, a.attgenerated, col_description(a.attrelid, a.attnum), co.collname,
-              ${COLUMN_HAS_SERIAL_SEQUENCE}
-       FROM pg_attribute a
-       LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-       LEFT JOIN pg_collation co ON co.oid = a.attcollation AND a.attcollation <> 0 AND co.collname <> 'default'
-       WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped
-       ORDER BY a.attnum`,
-      [regclass]
-    )
-  )
-  const columns: ColumnDef[] = cols.rows.map((row) => {
+type Rows = (string | number | boolean | null)[][]
+
+async function describeParts(conn: Conn, ns: Namespace, table: string): Promise<[Rows, Rows, Rows, Rows, Rows]> {
+  const params = [ns.schema ?? 'public', table, SEP, quoteTable('postgres', ns, table)]
+  const res = await conn.query(PG_DESCRIBE_TABLE, params).catch((err: unknown) => {
+    // undefined_table / invalid_schema_name: the regclass of a table that is not there.
+    if (err instanceof AdapterError && /^(42P01|3F000)$/.test(err.nativeCode ?? '')) throw tableNotFound(ns, table)
+    throw err
+  })
+  const [info, cols, idx, fk, refs] = (firstResult(res).rows[0] ?? []).map((part) => JSON.parse(String(part)) as Rows)
+  return [info ?? [], cols ?? [], idx ?? [], fk ?? [], refs ?? []]
+}
+
+export async function pgDescribeTable(conn: Conn, ns: Namespace, table: string): Promise<TableSchema> {
+  const [info, cols, idx, fk, refs] = await describeParts(conn, ns, table)
+  const infoRow = info[0]
+  if (!infoRow) throw tableNotFound(ns, table)
+
+  const columns: ColumnDef[] = cols.map((row) => {
     const identity = str(row[4])
     const generated = str(row[5])
     let extra = ''
@@ -225,36 +218,10 @@ export async function pgDescribeTable(conn: Conn, ns: Namespace, table: string):
     }
   })
 
-  const idx = firstResult(
-    await conn.query(
-      `SELECT ic.relname, i.indisunique, i.indisprimary, am.amname,
-              (SELECT string_agg(CASE WHEN k.attnum = 0 THEN pg_get_indexdef(i.indexrelid, k.ord::int, true) ELSE a.attname END, $2 ORDER BY k.ord)
-               FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
-               LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
-               WHERE k.ord <= i.indnkeyatts),
-              pg_get_expr(i.indpred, i.indrelid, true),
-              pg_get_indexdef(i.indexrelid, 0, true), i.indisvalid, obj_description(i.indexrelid, 'pg_class'),
-              -- Still being built (concurrently, by this session or another): not valid yet, and nothing failed. Another
-              -- role's build is seen only with pg_read_all_stats (otherwise it is counted unusable, as before).
-              EXISTS (SELECT 1 FROM pg_stat_progress_create_index p
-                      WHERE p.index_relid = i.indexrelid
-                        AND p.datid = (SELECT oid FROM pg_database WHERE datname = current_database()))
-       FROM pg_index i
-       JOIN pg_class ic ON ic.oid = i.indexrelid
-       JOIN pg_am am ON am.oid = ic.relam
-       WHERE i.indrelid = $1::regclass
-         -- Not valid yet, and nothing failed: a partitioned table's index until each partition has its own, and an
-         -- index a constraint holds (DROP INDEX cannot take it). Left out, as they always were.
-         AND (i.indisvalid OR (ic.relkind = 'i'
-              AND NOT EXISTS (SELECT 1 FROM pg_constraint con WHERE con.conindid = i.indexrelid)))
-       ORDER BY i.indisprimary DESC, ic.relname`,
-      [regclass, SEP]
-    )
-  )
   // An index a concurrent build left unusable is named apart: nothing reads through it, so no caller may count on it.
   // One still being built is neither: it is not there yet, and dropping it would wait for the build and undo it.
-  const unusableIndexes = idx.rows.filter((row) => !bool(row[7]) && !bool(row[9])).map((row) => str(row[0]))
-  const indexes: IndexDef[] = idx.rows
+  const unusableIndexes = idx.filter((row) => !bool(row[7]) && !bool(row[9])).map((row) => str(row[0]))
+  const indexes: IndexDef[] = idx
     .filter((row) => bool(row[7]))
     .map((row) => ({
       name: str(row[0]),
@@ -269,44 +236,12 @@ export async function pgDescribeTable(conn: Conn, ns: Namespace, table: string):
     }))
   const primaryKey = indexes.find((i) => i.primary)?.columns ?? []
 
-  const fk = firstResult(
-    await conn.query(
-      `SELECT con.conname, nr.nspname, cr.relname, con.confupdtype, con.confdeltype,
-              (SELECT string_agg(a.attname, $2 ORDER BY x.ord) FROM unnest(con.conkey) WITH ORDINALITY AS x(attnum, ord)
-                 JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = x.attnum),
-              (SELECT string_agg(a.attname, $2 ORDER BY x.ord) FROM unnest(con.confkey) WITH ORDINALITY AS x(attnum, ord)
-                 JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = x.attnum),
-              NULL
-       FROM pg_constraint con
-       JOIN pg_class cr ON cr.oid = con.confrelid
-       JOIN pg_namespace nr ON nr.oid = cr.relnamespace
-       WHERE con.conrelid = $1::regclass AND con.contype = 'f'
-         AND NOT EXISTS (SELECT 1 FROM pg_constraint p WHERE p.oid = con.conparentid AND p.conrelid = con.conrelid)
-       ORDER BY con.conname`,
-      [regclass, SEP]
-    )
-  )
-  const foreignKeys = fk.rows.map((row): ForeignKeyDef => {
+  const foreignKeys = fk.map((row): ForeignKeyDef => {
     const { table: _, ...key } = foreignKeyRow(ns, row)
     return key
   })
 
-  const refs = firstResult(
-    await conn.query(
-      `SELECT con.conname, nf.nspname, cf.relname,
-              (SELECT string_agg(a.attname, $2 ORDER BY x.ord) FROM unnest(con.conkey) WITH ORDINALITY AS x(attnum, ord)
-                 JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = x.attnum),
-              (SELECT string_agg(a.attname, $2 ORDER BY x.ord) FROM unnest(con.confkey) WITH ORDINALITY AS x(attnum, ord)
-                 JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = x.attnum)
-       FROM pg_constraint con
-       JOIN pg_class cf ON cf.oid = con.conrelid
-       JOIN pg_namespace nf ON nf.oid = cf.relnamespace
-       WHERE con.confrelid = $1::regclass AND con.contype = 'f'
-       ORDER BY nf.nspname, cf.relname, con.conname`,
-      [regclass, SEP]
-    )
-  )
-  const referencedBy: ReferencingKeyDef[] = refs.rows.map((row) => ({
+  const referencedBy: ReferencingKeyDef[] = refs.map((row) => ({
     name: str(row[0]),
     fromNamespace: { database: ns.database, schema: str(row[1]) },
     fromTable: str(row[2]),
