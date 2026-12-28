@@ -4,6 +4,26 @@ import type { ConformanceEnv, DdlHelpers } from './env.ts'
 /** Conformance of `ddl`: objects (in the order they have always run in). */
 export function describeDdlObjects(env: ConformanceEnv, { runScript, firstValue }: DdlHelpers): void {
   const { ns, dialect, scratch, exec, execOk } = env
+  it('answers with the new structure right after a change, even while an older read is still running', async () => {
+    const table = 'zz_structure_read'
+    await execOk(`DROP TABLE IF EXISTS ${table}`)
+    await execOk(`CREATE TABLE ${table} (id INT PRIMARY KEY)`)
+    const names = async () => (await env.db.describeTable(ns, table)).columns.map((c) => c.name)
+    try {
+      for (let i = 0; i < 5; i++) {
+        const [one, two] = await Promise.all([names(), names()])
+        expect(two).toEqual(one)
+        const change = execOk(`ALTER TABLE ${table} ADD COLUMN c${i} INT`)
+        const during = names()
+        await change
+        expect(await names()).toContain(`c${i}`)
+        await during
+      }
+    } finally {
+      await execOk(`DROP TABLE ${table}`)
+    }
+  })
+
   it('creates a view, a function and a procedure whose bodies hold statements of their own', async () => {
     const view = `${scratch}_v`
     const fn = `${scratch}_fn`

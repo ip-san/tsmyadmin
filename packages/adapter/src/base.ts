@@ -62,6 +62,7 @@ import {
   quoteLiteral,
 } from '@tsmyadmin/shared'
 import { type Canceller, type Conn, firstResult } from './driver.ts'
+import { SharedReads } from './shared-reads.ts'
 import { bufferToCell, DISPLAY, toDbValue, UNCAPPED } from './sql/cells.ts'
 import { columnProfileOn } from './sql/column-profile.ts'
 import {
@@ -130,6 +131,7 @@ export abstract class BaseAdapter implements DatabaseAdapter {
   abstract explainPlan(ns: Namespace, sql: string, opts?: ExplainOptions): Promise<ExplainResult>
   abstract hypotheticalPlan(ns: Namespace, sql: string, indexes: HypotheticalIndex[]): Promise<ExplainResult>
   abstract analyzePlan(ns: Namespace, sql: string, timeoutMs: number, queryId?: string): Promise<ExplainResult>
+  protected readonly structures = new SharedReads<TableSchema>()
   abstract describeTable(ns: Namespace, table: string): Promise<TableSchema>
   abstract tableStats(ns: Namespace, table: string): Promise<TableStats>
   abstract databaseGrants(database: string): Promise<DatabaseGrant[]>
@@ -784,7 +786,8 @@ export abstract class BaseAdapter implements DatabaseAdapter {
   }
 
   executeSql(ns: Namespace, script: string, opts: ExecuteOptions): Promise<StatementResult[]> {
-    return this.scripts.execute(ns, script, opts)
+    // What it changed must not be answered from a read that began before.
+    return this.scripts.execute(ns, script, opts).finally(() => this.structures.forget())
   }
 
   /** Cancels a registered run. Waits up to `waitMs` for the run to reach the server (pool acquisition). */
