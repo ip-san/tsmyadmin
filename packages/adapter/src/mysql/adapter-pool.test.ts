@@ -38,6 +38,11 @@ describe('MysqlAdapter pool', () => {
     expect(created[2]?.options).not.toHaveProperty('database')
   })
 
+  it('lets the driver ask the server for its public key, which MySQL 8 accounts need without TLS', () => {
+    poolOf(new MysqlAdapter(config))
+    expect(created[0]?.options).toMatchObject({ allowPublicKeyRetrieval: true })
+  })
+
   it('reads values the way the rest of the tool expects them', () => {
     poolOf(new MysqlAdapter(config))
     expect(created[0]?.options).toMatchObject({

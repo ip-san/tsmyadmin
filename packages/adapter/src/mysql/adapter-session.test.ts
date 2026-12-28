@@ -49,6 +49,7 @@ describe('MysqlAdapter: the connection that cancels statements', () => {
       port: 3307,
       user: 'u',
       password: 'secret',
+      allowPublicKeyRetrieval: true,
       connectTimeout: 10_000,
     })
   })
