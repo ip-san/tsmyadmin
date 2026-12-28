@@ -1,4 +1,4 @@
-<!-- translated-from: docs/operations.md sha256:6d1b117ac7ed8db617846c548a752e0907fbb5d4a42e6e24160eaccf9ca9669a -->
+<!-- translated-from: docs/operations.md sha256:1d640b92d4a86654c75ed07b57ba411f53a02e7bfcf27937939e008aa16ec41d -->
 
 # Operations guide
 
@@ -139,7 +139,7 @@ Measured on local Docker (MySQL 8.4 / PostgreSQL 17) against a 200,000-row, 4-co
 
 | Situation | tsmyadmin | phpMyAdmin |
 |---|---|---|
-| 100 people browsing a table (pages per second; share that failed) | 415, none failed | 61, 3–14% failed |
+| 100 people browsing a table (pages per second; share that failed) | 623, none failed | 51, 6–32% failed |
 | 12 people opening a table of 8 MB values at once | All 12 get it (2.8 s) | 3 get it, 9 fail |
 | 20 people opening the same table at once | All 20 get it (4.8 s) | 1–3 get it, the rest fail |
 | 4 people exporting a million rows at once | 5.7 s | 8.6 s |
@@ -148,7 +148,7 @@ Measured on local Docker (MySQL 8.4 / PostgreSQL 17) against a 200,000-row, 4-co
 - **tsmyadmin is one process**, so running out of memory ends it for everybody; with phpMyAdmin only the person who asked fails. If many people open values larger than 8 MB, leave memory to spare. The 20 people above took about 720 MB at most.
 - A SQL result full of large values takes more memory in tsmyadmin (a thousand rows of 100 kB for 12 people: about 570 MB against 140 MB). phpMyAdmin shows 25 rows at a time and only the beginning of each value.
 
-On **PostgreSQL 17** (tsmyadmin alone, as phpMyAdmin does not support it: `bun run load-test -- --postgres`) nothing failed in the same situations either. Medians of three rounds: 115 pages per second for 100 people browsing, 5.5 s for 20 people opening the table of 8 MB values at once (about 680 MB at most; others browsing meanwhile may wait around 1.8 s), and 6.3 s for 4 people exporting a million rows at once.
+On **PostgreSQL 17** (tsmyadmin alone, as phpMyAdmin does not support it: `bun run load-test -- --postgres`) nothing failed in the same situations either. Medians of three rounds: 157 pages per second for 100 people browsing, 5.5 s for 20 people opening the table of 8 MB values at once (about 680 MB at most; others browsing meanwhile may wait around 1.8 s), and 6.3 s for 4 people exporting a million rows at once.
 
 ## A user with few privileges
 
