@@ -208,6 +208,19 @@ jobs:
         with:
           bun-version: 1.5.0
       - run: bun install --frozen-lockfile
+      # WebKit needs 140 MB of system packages, and the Ubuntu mirror is at times very slow (19 minutes, once): what
+      # was downloaded is kept between runs. Only the packages: apt still checks each against the archive's list.
+      - name: Keep downloaded system packages
+        id: apt
+        run: |
+          mkdir -p "$RUNNER_TEMP/apt/partial"
+          echo "Dir::Cache::Archives \"$RUNNER_TEMP/apt\";" | sudo tee /etc/apt/apt.conf.d/99-kept-archives
+          echo "image=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/apt/*.deb
+          key: apt-${{ matrix.browser }}-${{ steps.apt.outputs.image }}-${{ hashFiles('bun.lock') }}
+          restore-keys: apt-${{ matrix.browser }}-
       - name: Load fixtures
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq mysql-client postgresql-client >/dev/null
@@ -222,6 +235,8 @@ jobs:
           # Installed for the server's version, or this step fails here rather than as a conformance mystery later.
           docker exec ${{ job.services.postgres.id }} test -f "/usr/share/postgresql/$major/extension/hypopg.control"
       - run: bunx playwright install --with-deps ${{ matrix.browser }}
+      # Packages that newer ones replaced are not carried on to the next run.
+      - run: sudo apt-get autoclean -qq
       # The Playwright webServer command builds the SPA itself.
       # Visual regression baselines are platform-specific (fonts) and maintained locally; CI runs functional + a11y
       # on Chromium and the functional specs on WebKit (Safari's focus, cookie and input behaviour differ).
