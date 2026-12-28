@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { BaseAdapter } from '../base.ts'
 import type { MysqlAdapter } from '../mysql/adapter.ts'
+import { chunkSize } from '../sql/insert.ts'
 import { AdapterError } from '../types.ts'
 import { affecting, type Dialect, ns, rig } from './base-rig.ts'
 import { type Answer, fail, rows } from './scripted-conn.ts'
@@ -15,15 +15,15 @@ const adapterFor = (dialect: Dialect, script: [RegExp, Answer][] = [[/^(INSERT|R
   rig(dialect, { rules: script })
 const statements = (asked: { text: string }[]) => asked.map((q) => q.text)
 
-describe('BaseAdapter.chunkSize', () => {
+describe('chunkSize', () => {
   it('is 500 rows for few columns, fewer as columns grow to keep under 30000 values, never below 1', () => {
-    expect(BaseAdapter.chunkSize(1)).toBe(500)
-    expect(BaseAdapter.chunkSize(60)).toBe(500)
-    expect(BaseAdapter.chunkSize(61)).toBe(491)
-    expect(BaseAdapter.chunkSize(100)).toBe(300)
-    expect(BaseAdapter.chunkSize(30_000)).toBe(1)
-    expect(BaseAdapter.chunkSize(100_000)).toBe(1)
-    expect(BaseAdapter.chunkSize(0)).toBe(500)
+    expect(chunkSize(1)).toBe(500)
+    expect(chunkSize(60)).toBe(500)
+    expect(chunkSize(61)).toBe(491)
+    expect(chunkSize(100)).toBe(300)
+    expect(chunkSize(30_000)).toBe(1)
+    expect(chunkSize(100_000)).toBe(1)
+    expect(chunkSize(0)).toBe(500)
   })
 })
 

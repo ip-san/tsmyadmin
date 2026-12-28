@@ -1,5 +1,7 @@
 /** What the database-wide search and the LIKE filters need to know about column types and user text. */
-import type { Dialect } from '@tsmyadmin/shared'
+import type { ColumnDef, Dialect, Namespace, SearchOptions } from '@tsmyadmin/shared'
+import { EXACT_COUNT_MAX_ROWS, quoteLiteral } from '@tsmyadmin/shared'
+import { Params, quoteIdent, quoteTable } from './quote.ts'
 
 /**
  * Column types the database-wide search skips, per dialect, matched on the type name as the catalog prints it.
@@ -32,4 +34,56 @@ export function isSearchableType(dialect: Dialect, dataType: string): boolean {
  */
 export function escapeLike(text: string): string {
   return text.replaceAll('!', '!!').replaceAll('%', '!%').replaceAll('_', '!_')
+}
+
+export interface TableSearch {
+  /** The columns looked in. */
+  columns: string[]
+  countSql: string
+  params: unknown[]
+  /** For the SQL tab: the matching rows, and their deletion, with the term written in. */
+  sql: string
+  deleteSql: string
+}
+
+/** The statements that look for `term` in a table; null when no column can be searched. */
+export function searchSql(
+  d: Dialect,
+  ns: Namespace,
+  table: string,
+  all: readonly ColumnDef[],
+  term: string,
+  options: SearchOptions
+): TableSearch | null {
+  const mode = options.mode ?? 'phrase'
+  const only = options.column?.trim().toLowerCase()
+  // Columns whose values have no readable text form are skipped (see UNSEARCHABLE_TYPE).
+  const columns = all
+    .filter((c) => isSearchableType(d, c.dataType) && (!only || c.name.toLowerCase().includes(only)))
+    .map((c) => c.name)
+  if (columns.length === 0) return null
+  const tableSql = quoteTable(d, ns, table)
+  // Same meaning of "contains" as the browse filter: the term is literal, wildcards added here. Case-insensitive
+  // on both servers — MySQL through the connection's collation, PostgreSQL with ILIKE / ~* — as phpMyAdmin
+  // searches. A regular expression is the server's own.
+  const words = mode === 'any' || mode === 'all' ? term.split(/\s+/).filter((w) => w !== '') : [term]
+  const text = (c: string) => (d === 'mysql' ? `CAST(${quoteIdent(d, c)} AS CHAR)` : `${quoteIdent(d, c)}::text`)
+  const match = (bind: (v: string) => string) => {
+    const one = (c: string, w: string) =>
+      mode === 'regexp'
+        ? `${text(c)} ${d === 'mysql' ? 'REGEXP' : '~*'} ${bind(w)}`
+        : `${text(c)} ${d === 'mysql' ? 'LIKE' : 'ILIKE'} ${bind(`%${escapeLike(w)}%`)} ESCAPE '!'`
+    // A word matches the row when any column holds it; "all" needs every word, the others any.
+    const perWord = words.map((w) => `(${columns.map((c) => one(c, w)).join(' OR ')})`)
+    return perWord.join(mode === 'all' ? ' AND ' : ' OR ')
+  }
+  const params = new Params(d)
+  const where = match((v) => params.add(v))
+  // Bounded like the browse count: a term that matches most of a huge table is still one limited scan.
+  const countSql = `SELECT COUNT(*) FROM (SELECT 1 FROM ${tableSql} WHERE ${where} LIMIT ${params.add(EXACT_COUNT_MAX_ROWS + 1)}) AS tsmyadmin_search`
+  // For the SQL tab, where it is edited and run: the term is written in as a literal there.
+  const literalWhere = match((v) => quoteLiteral(d, v))
+  const sql = `SELECT * FROM ${tableSql} WHERE ${literalWhere}`
+  const deleteSql = `DELETE FROM ${tableSql} WHERE ${literalWhere}`
+  return { columns, countSql, params: params.values, sql, deleteSql }
 }

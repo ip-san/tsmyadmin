@@ -26,7 +26,6 @@ import type {
   Partitioning,
   ProcessInfo,
   ProfileStage,
-  QueryBuilderCondition,
   QueryBuilderResult,
   QueryBuilderSpec,
   ReferenceCheck,
@@ -59,26 +58,18 @@ import {
   EXACT_COUNT_MAX_ROWS,
   isViewKind,
   MAX_BINARY_BYTES,
-  quoteLiteral,
 } from '@tsmyadmin/shared'
 import { type Canceller, type Conn, firstResult } from './driver.ts'
 import { SharedReads } from './shared-reads.ts'
-import { bufferToCell, DISPLAY, toDbValue, UNCAPPED } from './sql/cells.ts'
+import { bufferToCell, DISPLAY, UNCAPPED } from './sql/cells.ts'
 import { columnProfileOn } from './sql/column-profile.ts'
-import {
-  bitLiteral,
-  buildKeyWhere,
-  buildWhere,
-  type ConditionHooks,
-  conditionSql,
-  TEXT_OPS,
-  writeValue,
-} from './sql/conditions.ts'
+import { buildKeyWhere, buildWhere, type ConditionHooks, writeValue } from './sql/conditions.ts'
 import { deleteImpactOn } from './sql/delete-impact.ts'
-import { joinSql, joinSteps } from './sql/join-plan.ts'
+import { insertRowsOn, insertRowsSql, insertStatement } from './sql/insert.ts'
+import { querySql } from './sql/query-builder.ts'
 import { Params, quoteIdent, quoteTable } from './sql/quote.ts'
 import { checkReferencesOn } from './sql/references.ts'
-import { escapeLike, isSearchableType } from './sql/search.ts'
+import { searchSql } from './sql/search.ts'
 import { ScriptRunner } from './sql-console.ts'
 import {
   AdapterError,
@@ -104,11 +95,6 @@ export const READ_CELL_MAX_BYTES = 64 * 1024 * 1024
 export function countMode(estimate: number | null, threshold = EXACT_COUNT_MAX_ROWS): 'exact' | 'estimate' {
   return estimate !== null && estimate > threshold ? 'estimate' : 'exact'
 }
-
-/** MySQL's error number for a duplicate key. */
-const DUPLICATE_ENTRY = 1062
-/** Warnings an insert reports back at most (a file with a thousand bad values must not return a thousand lines). */
-const MAX_INSERT_WARNINGS = 20
 
 /**
  * Dialect-independent implementation of browsing, row mutation and script execution.
@@ -356,39 +342,11 @@ export abstract class BaseAdapter implements DatabaseAdapter {
     options: SearchOptions = {}
   ): Promise<TableSearchResult> {
     const schema = await this.describeTable(ns, table)
-    const d = this.dialect
-    const mode = options.mode ?? 'phrase'
-    const only = options.column?.trim().toLowerCase()
-    // Columns whose values have no readable text form are skipped (see UNSEARCHABLE_TYPE).
-    const columns = schema.columns
-      .filter((c) => isSearchableType(d, c.dataType) && (!only || c.name.toLowerCase().includes(only)))
-      .map((c) => c.name)
-    if (columns.length === 0) return { total: 0, count: 'exact', columns: [], sql: '', deleteSql: '' }
-    const tableSql = quoteTable(d, ns, table)
-    // Same meaning of "contains" as the browse filter: the term is literal, wildcards added here. Case-insensitive
-    // on both servers — MySQL through the connection's collation, PostgreSQL with ILIKE / ~* — as phpMyAdmin
-    // searches. A regular expression is the server's own.
-    const words = mode === 'any' || mode === 'all' ? term.split(/\s+/).filter((w) => w !== '') : [term]
-    const text = (c: string) => (d === 'mysql' ? `CAST(${quoteIdent(d, c)} AS CHAR)` : `${quoteIdent(d, c)}::text`)
-    const match = (bind: (v: string) => string) => {
-      const one = (c: string, w: string) =>
-        mode === 'regexp'
-          ? `${text(c)} ${d === 'mysql' ? 'REGEXP' : '~*'} ${bind(w)}`
-          : `${text(c)} ${d === 'mysql' ? 'LIKE' : 'ILIKE'} ${bind(`%${escapeLike(w)}%`)} ESCAPE '!'`
-      // A word matches the row when any column holds it; "all" needs every word, the others any.
-      const perWord = words.map((w) => `(${columns.map((c) => one(c, w)).join(' OR ')})`)
-      return perWord.join(mode === 'all' ? ' AND ' : ' OR ')
-    }
-    const params = new Params(d)
-    const where = match((v) => params.add(v))
-    // Bounded like the browse count: a term that matches most of a huge table is still one limited scan.
-    const countSql = `SELECT COUNT(*) FROM (SELECT 1 FROM ${tableSql} WHERE ${where} LIMIT ${params.add(EXACT_COUNT_MAX_ROWS + 1)}) AS tsmyadmin_search`
-    // For the SQL tab, where it is edited and run: the term is written in as a literal there.
-    const literalWhere = match((v) => quoteLiteral(d, v))
-    const sql = `SELECT * FROM ${tableSql} WHERE ${literalWhere}`
-    const deleteSql = `DELETE FROM ${tableSql} WHERE ${literalWhere}`
+    const search = searchSql(this.dialect, ns, table, schema.columns, term, options)
+    if (!search) return { total: 0, count: 'exact', columns: [], sql: '', deleteSql: '' }
+    const { columns, countSql, params, sql, deleteSql } = search
     return this.withConn(ns, async (conn) => {
-      const cell = firstResult(await conn.query(countSql, params.values)).rows[0]?.[0]
+      const cell = firstResult(await conn.query(countSql, params)).rows[0]?.[0]
       const counted = typeof cell === 'number' ? cell : Number(cell ?? 0)
       const bounded = counted > EXACT_COUNT_MAX_ROWS
       return {
@@ -499,77 +457,12 @@ export abstract class BaseAdapter implements DatabaseAdapter {
   }
 
   async buildQuery(ns: Namespace, spec: QueryBuilderSpec): Promise<QueryBuilderResult> {
-    const d = this.dialect
     if (new Set(spec.tables).size !== spec.tables.length)
       throw new AdapterError('VALIDATION', 'Each table can be listed only once')
     const schemas = new Map<string, TableSchema>()
     // One at a time: the session's pool is small, and structure reads are quick.
     for (const table of spec.tables) schemas.set(table, await this.describeTable(ns, table))
-    const typeOf = (ref: { table: string; column: string }): string => {
-      const column = schemas.get(ref.table)?.columns.find((c) => c.name === ref.column)
-      if (!column) throw new AdapterError('NOT_FOUND', `Unknown column: ${ref.table}.${ref.column}`)
-      return column.dataType
-    }
-    // Columns are qualified by the bare table name, which FROM leaves in scope in both dialects.
-    const ref = (r: { table: string; column: string }) => `${quoteIdent(d, r.table)}.${quoteIdent(d, r.column)}`
-    const literal = (v: InputCell) => quoteLiteral(d, String(v))
-
-    const select = spec.columns
-      .filter((c) => c.show)
-      .map((c) => {
-        typeOf(c)
-        return c.alias === '' ? ref(c) : `${ref(c)} AS ${quoteIdent(d, c.alias)}`
-      })
-    const condition = (c: QueryBuilderCondition) => {
-      const type = typeOf(c)
-      // MySQL compares BIT through the bytes bound for it (see keyParam): a quoted '170' would be read as the
-      // bytes of the text "170". The number is written as those bytes instead.
-      const bitCompare = d === 'mysql' && /^bit\b/i.test(type) && !TEXT_OPS.has(c.op)
-      return conditionSql(this.hooks, ref(c), c, type, bitCompare ? bitLiteral : literal)
-    }
-    const groups = spec.where.map((g) => g.map(condition).join(' AND '))
-    const order = spec.columns
-      .filter((c) => c.sort !== null)
-      .map((c) => {
-        typeOf(c)
-        return `${ref(c)} ${c.sort === 'desc' ? 'DESC' : 'ASC'}`
-      })
-
-    const joins = joinSteps(d, ns, spec.tables, schemas, spec.joins)
-    const lines = [
-      `SELECT ${spec.distinct ? 'DISTINCT ' : ''}${select.length === 0 ? '*' : select.join(', ')}`,
-      `FROM ${quoteTable(d, ns, spec.tables[0] ?? '')}`,
-      ...joinSql(d, ns, joins),
-    ]
-    const typed = (spec.whereSql ?? '').trim()
-    const built = groups.length === 1 ? groups[0] : groups.length > 1 ? groups.map((g) => `(${g})`).join(' OR ') : ''
-    // Typed SQL goes in its own parentheses, so an OR in it cannot escape the AND with the built conditions.
-    const where = [built && typed && groups.length > 1 ? `(${built})` : built, typed && `(${typed})`].filter(Boolean)
-    if (where.length > 0) lines.push(`WHERE ${where.join(' AND ')}`)
-    if (order.length > 0) lines.push(`ORDER BY ${order.join(', ')}`)
-    if (spec.limit != null) lines.push(`LIMIT ${spec.limit}`)
-    return { sql: lines.join('\n'), joins }
-  }
-
-  private insertStatement(
-    ns: Namespace,
-    table: string,
-    values: RowValues,
-    ignore: boolean
-  ): { sql: string; params: unknown[] } {
-    const d = this.dialect
-    const names = Object.keys(values)
-    const params = new Params(d)
-    const verb = d === 'mysql' && ignore ? 'INSERT IGNORE' : 'INSERT'
-    const head =
-      names.length === 0
-        ? d === 'mysql'
-          ? `${verb} INTO ${quoteTable(d, ns, table)} () VALUES ()`
-          : `${verb} INTO ${quoteTable(d, ns, table)} DEFAULT VALUES`
-        : `${verb} INTO ${quoteTable(d, ns, table)} (${names.map((n) => quoteIdent(d, n)).join(', ')}) VALUES (${names
-            .map((n) => writeValue(this.dialect, params, values[n] ?? null))
-            .join(', ')})`
-    return { sql: d === 'postgres' && ignore ? `${head} ON CONFLICT DO NOTHING` : head, params: params.values }
+    return querySql(this.hooks, ns, spec, schemas)
   }
 
   async insertRow(
@@ -578,7 +471,7 @@ export abstract class BaseAdapter implements DatabaseAdapter {
     values: RowValues,
     options: { ignore?: boolean } = {}
   ): Promise<{ affectedRows: number }> {
-    const { sql, params } = this.insertStatement(ns, table, values, options.ignore === true)
+    const { sql, params } = insertStatement(this.dialect, ns, table, values, options.ignore === true)
     return this.withConn(ns, async (conn) => {
       const r = firstResult(await conn.query(sql, params))
       return { affectedRows: r.affectedRows }
@@ -586,17 +479,12 @@ export abstract class BaseAdapter implements DatabaseAdapter {
   }
 
   insertPreview(ns: Namespace, table: string, values: RowValues, options: { ignore?: boolean } = {}): InsertPreview {
-    const { sql, params } = this.insertStatement(ns, table, values, options.ignore === true)
+    const { sql, params } = insertStatement(this.dialect, ns, table, values, options.ignore === true)
     // What the driver would be given, as wire cells: bytes as base64, the rest as they are.
     return {
       sql,
       params: params.map((p) => (Buffer.isBuffer(p) ? { $bin: p.toString('base64') } : (p as Cell))),
     }
-  }
-
-  /** Rows per INSERT statement, bounded so PostgreSQL's 65535-parameter limit is never hit. */
-  static chunkSize(columnCount: number): number {
-    return Math.max(1, Math.min(500, Math.floor(30_000 / Math.max(1, columnCount))))
   }
 
   async insertRows(
@@ -607,67 +495,21 @@ export abstract class BaseAdapter implements DatabaseAdapter {
     options: InsertRowsOptions = {}
   ): Promise<{ affectedRows: number; warnings?: string[] }> {
     if (columns.length === 0) throw new AdapterError('QUERY_FAILED', 'insertRows requires at least one column')
-    const d = this.dialect
-    // A PostgreSQL identity column declared ALWAYS refuses explicit values without OVERRIDING SYSTEM VALUE.
-    const overriding = d === 'postgres' && options.overriding ? ' OVERRIDING SYSTEM VALUE' : ''
-    const mysqlVerb =
-      options.onDuplicate === 'replace' ? 'REPLACE' : options.onDuplicate === 'ignore' ? 'INSERT IGNORE' : 'INSERT'
-    const verb = d === 'mysql' ? mysqlVerb : 'INSERT'
-    const head = `${verb} INTO ${quoteTable(d, ns, table)} (${columns.map((c) => quoteIdent(d, c)).join(', ')})${overriding} VALUES `
-    // PostgreSQL has neither: a conflicting row is skipped, or its key's other columns are rewritten.
-    const rest = columns.filter((c) => !(options.keyColumns ?? []).includes(c))
-    if (d === 'postgres' && options.onDuplicate === 'replace' && (options.keyColumns ?? []).length === 0)
-      throw new AdapterError('VALIDATION', 'Replacing rows needs a primary key on the table')
-    const tail =
-      d !== 'postgres' || !options.onDuplicate
-        ? ''
-        : options.onDuplicate === 'ignore' || rest.length === 0
-          ? ' ON CONFLICT DO NOTHING'
-          : ` ON CONFLICT (${(options.keyColumns ?? []).map((c) => quoteIdent(d, c)).join(', ')}) DO UPDATE SET ${rest.map((c) => `${quoteIdent(d, c)} = EXCLUDED.${quoteIdent(d, c)}`).join(', ')}`
-    const chunk = BaseAdapter.chunkSize(columns.length)
+    const statement = insertRowsSql(this.dialect, ns, table, columns, options)
     const it = rows[Symbol.iterator]()
-    let first = it.next()
+    const first = it.next()
     if (first.done) return { affectedRows: 0 }
     // One transaction for the whole batch (all or nothing); rows are consumed as they come, a chunk at a time.
-    return this.withTransaction(ns, async (conn) => {
-      let affected = 0
-      let offset = 0
-      // INSERT IGNORE turns more than a key clash into a warning (a value cut to fit, a bad conversion): what it let
-      // pass is read back after each statement and handed to the caller, which says so rather than saying nothing.
-      const warnings: string[] = []
-      while (!first.done) {
-        const batch: Cell[][] = []
-        while (!first.done && batch.length < chunk) {
-          batch.push(first.value)
-          first = it.next()
-        }
-        const params = new Params(d)
-        const values = batch
-          .map((row) => `(${columns.map((_, j) => params.add(toDbValue(row[j] ?? null))).join(', ')})`)
-          .join(', ')
-        try {
-          const r = firstResult(await conn.query(head + values + tail, params.values))
-          affected += r.affectedRows
-          if (d === 'mysql' && options.onDuplicate === 'ignore') {
-            for (const w of firstResult(await conn.query('SHOW WARNINGS')).rows) {
-              // 1062 is the duplicate key itself, which is what was asked to be left out.
-              if (Number(w[1]) !== DUPLICATE_ENTRY && warnings.length < MAX_INSERT_WARNINGS) warnings.push(String(w[2]))
-            }
-          }
-        } catch (err) {
-          const e = err instanceof AdapterError ? err : this.toAdapterError(err)
-          // MySQL names the failing row of the statement; PostgreSQL does not — the batch is the best it gets.
-          const at = /\bat row (\d+)/i.exec(e.detail ?? e.message)
-          throw new AdapterError(e.code, e.message, e.detail, {
-            ...(e.nativeCode ? { nativeCode: e.nativeCode } : {}),
-            ...(e.position ? { position: e.position } : {}),
-            rows: at ? [offset + Number(at[1]) - 1, offset + Number(at[1]) - 1] : [offset, offset + batch.length - 1],
-          })
-        }
-        offset += batch.length
-      }
-      return { affectedRows: affected, ...(warnings.length > 0 ? { warnings } : {}) }
-    })
+    return this.withTransaction(ns, (conn) =>
+      insertRowsOn(conn, {
+        dialect: this.dialect,
+        statement,
+        columns,
+        first,
+        rest: it,
+        toAdapterError: (err) => this.toAdapterError(err),
+      })
+    )
   }
 
   async updateRow(ns: Namespace, table: string, key: RowKey, values: RowValues): Promise<{ affectedRows: number }> {
