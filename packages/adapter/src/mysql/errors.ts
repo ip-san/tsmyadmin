@@ -1,3 +1,4 @@
+import { tlsError } from '../tls.ts'
 import { AdapterError, type AdapterErrorCode } from '../types.ts'
 
 const AUTH_CODES = new Set(['ER_ACCESS_DENIED_ERROR', 'ER_ACCESS_DENIED_NO_PASSWORD_ERROR'])
@@ -56,6 +57,8 @@ const MARIADB_ERRNO_NAMES: Record<number, string> = {
  */
 export function mapMysqlError(err: unknown, mariadb: boolean): AdapterError {
   if (err instanceof AdapterError) return err
+  const tls = tlsError(err)
+  if (tls) return tls
   const e = err as { code?: unknown; sqlMessage?: unknown; message?: unknown; errno?: unknown }
   // mysql2 names errno values after MySQL 8; a MariaDB-only number (1969, 4000+) needs its own name.
   const mariadbNumber = mariadb && typeof e.errno === 'number' && (e.errno >= 4000 || e.errno in MARIADB_ERRNO_NAMES)

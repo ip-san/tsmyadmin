@@ -38,6 +38,13 @@ describe('MysqlAdapter pool', () => {
     expect(created[2]?.options).not.toHaveProperty('database')
   })
 
+  it('applies the transport asked for', () => {
+    poolOf(new MysqlAdapter(config))
+    expect(created[0]?.options).toMatchObject({ allowPublicKeyRetrieval: false })
+    poolOf(new MysqlAdapter({ ...config, tls: { ca: 'PEM' } }))
+    expect(created[1]?.options.ssl).toMatchObject({ ca: 'PEM', rejectUnauthorized: true, verifyIdentity: true })
+  })
+
   it('reads values the way the rest of the tool expects them', () => {
     poolOf(new MysqlAdapter(config))
     expect(created[0]?.options).toMatchObject({

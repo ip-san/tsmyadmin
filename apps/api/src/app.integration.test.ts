@@ -5,6 +5,7 @@ import { afterAll, describe, expect, it } from 'vitest'
 import { z } from 'zod'
 import { createApp } from './app.ts'
 import { loadConfig } from './config.ts'
+import { withTransport } from './lib/db-transport.ts'
 import { MemorySessionStore } from './session/store.ts'
 import type { IntegrationContext } from './test/integration/context.ts'
 import { describeDumpAndSnapshot } from './test/integration/dump-and-snapshot.ts'
@@ -23,7 +24,10 @@ const targets = [
   // TEST_DIALECTS=mysql restricts the run to one server (the MariaDB CI job has no PostgreSQL service).
 ].filter((t) => !process.env.TEST_DIALECTS || process.env.TEST_DIALECTS.split(',').includes(t.dialect))
 
-const store = new MemorySessionStore({ adapterFactory: createAdapter, sweepIntervalMs: 0 })
+const store = new MemorySessionStore({
+  adapterFactory: (c) => createAdapter(withTransport(c, loadConfig({}).dbTransport)),
+  sweepIntervalMs: 0,
+})
 const app = createApp({ ...loadConfig({}), sessionSecret: 'integration-secret', allowedHosts: ['*'] }, { store })
 afterAll(() => store.closeAll())
 

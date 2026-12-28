@@ -66,6 +66,10 @@ export interface ConnectionConfig {
   database?: string | undefined
   /** MySQL: the connection's collation (default utf8mb4_unicode_ci); its character set is the part before the first `_`. */
   collation?: string | undefined
+  /** Connect over TLS only, with the certificate checked against `ca` (PEM; default: the runtime's CAs) and the host. */
+  tls?: { ca?: string } | undefined
+  /** MySQL without `tls`: let the driver ask the server for the key the password is encrypted with (default: no). */
+  allowPublicKeyRetrieval?: boolean | undefined
 }
 
 export interface ExecuteOptions {
@@ -93,6 +97,8 @@ export type AdapterErrorCode = Extract<
   ApiErrorCode,
   | 'CONNECTION_FAILED'
   | 'AUTH_FAILED'
+  | 'DB_TLS_REQUIRED'
+  | 'DB_TLS_FAILED'
   | 'NOT_FOUND'
   | 'QUERY_FAILED'
   | 'KEY_MISMATCH'

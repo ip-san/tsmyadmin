@@ -42,6 +42,7 @@ import { type Canceller, type Conn, firstResult, type RawResult, withinAcquireTi
 import type { QueryOptions } from '../sql/cells.ts'
 import { explainableStatement, explainResult, parseJsonCell } from '../sql/explain-statement.ts'
 import { quoteIdent } from '../sql/quote.ts'
+import { mysqlTransport } from '../tls.ts'
 import { AdapterError, type ConnectionConfig, type ExplainOptions, type RowBatch } from '../types.ts'
 import { mysqlRecoverLossyDefaults, mysqlShowCreateTable } from './create-statements.ts'
 import { mysqlDdl } from './ddl.ts'
@@ -153,6 +154,7 @@ export class MysqlAdapter extends BaseAdapter {
       port: this.config.port,
       user: this.config.user,
       password: this.config.password,
+      ...mysqlTransport(this.config),
       ...(this.config.database ? { database: this.config.database } : {}),
       connectionLimit: 4,
       // performance_schema.session_connect_attrs: the process list marks the tool's own connections.
@@ -402,6 +404,7 @@ export class MysqlAdapter extends BaseAdapter {
         port: this.config.port,
         user: this.config.user,
         password: this.config.password,
+        ...mysqlTransport(this.config),
         connectTimeout: 10_000,
       })
     } catch (err) {

@@ -52,6 +52,8 @@ export function cellToEditable(cell: Cell): string {
 const SELF_EXPLANATORY = new Set<string>([
   'INTERNAL',
   'AUTH_FAILED',
+  'DB_TLS_REQUIRED',
+  'DB_TLS_FAILED',
   'UNAUTHENTICATED',
   'RATE_LIMITED',
   'SECOND_FACTOR_REQUIRED',

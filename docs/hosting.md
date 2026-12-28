@@ -48,6 +48,7 @@ services:
       NODE_ENV: production
       SESSION_SECRET: "…"          # openssl rand -hex 32
       TSMYADMIN_ALLOWED_HOSTS: "db.example.com:3306"
+      TSMYADMIN_DB_TLS_HOSTS: "db.example.com:3306"   # 証明書を検証する TLS でつなぐ。社内 CA などは TSMYADMIN_DB_TLS_CA も要る
       TRUST_PROXY: "1"
     ports:
       - "127.0.0.1:3100:3100"     # ループバックだけに公開。Caddy はここに繋ぎます
