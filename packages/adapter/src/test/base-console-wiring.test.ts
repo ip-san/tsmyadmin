@@ -24,6 +24,12 @@ describe('executeSql on MySQL', () => {
     ])
   })
 
+  it('asks a connection for its id once: it keeps it for as long as it is open', async () => {
+    const r = wired('mysql', (t) => (t === 'SELECT CONNECTION_ID()' ? rows([[4242]]) : rows([[1]], ['a'])))
+    for (const queryId of ['q1', 'q2']) await r.adapter.executeSql(ns, 'SELECT 1', { ...EXEC, queryId })
+    expect(r.statements().filter((t) => t === 'SELECT CONNECTION_ID()')).toHaveLength(1)
+  })
+
   it('does not wrap a read, since the session is capped, and does not ask for the connection id without a query id', async () => {
     const r = wired('mysql', () => rows([[1]], ['a']))
     await r.adapter.executeSql(ns, 'SELECT 1', EXEC)

@@ -107,6 +107,17 @@ export class ScriptRunner {
    */
   private readonly running = new Map<string, RunningEntry>()
 
+  /** A connection keeps its id on the server for as long as it is open (a session reset included): asked for once. */
+  private readonly backendIds = new WeakMap<object, string>()
+
+  private async backendId(conn: Conn): Promise<string> {
+    const known = this.backendIds.get(conn.id)
+    if (known) return known
+    const id = await this.host.backendId(conn)
+    this.backendIds.set(conn.id, id)
+    return id
+  }
+
   async execute(ns: Namespace, script: string, opts: ExecuteOptions): Promise<StatementResult[]> {
     const statements = opts.statements ?? splitStatements(script, this.host.dialect)
     const results: StatementResult[] = []
@@ -128,7 +139,7 @@ export class ScriptRunner {
             let capped = await this.host.capResultRows(conn, opts.maxRows)
             const profiling = opts.profile ? await this.host.startProfiling(conn) : false
             // Published only now: a cancel must interrupt the user's first statement, not the session setup.
-            if (opts.queryId) resolveBackend(await this.host.backendId(conn))
+            if (opts.queryId) resolveBackend(await this.backendId(conn))
             for (const [statement, st] of statements.entries()) {
               if (entry.cancelled) {
                 entry.interrupted = true

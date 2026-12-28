@@ -80,8 +80,9 @@ describe('MysqlAdapter.acquire: setting a connection up', () => {
     expect(f.sent).toEqual([
       'SELECT VERSION()',
       'USE `we``ird`',
-      expect.stringMatching(/^SET SESSION sql_mode = TRIM\(BOTH ',' FROM REPLACE\(/),
-      'SET SESSION information_schema_stats_expiry = 0',
+      expect.stringMatching(
+        /^SET SESSION sql_mode = TRIM\(BOTH ',' FROM REPLACE\(.*\), SESSION information_schema_stats_expiry = 0$/
+      ),
     ])
   })
 
@@ -97,10 +98,16 @@ describe('MysqlAdapter.acquire: setting a connection up', () => {
       errno: 1193,
     })
     const old = fakeConnection((sql) => (sql.includes('stats_expiry') ? unknownVariable : version('5.7.40')(sql)))
-    const conn = await acquire(adapterWith(old))
+    const a = adapterWith(old, old)
+    const conn = await acquire(a)
     expect(conn.id).toBe(old.core)
-    expect(old.sent.at(-1)).toBe('SET SESSION information_schema_stats_expiry = 0')
+    // The refused statement set nothing: the mode is sent again by itself, and only by itself from then on.
+    const modeAlone = /^SET SESSION sql_mode = TRIM\((?!.*stats_expiry)/
+    expect(old.sent.at(-1)).toMatch(modeAlone)
     expect(old.released).toBe(0)
+    const before = old.sent.length
+    await acquire(a, 'other')
+    expect(old.sent.slice(before)).toEqual(['USE `other`', expect.stringMatching(modeAlone)])
     const denied = Object.assign(new Error('nope'), { code: 'ER_SPECIFIC_ACCESS_DENIED_ERROR', errno: 1227 })
     const bad = fakeConnection((sql) => (sql.includes('stats_expiry') ? denied : version('8.0.36')(sql)))
     await expect(acquire(adapterWith(bad))).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
