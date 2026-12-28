@@ -40,6 +40,37 @@ export function describeSqlConsole(env: ConformanceEnv): void {
       expect(waited).toBeLessThan(20_000)
     }, 40_000)
 
+    it('shows the head of long texts, less of each once there are many, and the first rows of a lot of binary', async () => {
+      const text = (n: number) => (dialect === 'mysql' ? `REPEAT('x', ${n})` : `repeat('x', ${n})`)
+      const bytes = dialect === 'mysql' ? `CAST(${text(100_000)} AS BINARY)` : `convert_to(${text(100_000)}, 'UTF8')`
+      const numbers = 'WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200)'
+      const [long, binary] = await exec(
+        `${numbers} SELECT i, ${text(100_000)} AS body FROM n; ${numbers} SELECT i, ${bytes} AS body FROM n`
+      )
+      if (long?.kind !== 'rows' || binary?.kind !== 'rows')
+        throw new Error(JSON.stringify([long, binary]).slice(0, 500))
+      expect(long.result.truncated).toBe(false)
+      expect(long.result.rows).toHaveLength(200)
+      const heads = long.result.rows.map((r) => r[1] as { $text: string; length: number })
+      expect(heads.every((h) => h.length === 100_000)).toBe(true)
+      expect(heads[0]?.$text).toHaveLength(64 * 1024)
+      expect(heads.at(-1)?.$text).toHaveLength(1024)
+      // 8 MB of 64 kB values are 128 rows: a cut binary value cannot say it is cut, so the rest is left out instead.
+      expect(binary.result.truncated).toBe(true)
+      expect(binary.result.rows).toHaveLength(128)
+    })
+
+    it('lets more sessions than the server may serve at once wait their turn', async () => {
+      const sessions = Array.from({ length: 6 }, () => ctx.create({ maxInUse: 2 }))
+      try {
+        const lists = await Promise.all(sessions.flatMap((s) => [s.listTables(ns), s.listTables(ns)]))
+        expect(lists).toHaveLength(12)
+        expect(lists.every((l) => l.length > 0)).toBe(true)
+      } finally {
+        await Promise.all(sessions.map((s) => s.close()))
+      }
+    })
+
     it('times each statement by stage when profiling is asked for (MySQL / MariaDB only)', async () => {
       const results = await exec('SELECT 1; SELECT COUNT(*) FROM users', { profile: true })
       expect(results.map((r) => r.kind)).toEqual(['rows', 'rows'])

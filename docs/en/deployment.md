@@ -1,4 +1,4 @@
-<!-- translated-from: docs/deployment.md sha256:af8667be1cab594b6341fa40c1af56688902ddd1e84a73c78d10b8f2b2f8fcb9 -->
+<!-- translated-from: docs/deployment.md sha256:3b00db652e5d8090c3ca30c9728ed29519ac9ab8f0005b505fbbd38ea1689aec -->
 
 # Deployment guide
 
@@ -58,6 +58,7 @@ tsmyadmin runs as **a single container whose one process (Bun) serves both the A
 | `LOG_FORMAT` | `json` in production, `pretty` in development | One JSON object per line (for a log collector), or a human-readable form |
 | `WEB_DIST` | `apps/web/dist` | The directory of the SPA build to serve. When unset it is resolved from the location of the API source, so it does not depend on the working directory. If you do set it, use an absolute path or one relative to the working directory |
 | `IMPORT_MAX_CONCURRENT` | `2` (1–32) | How many imports this process runs at once (**snapshot restores included**: a restore runs its dump the way a SQL import does). One holds the upload, what it unpacks to and the decoded text at the same time, so a file at the limits (64 MB uploaded, 256 MB unpacked) takes about 0.6 GB. Any beyond that are turned away with `429 RATE_LIMITED` (`Retry-After: 5`) before their body is read. With several processes the limit is per process |
+| `TSMYADMIN_DB_MAX_ACTIVE` | `40` (1–1000) | How many connections this process uses at once on one database server, all sessions together. One database account gets at most three quarters of them, so one person's long statements cannot hold up everybody. The rest wait their turn instead of failing; a request that waited 10 seconds gets `502 CONNECTION_FAILED`. Counting idle ones, at most twice this many are open. With several processes, the limit is per process |
 | `SHUTDOWN_TIMEOUT_SECONDS` | `30` (0–600) | How long to wait, after `SIGTERM`, for requests in flight (a long SQL statement, an export, an import) to finish. Past that the process exits immediately |
 
 These are validated at startup: anything out of range or malformed prints the reason and exits with code 1 (the message always starts with `Invalid environment: ...`). An empty value (`NAME=`) counts as unset and takes the default. The one exception is `TSMYADMIN_ALLOWED_HOSTS=`, which means "do not even allow the default localhost — only the preset servers". An unknown key in a `TSMYADMIN_SERVERS` preset (`password`, say) is refused at startup.
@@ -263,8 +264,9 @@ WantedBy=multi-user.target
 | Export | Streamed: 500 rows are read and sent at a time (even a MySQL table with neither a primary key nor a unique key is read as a row stream from a single SELECT) | `apps/api/src/lib/export.ts`, `iterateRows` |
 | Keeping a long response alive | While running SQL or an import, a blank line (the NDJSON heartbeat) is sent every 15 seconds. An HTTP connection may idle for 255 seconds (Bun's limit); exports send no heartbeat, so a query that takes longer than that to produce its first row — sorting a huge table — is cut off. Set the idle timeout of your reverse proxy or load balancer (nginx `proxy_read_timeout`, an ALB idle timeout of 60 seconds by default …) to at least 255 seconds, and turn response buffering off (nginx `proxy_buffering off`) | `idleTimeout`, `HEARTBEAT_MS` |
 | Binary values on screen | The first 64 KB | `MAX_BINARY_BYTES` |
-| Long text on screen | The first 65,536 characters (shown as truncated, with the total character count; such a cell cannot be edited from the screen — update it with SQL. An export contains the whole value) | `MAX_TEXT_CHARS` |
-| Database connection pool | At most 4 connections per login session (on PostgreSQL, one pool per database connected to). A connection is closed after 60 seconds idle (before a middlebox would silently drop it), and the whole pool is discarded when the session expires (`SESSION_TTL_MINUTES`). A request that arrives within a few milliseconds of the database server cutting a connection (an administrator's `KILL`, a restart) may, on PostgreSQL, be answered once with "connection lost" (502); the next request works. It is not retried automatically, because a write could then run twice (tested in `conformance/connection-loss.ts`). The formula below sizes the database's own `max_connections` | adapter (`idleTimeout`) |
+| Binary values in one SQL console result | 8 MB in all. The rows from the one that goes past it are left out, and the page says how many are shown and why | `CONSOLE` (`sql/cells.ts`) |
+| Long text on screen | The first 65,536 characters (shown as truncated, with the total character count; such a cell cannot be edited from the screen — update it with SQL. An export contains the whole value). Once one result shows about 8 million characters, a long value after that keeps its first 1,024 | `MAX_TEXT_CHARS`, `RESULT_TEXT_CHARS` |
+| Database connection pool | At most 4 connections per login session (on PostgreSQL, one pool per database connected to). All sessions together use at most `TSMYADMIN_DB_MAX_ACTIVE` at once on one server, and the rest wait their turn. A connection is closed after 60 seconds idle (before a middlebox would silently drop it), and the whole pool is discarded when the session expires (`SESSION_TTL_MINUTES`). A request that arrives within a few milliseconds of the database server cutting a connection (an administrator's `KILL`, a restart) may, on PostgreSQL, be answered once with "connection lost" (502); the next request works. It is not retried automatically, because a write could then run twice (tested in `conformance/connection-loss.ts`). The formula below sizes the database's own `max_connections` | adapter (`idleTimeout`) |
 
 **Estimating `max_connections`**
 
@@ -275,6 +277,8 @@ sessions signed in at once
   + cancellations in flight   each cancellation takes a connection of its own (concurrent cancels of the same run share one)
   + 5                         headroom for monitoring and administration
 ```
+
+The product of the first three lines never passes twice `TSMYADMIN_DB_MAX_ACTIVE` (80 by default), so with many people that is the number to plan for.
 
 `SESSION_MAX_PER_IDENTITY` (10 by default) caps how many sessions one database account holds, so repeated logins cannot exhaust the server. For the worst case, replace "sessions signed in at once" with "number of accounts × `SESSION_MAX_PER_IDENTITY`".
 
@@ -304,7 +308,7 @@ With `SESSION_STORE=redis`, **sessions and saved queries are shared between repl
 |---|---|
 | Cancelling a running query | A cancel that lands on a replica which is not running the query does nothing, silently. The same goes for stopping an import |
 | The login rate limit | Counted per process, so the effective limit is multiplied by the number of replicas |
-| Database connection pools | Each replica opens its own pool per session — multiply the `max_connections` estimate **by the number of replicas** |
+| Database connection pools | Each replica opens its own pool per session — multiply the `max_connections` estimate **by the number of replicas** (`TSMYADMIN_DB_MAX_ACTIVE` is a limit per replica too) |
 | Connections just after a logout | Deleting on one replica leaves another replica's pool open until its next use or sweep (up to 60 seconds) |
 | A second factor being enrolled | The app secret (TOTP) and the passkey registration challenge are held in the process for at most 10 minutes. If the confirming step reaches another replica, it answers `401 SECOND_FACTOR_INVALID` ("start again") and the enrolment has to be started over (nothing was stored, so nobody is locked out halfway) |
 | Signing in with a passkey | The challenge is held in the process for 2 minutes and can be used once. If the answer reaches a replica other than the one that issued it, that sign-in attempt fails (trying again gets a new challenge and works). The six-digit code of an authenticator app and recovery codes are not affected |

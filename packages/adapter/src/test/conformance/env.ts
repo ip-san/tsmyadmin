@@ -1,9 +1,9 @@
 import type { Cell, DdlOp, Dialect, Namespace, StatementResult } from '@tsmyadmin/shared'
-import type { DatabaseAdapter, ExecuteOptions } from '../../types.ts'
+import type { ConnectionConfig, DatabaseAdapter, ExecuteOptions } from '../../types.ts'
 
 export interface ConformanceContext {
   dialect: Dialect
-  create: () => DatabaseAdapter
+  create: (overrides?: Pick<ConnectionConfig, 'maxInUse'>) => DatabaseAdapter
   /** Same server, wrong password. */
   createBad: () => DatabaseAdapter
   /** Same server, different account. */

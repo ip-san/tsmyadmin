@@ -1,4 +1,4 @@
-<!-- translated-from: docs/architecture.md sha256:deca323476b439b94bb34aa71e54f1582e7f41bdb9803b746be7b019471b116b -->
+<!-- translated-from: docs/architecture.md sha256:f4c67359a8f684f158846015ade07c836c180ffaeea08996ca15dd48e7bf4309 -->
 
 # Architecture
 
@@ -175,6 +175,10 @@ stateDiagram-v2
 ```
 
 The cookie holds nothing but a signed session ID. Credentials live only in `apps/api/src/session/store.ts` (in memory) or `sqlite-store.ts` (encrypted with a key derived from `SESSION_SECRET`).
+
+Each session has a pool of its own, so enough people would reach the database server's connection limit. A request therefore takes one of **the server's places** (`packages/adapter/src/server-slots.ts`, 40 by default) before it asks its pool. When they are all taken it waits its turn, and while more connections are open than there are places, one that is done is closed instead of kept idle. Cancelling a statement uses a connection of its own, so it gets through even then.
+
+Memory is the other thing everybody shares: the API is one process, and running out ends it for all. A read meant for the screen cuts long values **as the driver parses each one** and lets the rest go (`cutOnArrival` in `sql/cells.ts`). Cutting the finished result instead would hold 200 MB per person for a page of 25 rows with 8 MB in each.
 
 Besides sessions, a persistent store (SQLite / Redis) keeps two kinds of stored items in the same encrypted table: `savedQueries`, per account (saved queries, export templates, preferences, central columns, column transformations, the SQL history), and `sharedItems`, shared by every account of one database server — dialect, host and port — (user groups, change tracking, shared bookmarks). Both are owned by an HMAC, and each row's content is sealed and bound to the row. Each kind has its own cap (200 per account, 2,000 per server), beyond which the oldest go first. The memory store has neither: the former stay in the browser, and the screens for the latter are not shown.
 

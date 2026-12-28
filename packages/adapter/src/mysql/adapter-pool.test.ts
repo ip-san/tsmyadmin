@@ -20,6 +20,8 @@ vi.mock('mysql2/promise', () => ({
 const { MysqlAdapter } = await import('./adapter.ts')
 
 const config = { dialect: 'mysql' as const, host: 'db.example', port: 3307, user: 'u', password: 'secret' }
+/** What the pool announces: the driver's core connection, with its socket. */
+const opened = (threadId: number) => ({ threadId, stream: new EventEmitter() })
 const poolOf = (a: InstanceType<typeof MysqlAdapter>) => (a as unknown as { getPool: () => EventEmitter }).getPool()
 const threadsOf = (a: InstanceType<typeof MysqlAdapter>) => (a as unknown as { ownThreads: number[] }).ownThreads
 
@@ -92,14 +94,14 @@ describe('MysqlAdapter pool', () => {
   it('remembers the thread of each connection it opens, and only the latest 64', () => {
     const a = new MysqlAdapter(config)
     const pool = poolOf(a)
-    for (let id = 1; id <= 64; id++) pool.emit('connection', { threadId: id })
+    for (let id = 1; id <= 64; id++) pool.emit('connection', opened(id))
     expect(threadsOf(a)).toHaveLength(64)
     expect(threadsOf(a)[0]).toBe(1)
-    pool.emit('connection', { threadId: 65 })
+    pool.emit('connection', opened(65))
     expect(threadsOf(a)).toHaveLength(64)
     expect(threadsOf(a)[0]).toBe(2)
     expect(threadsOf(a).at(-1)).toBe(65)
-    for (let id = 66; id <= 200; id++) pool.emit('connection', { threadId: id })
+    for (let id = 66; id <= 200; id++) pool.emit('connection', opened(id))
     expect(threadsOf(a)).toEqual(Array.from({ length: 64 }, (_, i) => 137 + i))
   })
 

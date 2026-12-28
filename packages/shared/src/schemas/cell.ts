@@ -11,7 +11,8 @@ export const BinaryCellSchema = z.strictObject({ $bin: z.string() })
 export type BinaryCell = z.infer<typeof BinaryCellSchema>
 
 /**
- * Text cut to the display limit (`$text` holds the first MAX_TEXT_CHARS characters, `length` the full count).
+ * Text cut to the display limit (`$text` holds the first MAX_TEXT_CHARS characters, fewer in a result with a lot
+ * of long text; `length` the full count).
  * Only ever produced by the server for display: never accepted as a value to write.
  */
 export const TruncatedTextCellSchema = z.strictObject({ $text: z.string(), length: z.number().int().min(0) })

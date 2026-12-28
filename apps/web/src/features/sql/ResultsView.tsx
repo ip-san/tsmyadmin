@@ -85,7 +85,11 @@ const Statement = memo(function Statement({
         ) : null}
       </h3>
       {chartOpen && rows.length > 0 ? <ResultChart result={result.result} /> : null}
-      {truncated ? <Notice>{locale.sql.truncated(maxRows)}</Notice> : null}
+      {truncated ? (
+        <Notice>
+          {rows.length < maxRows ? locale.sql.truncatedBySize(rows.length) : locale.sql.truncated(maxRows)}
+        </Notice>
+      ) : null}
       <ProfileView profile={result.profile} />
       <pre tabIndex={0} className="overflow-x-auto font-mono text-xs text-ink-sub">
         {result.sql}

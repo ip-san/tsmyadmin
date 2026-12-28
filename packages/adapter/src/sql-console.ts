@@ -9,7 +9,7 @@
  */
 import type { Dialect, Namespace, ProfileStage, StatementResult } from '@tsmyadmin/shared'
 import type { Canceller, Conn, RawResult } from './driver.ts'
-import { DISPLAY } from './sql/cells.ts'
+import { CONSOLE } from './sql/cells.ts'
 import { WRAP_PREFIX, wrapReadOnly } from './sql/read-wrap.ts'
 import { copyBlock, splitStatements, stripLeadingComments, stripLiterals } from './sql/split.ts'
 import { AdapterError, type ExecuteOptions } from './types.ts'
@@ -172,7 +172,7 @@ export class ScriptRunner {
                 const durationMs = Math.round(performance.now() - started)
                 for (const r of list) {
                   if (r.hasRows) {
-                    const truncated = r.rows.length > opts.maxRows
+                    const truncated = r.rows.length > opts.maxRows || r.cutShort === true
                     await emit({
                       kind: 'rows',
                       sql: st.sql,
@@ -183,7 +183,7 @@ export class ScriptRunner {
                       ...profile,
                       result: {
                         columns: r.columns,
-                        rows: truncated ? r.rows.slice(0, opts.maxRows) : r.rows,
+                        rows: r.rows.length > opts.maxRows ? r.rows.slice(0, opts.maxRows) : r.rows,
                         truncated,
                       },
                     })
@@ -274,15 +274,15 @@ export class ScriptRunner {
   ): Promise<RawResult[]> {
     const asList = (raw: RawResult | RawResult[]) => (Array.isArray(raw) ? raw : [raw])
     const wrapped = wrapMaxRows === null ? null : wrapReadOnly(sql, wrapMaxRows + 1, this.host.dialect)
-    if (!wrapped) return asList(await conn.query(sql, undefined, DISPLAY))
+    if (!wrapped) return asList(await conn.query(sql, undefined, CONSOLE))
     try {
-      return asList(await conn.query(wrapped, undefined, DISPLAY))
+      return asList(await conn.query(wrapped, undefined, CONSOLE))
     } catch (err) {
       const e = err instanceof AdapterError ? err : this.host.toAdapterError(err)
       // Statements the wrapper itself breaks (MySQL: duplicate column names, top-level-only modifiers) are
       // re-run as written — never after an interruption, which would restart the cancelled statement.
       if (e.nativeCode !== undefined && this.host.wrapperOnlyErrors().has(e.nativeCode) && !cancelled()) {
-        return asList(await conn.query(sql, undefined, DISPLAY))
+        return asList(await conn.query(sql, undefined, CONSOLE))
       }
       if (e.position !== undefined && e.position > WRAP_PREFIX.length) {
         throw new AdapterError(e.code, e.message, e.detail, {

@@ -1146,6 +1146,8 @@ export const jaScreens = {
     rowsResult: (n: number, ms: number) => `${n.toLocaleString('ja-JP')} 行（${ms} ms）`,
     affected: (n: number, ms: number) => `${n.toLocaleString('ja-JP')} 行に影響（${ms} ms）`,
     truncated: (max: number) => `先頭 ${max.toLocaleString('ja-JP')} 行のみ表示しています（「最大行数」の設定）。`,
+    truncatedBySize: (rows: number) =>
+      `先頭 ${rows.toLocaleString('ja-JP')} 行のみ表示しています（バイナリの値が大きく、1 回に表示できる量を超えたため）。`,
     errorPosition: (line: number, column: number) => `（${line} 行目 ${column} 文字目）`,
     nativeCode: 'サーバーのエラーコード',
     empty: '実行する SQL がありません',

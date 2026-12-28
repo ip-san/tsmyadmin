@@ -1,6 +1,17 @@
+import { MAX_BINARY_BYTES, MAX_TEXT_CHARS } from '@tsmyadmin/shared'
 import { describe, expect, it } from 'vitest'
 import { refuses } from '../test/ddl-helpers.ts'
-import { bufferToCell, DISPLAY, driverValueToCell, toDbValue, UNCAPPED } from './cells.ts'
+import {
+  bufferToCell,
+  CROWDED_TEXT_CHARS,
+  cutOnArrival,
+  DISPLAY,
+  driverValueToCell,
+  RESULT_TEXT_CHARS,
+  toDbValue,
+  toRows,
+  UNCAPPED,
+} from './cells.ts'
 
 describe('toDbValue', () => {
   it('turns a binary cell back into bytes and passes the other values through as they are', () => {
@@ -79,5 +90,60 @@ describe('driverValueToCell', () => {
     expect(driverValueToCell('a\udbffz', { textLimit: 2 })).toEqual({ $text: 'a', length: 3 })
     expect(driverValueToCell('a퟿z', { textLimit: 2 })).toEqual({ $text: 'a퟿', length: 3 })
     expect(driverValueToCell('a\udc00z', { textLimit: 2 })).toEqual({ $text: 'a\udc00', length: 3 })
+  })
+})
+
+describe('cutOnArrival', () => {
+  const long = 'x'.repeat(MAX_TEXT_CHARS + 1)
+
+  it('gives the same cell as cutting afterwards', () => {
+    const cut = cutOnArrival(DISPLAY)
+    for (const value of [null, 1, true, 'short', long, `${'y'.repeat(MAX_TEXT_CHARS - 1)}\u{1f600}`, Buffer.from('ab')])
+      expect(driverValueToCell(cut(value), DISPLAY)).toEqual(driverValueToCell(value, DISPLAY))
+  })
+
+  it('keeps less of each long text once the result shows a lot, and short ones whole', () => {
+    const cut = cutOnArrival(DISPLAY)
+    const shown = () => driverValueToCell(cut(long)) as { $text: string; length: number }
+    for (let kept = 0; kept <= RESULT_TEXT_CHARS; kept += MAX_TEXT_CHARS)
+      expect(shown().$text).toHaveLength(MAX_TEXT_CHARS)
+    expect(shown()).toEqual({ $text: 'x'.repeat(CROWDED_TEXT_CHARS), length: long.length })
+    expect(cut('short')).toBe('short')
+  })
+
+  it('copies the bytes it keeps, so the packet they came in can go', () => {
+    const packet = Buffer.alloc(1000, 7)
+    const kept = cutOnArrival(DISPLAY)(packet.subarray(10, 12)) as Buffer
+    packet.fill(0)
+    expect([...kept]).toEqual([7, 7])
+  })
+
+  it('touches nothing of an export', () => {
+    const cut = cutOnArrival(UNCAPPED)
+    const bytes = Buffer.alloc(MAX_BINARY_BYTES + 1)
+    expect(cut(long)).toBe(long)
+    expect(cut(bytes)).toBe(bytes)
+  })
+})
+
+describe('toRows', () => {
+  const blob = Buffer.alloc(40)
+
+  it('ends before the row that goes past the binary limit of the result, and says so', () => {
+    const options = { resultBinaryLimit: 100 }
+    const cut = cutOnArrival(options)
+    const rows = [1, 2, 3, 4].map((id) => [id, cut(blob)])
+    const out = toRows(rows, options)
+    expect(out.rows.map((r) => r[0])).toEqual([1, 2])
+    expect(out.cutShort).toBe(true)
+  })
+
+  it('keeps every row of a result within the limit, or with none', () => {
+    for (const options of [{ resultBinaryLimit: 80 }, {}, undefined]) {
+      const cut = cutOnArrival(options ?? {})
+      const out = toRows([[cut(blob)], [cut(blob)]], options)
+      expect(out.rows).toHaveLength(2)
+      expect(out).not.toHaveProperty('cutShort')
+    }
   })
 })

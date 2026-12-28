@@ -39,8 +39,9 @@ import { isViewKind } from '@tsmyadmin/shared'
 import pg, { type FieldDef, type PoolClient, type QueryResult } from 'pg'
 import { from as copyFrom } from 'pg-copy-streams'
 import { BaseAdapter } from '../base.ts'
-import { type Canceller, type Conn, firstResult, poolBusyError, type RawResult } from '../driver.ts'
-import { driverValueToCell, type QueryOptions, UNCAPPED } from '../sql/cells.ts'
+import { ACQUIRE_TIMEOUT_MS, type Canceller, type Conn, firstResult, poolBusyError, type RawResult } from '../driver.ts'
+import { POOL_SIZE, type ServerSlots, slotsFor } from '../server-slots.ts'
+import { cutOnArrival, type QueryOptions, toRows, UNCAPPED } from '../sql/cells.ts'
 import { pgIndexCommentSql } from '../sql/ddl-common.ts'
 import { explainableStatement, explainResult, measurableStatement, parseJsonCell } from '../sql/explain-statement.ts'
 import { hypopgSchema, pgHypotheticalPlan } from '../sql/hypopg.ts'
@@ -115,6 +116,20 @@ const SERVER_VERSION_NUM = "SELECT current_setting('server_version_num')"
 const EXPLAIN_ESTIMATE = 'EXPLAIN (FORMAT JSON)'
 const EXPLAIN_GENERIC = 'EXPLAIN (GENERIC_PLAN, FORMAT JSON)'
 
+/** For a read whose values are cut for display: cut as each one is parsed, not once the whole result is in memory. */
+function cutting(options: QueryOptions | undefined): { types?: pg.CustomTypesConfig } {
+  if (!options) return {}
+  const cut = cutOnArrival(options)
+  return {
+    types: {
+      getTypeParser: (oid, format) => {
+        const parse = pgTypes.getTypeParser(oid, format)
+        return (text: string) => cut(parse(text))
+      },
+    },
+  }
+}
+
 export class PostgresAdapter extends BaseAdapter {
   readonly dialect = 'postgres' as const
   readonly ddl = pgDdl
@@ -125,8 +140,11 @@ export class PostgresAdapter extends BaseAdapter {
   private readonly currentSchema = new WeakMap<PoolClient, string>()
   private readonly typeNames = new Map<number, string>(Object.entries(PG_TYPE_NAMES).map(([k, v]) => [Number(k), v]))
 
+  private readonly slots: ServerSlots
+
   constructor(private readonly config: ConnectionConfig) {
     super()
+    this.slots = slotsFor(config)
   }
 
   private defaultDatabase(): string {
@@ -145,12 +163,15 @@ export class PostgresAdapter extends BaseAdapter {
       database,
       // Visible in pg_stat_activity: the process list marks the tool's own connections.
       application_name: 'tsmyadmin',
-      max: 4,
+      max: POOL_SIZE,
       idleTimeoutMillis: 60_000,
       connectionTimeoutMillis: 10_000,
       types: pgTypes,
     })
     pool.on('error', () => undefined)
+    const closed = new WeakMap<object, () => void>()
+    pool.on('connect', (client) => closed.set(client, this.slots.opened()))
+    pool.on('remove', (client) => closed.get(client)?.())
     // One pool per browsed database: drop it once its last idle client timed out so a session that walked
     // through many databases does not keep a pool object (and its 'remove' timers) per database forever.
     pool.on('remove', () => {
@@ -183,7 +204,7 @@ export class PostgresAdapter extends BaseAdapter {
     const hasRows = res.fields.length > 0
     return {
       columns: hasRows ? await this.columnMetas(client, res.fields) : [],
-      rows: hasRows ? res.rows.map((r) => r.map((v) => driverValueToCell(v, options))) : [],
+      ...(hasRows ? toRows(res.rows, options) : { rows: [] }),
       affectedRows: res.rowCount ?? 0,
       hasRows,
     }
@@ -210,8 +231,10 @@ export class PostgresAdapter extends BaseAdapter {
     client.on('notice', onNotice)
     try {
       res = params
-        ? await client.query<unknown[]>({ text, values: params, rowMode: 'array' })
-        : ((await client.query<unknown[]>({ text, rowMode: 'array' })) as ArrayResult | ArrayResult[])
+        ? await client.query<unknown[]>({ text, values: params, rowMode: 'array', ...cutting(options) })
+        : ((await client.query<unknown[]>({ text, rowMode: 'array', ...cutting(options) })) as
+            | ArrayResult
+            | ArrayResult[])
     } catch (err) {
       const mapped = this.toAdapterError(err)
       if (mapped.code === 'CONNECTION_FAILED') this.broken.add(client)
@@ -231,9 +254,12 @@ export class PostgresAdapter extends BaseAdapter {
   protected async acquire(ns: Namespace): Promise<Conn> {
     let client: PoolClient
     const pool = this.poolFor(ns.database)
+    const leave = await this.slots.take({ session: this, account: this.config.user }, ACQUIRE_TIMEOUT_MS)
+    if (!leave) throw poolBusyError()
     try {
       client = await pool.connect()
     } catch (err) {
+      leave()
       // pg-pool emits no 'remove' for a failed connect, so an unreachable database would keep its pool forever.
       if (ns.database !== this.defaultDatabase() && pool.totalCount === 0 && pool.waitingCount === 0) {
         this.pools.delete(ns.database)
@@ -246,7 +272,10 @@ export class PostgresAdapter extends BaseAdapter {
       client.on('error', () => this.broken.add(client))
       this.guarded.add(client)
     }
-    const release = () => client.release(this.broken.has(client) ? new Error('connection terminated') : undefined)
+    const release = () => {
+      client.release(this.broken.has(client) ? new Error('connection terminated') : this.slots.crowded || undefined)
+      leave()
+    }
     const schema = ns.schema ?? 'public'
     // SET search_path only when the pooled client is not already on that schema (one round trip per request saved).
     if (this.currentSchema.get(client) !== schema) {

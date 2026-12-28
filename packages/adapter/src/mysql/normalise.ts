@@ -1,6 +1,6 @@
 import type { FieldPacket, ResultSetHeader } from 'mysql2/promise'
 import type { RawResult } from '../driver.ts'
-import { driverValueToCell, type QueryOptions } from '../sql/cells.ts'
+import { type QueryOptions, toRows } from '../sql/cells.ts'
 import { mysqlColumnMeta } from './values.ts'
 
 function isHeader(v: unknown): v is ResultSetHeader {
@@ -28,7 +28,7 @@ export function normalise(
       }
       out.push({
         columns: partFields.map(mysqlColumnMeta),
-        rows: (part as unknown[][]).map((r) => r.map((v) => driverValueToCell(v, options))),
+        ...toRows(part as unknown[][], options),
         affectedRows: 0,
         hasRows: true,
       })
@@ -38,7 +38,7 @@ export function normalise(
   const single = (fields ?? []) as FieldPacket[]
   return {
     columns: single.map(mysqlColumnMeta),
-    rows: (rows as unknown[][]).map((r) => r.map((v) => driverValueToCell(v, options))),
+    ...toRows(rows as unknown[][], options),
     affectedRows: 0,
     hasRows: true,
   }

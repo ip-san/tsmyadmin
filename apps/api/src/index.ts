@@ -51,7 +51,10 @@ if (config.isProd && anyPort.length > 0)
   })
 
 // Every adapter a session ever sees goes through this factory, so auditing cannot be bypassed.
-const adapterFactory = auditedAdapterFactory((c) => createAdapter(withTransport(c, config.dbTransport)), logger)
+const adapterFactory = auditedAdapterFactory(
+  (c) => createAdapter({ ...withTransport(c, config.dbTransport), maxInUse: config.dbMaxActive }),
+  logger
+)
 function openSqliteStore(): SqliteSessionStore {
   try {
     const sqlite = new SqliteSessionStore({

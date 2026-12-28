@@ -15,7 +15,7 @@ const config: ConnectionConfig = {
 
 describeAdapterConformance({
   dialect: 'mysql',
-  create: () => createAdapter(config),
+  create: (overrides) => createAdapter({ ...config, ...overrides }),
   createBad: () => createAdapter({ ...config, password: `${config.password}-wrong` }),
   createAs: (user, password) => createAdapter({ ...config, user, password }),
   ns: { database: config.database ?? 'tsmyadmin_test' },

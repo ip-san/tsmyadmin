@@ -63,7 +63,7 @@ docker logs tsmyadmin 2>&1 | jq -c 'select(.event=="audit") | {time, dbUser, act
 | ログインが 429 | レート制限。`Retry-After` 秒後に再試行。誤検知なら `TRUST_PROXY` の設定を確認（プロキシ配下で `0` だと全員が同じ IP になる） |
 | 再起動後に全員ログアウト | `SESSION_STORE=memory`、またはボリューム未設定 / `SESSION_SECRET` 変更。`docs/deployment.md` のアップグレード節 |
 | 起動直後に `session_store.open_failed` で終了（コンテナが再起動ループ） | `SESSION_DB_PATH`（Docker では `/app/data`）に `bun` ユーザー（uid 1000）の書き込み権限がない。バインドマウントは `chown 1000:1000`。`unable to open database file` / `attempt to write a readonly database` が `error` に出る |
-| 画面が 502 `CONNECTION_FAILED` で、メッセージが `Too many connections`（MySQL）または `sorry, too many clients already`（PostgreSQL） | **接続先 DB の接続が尽きている**（`max_connections` に達した。MySQL の既定は 151、PostgreSQL は 100）。セッション数 × 4 本（PostgreSQL は触れたデータベースごとに 1 プール）が、`docs/deployment.md` の見積もりを超えている。同じアカウントで保持するセッションの数（`SESSION_MAX_PER_IDENTITY`）を下げるか、DB の `max_connections` を上げる。以前は 400 `QUERY_FAILED` と返っていたが、リクエストの誤りではないので 502 になった |
+| 画面が 502 `CONNECTION_FAILED` で、メッセージが `Too many connections`（MySQL）または `sorry, too many clients already`（PostgreSQL） | **接続先 DB の接続が尽きている**（`max_connections` に達した。MySQL の既定は 151、PostgreSQL は 100）。セッション数 × 4 本（PostgreSQL は触れたデータベースごとに 1 プール）が、`docs/deployment.md` の見積もりを超えている。1 つのプロセスが開くのは最大で `TSMYADMIN_DB_MAX_ACTIVE` の 2 倍（既定 80 本）なので、ほかのアプリやレプリカの分と合わせて足りているかを見る。`TSMYADMIN_DB_MAX_ACTIVE` を下げるか、DB の `max_connections` を上げる。以前は 400 `QUERY_FAILED` と返っていたが、リクエストの誤りではないので 502 になった |
 | 画面が 10 秒後に 502 `CONNECTION_FAILED`「No connection became free in time」 | 接続先 DB には届いているが、セッションの接続（4 本）をすべて、長い文・大きな表の走査・エクスポートなどが使っている。終われば使えるようになる（待たずに返すので、サイドバーなどが固まらない）。終わるのを待つか、SQL コンソールの「キャンセル」で止める。ログインしたまま再試行してよい |
 | インポート（またはスナップショットの復元）が 429 `RATE_LIMITED`（`Retry-After: 5`。画面には「試行回数が多すぎます」） | 同時に実行できるインポートの上限（`IMPORT_MAX_CONCURRENT`、既定 2）に達している。終わるのを待って再試行する。メモリに余裕があれば上限を上げる（1 本は最大で約 0.6 GB）。ログは `import.refused` |
 | API が 503 `STORE_UNAVAILABLE`（`Retry-After: 5`。画面には「サーバーのセッション保存先がいま使えません」） | セッションストアが一時的に使えない。原因は `/readyz` が 503 のときと同じ（Redis 停止、SQLite のファイルが開けない・ロック中・読み取り専用・ディスク満杯）。Redis なら復旧すれば自動で戻る。ログは `session_store.unavailable`（1 分に 1 行） |
@@ -121,6 +121,21 @@ DB が復帰すると、**同じログインセッションのまま**次のリ�
 | エクスポート SQL（20 万行、約 10 MB） | 1.9 s | 3.1 s |
 | エクスポート CSV / JSON（20 万行） | 1.8 s | 2.9 s |
 | サイドバー（1 スキーマに 1,500 テーブル） | 描画は可視行のみ（DOM 上 120 行未満）、絞り込みは件数付きで即時 | 同左 |
+
+### 同時に使われたとき（phpMyAdmin との比較）
+
+`bun run load-test` で、phpMyAdmin と同じ条件（それぞれ CPU 2・メモリ 1 GB、同じ MySQL 8.4）で測れます。下は 2026 年 12 月に、phpMyAdmin 5.2.3（公式イメージの既定の設定）と、手元の Docker で 3 回ずつ交互に測った中央値です。機械で変わるので、数字そのものではなく、両者の差を見てください。
+
+| 場面 | tsmyadmin | phpMyAdmin |
+|---|---|---|
+| 100 人が表を見る（1 秒あたりの回数。失敗の割合） | 415 回、失敗なし | 61 回、3〜14% が失敗 |
+| 8 MB の値が並ぶ表を 12 人が同時に開く | 12 人とも開ける（2.8 秒） | 3 人が開け、9 人は失敗 |
+| 同じ表を 20 人が同時に開く | 20 人とも開ける（4.8 秒） | 1〜3 人が開け、残りは失敗 |
+| 100 万行のエクスポートを 4 人が同時に | 5.7 秒 | 8.6 秒 |
+| そのあいだに表を見る 5 人の待ち時間（99% がこれ以内） | 73 ミリ秒 | 958 ミリ秒 |
+
+- **tsmyadmin は 1 つのプロセス**なので、メモリが足りなくなると全員が切れます。phpMyAdmin は、その操作をした人だけが失敗します。8 MB より大きな値を大勢が開くなら、メモリに余裕を持たせてください。上の 20 人の場面で、最大約 720 MB を使いました。
+- SQL の結果に大きな値が並ぶときのメモリは、tsmyadmin のほうが多く使います（100 KB の値が 1,000 行を 12 人で、約 570 MB と 140 MB）。phpMyAdmin は 25 行ずつ、値の先頭だけを出します。
 
 ## 権限の少ないユーザー
 
