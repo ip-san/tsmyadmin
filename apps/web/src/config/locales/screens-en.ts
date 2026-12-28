@@ -1160,6 +1160,8 @@ export const enScreens = {
     rowsResult: (n: number, ms: number) => `${plural(n, 'row', 'rows')} (${ms} ms)`,
     affected: (n: number, ms: number) => `${plural(n, 'row', 'rows')} affected (${ms} ms)`,
     truncated: (max: number) => `Showing the first ${max.toLocaleString('en-US')} rows (the "Row limit" setting).`,
+    truncatedBySize: (rows: number) =>
+      `Showing the first ${rows.toLocaleString('en-US')} rows (the binary values are too large to show them all at once).`,
     errorPosition: (line: number, column: number) => ` (line ${line}, character ${column})`,
     nativeCode: 'Server error code',
     empty: 'No SQL to run',

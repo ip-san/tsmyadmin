@@ -1,4 +1,4 @@
-<!-- translated-from: docs/operations.md sha256:ddd69457360196f893ed9e86a729a23fbfd7676bd9e945c0045da5014be61b6b -->
+<!-- translated-from: docs/operations.md sha256:1a2be804a2bb80379fcb5d418315f152158fb534417c294c1a3624cbefb84b13 -->
 
 # Operations guide
 
@@ -65,7 +65,7 @@ Every response carries an `X-Request-Id`. When a user reports a problem, look th
 | Sign-in returns 429 | The rate limit. Retry after `Retry-After` seconds. If it is a false positive, check `TRUST_PROXY` — behind a proxy with `0`, everyone shares one IP |
 | Everyone is signed out after a restart | `SESSION_STORE=memory`, no volume, or a changed `SESSION_SECRET`. See the upgrade section of [deployment.md](deployment.md) |
 | Exits at startup with `session_store.open_failed` (the container restart-loops) | The `bun` user (uid 1000) cannot write to `SESSION_DB_PATH` (`/app/data` under Docker). A bind mount needs `chown 1000:1000`. The `error` line reads `unable to open database file` or `attempt to write a readonly database` |
-| The screen shows 502 `CONNECTION_FAILED` with `Too many connections` (MySQL) or `sorry, too many clients already` (PostgreSQL) | **The target database has run out of connections** (`max_connections` was reached; MySQL's default is 151, PostgreSQL's 100). Sessions × 4 connections (on PostgreSQL, one pool per database touched) have passed the estimate in `docs/deployment.md`. Lower the number of sessions kept per account (`SESSION_MAX_PER_IDENTITY`) or raise the database's `max_connections`. It used to come back as 400 `QUERY_FAILED`; it is not a mistake in the request, so it is 502 now |
+| The screen shows 502 `CONNECTION_FAILED` with `Too many connections` (MySQL) or `sorry, too many clients already` (PostgreSQL) | **The target database has run out of connections** (`max_connections` was reached; MySQL's default is 151, PostgreSQL's 100). Sessions × 4 connections (on PostgreSQL, one pool per database touched) have passed the estimate in `docs/deployment.md`. One process opens at most twice `TSMYADMIN_DB_MAX_ACTIVE` (80 by default), so check that this fits beside the other applications and replicas. Lower `TSMYADMIN_DB_MAX_ACTIVE` or raise the database's `max_connections`. It used to come back as 400 `QUERY_FAILED`; it is not a mistake in the request, so it is 502 now |
 | The screen shows 502 `CONNECTION_FAILED` "No connection became free in time" after 10 seconds | The target database is reachable, but a long statement, a scan of a large table, an export or the like is holding all four of the session's connections. Once it ends they are usable again (the answer comes without waiting any longer, so the sidebar and the like do not freeze). Wait for it to end, or stop it with *Cancel* in the SQL console. Trying again while still signed in is fine |
 | An import (or a snapshot restore) returns 429 `RATE_LIMITED` (`Retry-After: 5`; the screen says there were too many attempts) | The limit on imports running at once (`IMPORT_MAX_CONCURRENT`, 2 by default) has been reached. Wait for one to finish and try again. If memory allows, raise the limit (one import takes up to about 0.6 GB). The log line is `import.refused` |
 | An API call returns 503 `STORE_UNAVAILABLE` (with `Retry-After: 5`; the screen says the server cannot use its session store right now) | The session store is temporarily unusable. The causes are those of `/readyz` returning 503 (Redis stopped; a SQLite file that cannot be opened, is locked, is read-only or sits on a full disk). With Redis it recovers by itself once Redis is back. The log line is `session_store.unavailable` (once a minute) |
@@ -123,6 +123,21 @@ Measured on local Docker (MySQL 8.4 / PostgreSQL 17) against a 200,000-row, 4-co
 | SQL export (200,000 rows, about 10 MB) | 1.9 s | 3.1 s |
 | CSV / JSON export (200,000 rows) | 1.8 s | 2.9 s |
 | Sidebar with 1,500 tables in one schema | Only visible rows are rendered (under 120 in the DOM); filtering is instant and shows a count | Same |
+
+### Used by many at once (compared with phpMyAdmin)
+
+`bun run load-test` measures both under the same conditions (2 CPUs and 1 GB of memory each, the same MySQL 8.4). These are the medians of three rounds taken by turns on local Docker in December 2026, against phpMyAdmin 5.2.3 (the official image with its default settings). They depend on the machine: read the difference between the two, not the figures themselves.
+
+| Situation | tsmyadmin | phpMyAdmin |
+|---|---|---|
+| 100 people browsing a table (pages per second; share that failed) | 415, none failed | 61, 3–14% failed |
+| 12 people opening a table of 8 MB values at once | All 12 get it (2.8 s) | 3 get it, 9 fail |
+| 20 people opening the same table at once | All 20 get it (4.8 s) | 1–3 get it, the rest fail |
+| 4 people exporting a million rows at once | 5.7 s | 8.6 s |
+| How long 5 people browsing meanwhile wait (99% within) | 73 ms | 958 ms |
+
+- **tsmyadmin is one process**, so running out of memory ends it for everybody; with phpMyAdmin only the person who asked fails. If many people open values larger than 8 MB, leave memory to spare. The 20 people above took about 720 MB at most.
+- A SQL result full of large values takes more memory in tsmyadmin (a thousand rows of 100 kB for 12 people: about 570 MB against 140 MB). phpMyAdmin shows 25 rows at a time and only the beginning of each value.
 
 ## A user with few privileges
 

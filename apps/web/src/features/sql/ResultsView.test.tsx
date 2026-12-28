@@ -92,6 +92,25 @@ describe('ResultsView printing', () => {
     vi.restoreAllMocks()
   })
 
+  it('says why only the first rows are shown: the row limit, or too much binary to show at once', () => {
+    const cut = (n: number): StatementResult[] => [
+      {
+        kind: 'rows',
+        sql: 'SELECT n FROM s',
+        durationMs: 1,
+        result: {
+          columns: [{ name: 'n', dataType: 'blob' }],
+          rows: Array.from({ length: n }, (_, i) => [i]),
+          truncated: true,
+        },
+      },
+    ]
+    const { rerender } = render(<ResultsView results={cut(10)} maxRows={10} />)
+    expect(screen.getByText(/先頭 10 行のみ.*最大行数/)).toBeInTheDocument()
+    rerender(<ResultsView results={cut(4)} maxRows={10} />)
+    expect(screen.getByText(/先頭 4 行のみ.*バイナリ/)).toBeInTheDocument()
+  })
+
   it('lays out every row of a long result for paper, not just the window on screen', async () => {
     const long: StatementResult[] = [
       {

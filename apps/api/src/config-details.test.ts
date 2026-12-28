@@ -69,6 +69,14 @@ describe('numbers: accepted on the boundary, refused one past it', () => {
     for (const bad of ['0', '33', '1.5'])
       expect(message({ IMPORT_MAX_CONCURRENT: bad }), bad).toMatch(/IMPORT_MAX_CONCURRENT/)
   })
+
+  it('TSMYADMIN_DB_MAX_ACTIVE is 1..1000 (default 40)', () => {
+    expect(loadConfig({}).dbMaxActive).toBe(40)
+    expect(loadConfig({ TSMYADMIN_DB_MAX_ACTIVE: '1' }).dbMaxActive).toBe(1)
+    expect(loadConfig({ TSMYADMIN_DB_MAX_ACTIVE: '1000' }).dbMaxActive).toBe(1000)
+    for (const bad of ['0', '1001', '1.5'])
+      expect(message({ TSMYADMIN_DB_MAX_ACTIVE: bad }), bad).toMatch(/TSMYADMIN_DB_MAX_ACTIVE/)
+  })
 })
 
 describe('defaults and enums', () => {

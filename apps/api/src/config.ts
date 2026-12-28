@@ -113,6 +113,7 @@ const EnvSchema = z.object({
   SHUTDOWN_TIMEOUT_SECONDS: z.coerce.number().int().min(0).max(600).default(30),
   /** Imports running at once in this process; one holds up to ~0.6 GB (the upload, what it unpacks to, the text). */
   IMPORT_MAX_CONCURRENT: z.coerce.number().int().min(1).max(32).default(2),
+  TSMYADMIN_DB_MAX_ACTIVE: z.coerce.number().int().min(1).max(1000).default(40),
 })
 
 export type AppConfig = {
@@ -143,6 +144,8 @@ export type AppConfig = {
   shutdownTimeoutMs: number
   importMaxConcurrent: number
   sessionMaxPerIdentity: number
+  /** Connections in use at once on one database server, all sessions of this process together. */
+  dbMaxActive: number
   /** Hosts an image link may load pictures from (TSMYADMIN_IMAGE_HOSTS). */
   imageHosts: string[]
   /** Docker container discovery (TSMYADMIN_DOCKER_DISCOVERY); null when off. */
@@ -249,6 +252,7 @@ export function loadConfig(env: Record<string, string | undefined>): AppConfig {
     webDist: e.WEB_DIST,
     shutdownTimeoutMs: e.SHUTDOWN_TIMEOUT_SECONDS * 1000,
     importMaxConcurrent: e.IMPORT_MAX_CONCURRENT,
+    dbMaxActive: e.TSMYADMIN_DB_MAX_ACTIVE,
     sessionMaxPerIdentity: e.SESSION_MAX_PER_IDENTITY,
     imageHosts,
     dockerDiscovery:

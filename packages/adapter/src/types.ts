@@ -70,6 +70,8 @@ export interface ConnectionConfig {
   tls?: { ca?: string } | undefined
   /** MySQL without `tls`: let the driver ask the server for the key the password is encrypted with (default: no). */
   allowPublicKeyRetrieval?: boolean | undefined
+  /** Connections in use at once on this server, by every adapter of the process together (see server-slots.ts). */
+  maxInUse?: number | undefined
 }
 
 export interface ExecuteOptions {

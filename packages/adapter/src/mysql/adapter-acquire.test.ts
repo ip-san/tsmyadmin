@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Conn } from '../driver.ts'
+import type { ServerSlots } from '../server-slots.ts'
 import { MysqlAdapter } from './adapter.ts'
 
 /**
@@ -265,5 +266,31 @@ describe('MysqlAdapter.acquire: the connection it hands out', () => {
     r.conn.release()
     expect(r.f.destroyed).toBe(1)
     expect(r.f.sent.some((s) => s.startsWith('SET NAMES'))).toBe(false)
+  })
+})
+
+describe('MysqlAdapter.acquire: the places on the server', () => {
+  const slotsOf = (a: MysqlAdapter) => (a as unknown as { slots: ServerSlots }).slots
+
+  it('closes a connection that is done while the server is crowded, instead of keeping it', async () => {
+    const f = fakeConnection(version('8.0.36'))
+    const a = new MysqlAdapter({ ...config, host: 'crowded', maxInUse: 1 })
+    ;(a as unknown as { getConnection: () => Promise<unknown> }).getConnection = async () => f.conn
+    const conn = await acquire(a)
+    const close = [slotsOf(a).opened(), slotsOf(a).opened()]
+    conn.release()
+    expect([f.released, f.destroyed]).toEqual([0, 1])
+    for (const c of close) c()
+    ;(await acquire(a)).release()
+    expect([f.released, f.destroyed]).toEqual([1, 1])
+  })
+
+  it('gives its place back when no connection could be opened', async () => {
+    const a = new MysqlAdapter({ ...config, host: 'refusing', maxInUse: 1 })
+    ;(a as unknown as { getConnection: () => Promise<never> }).getConnection = async () => {
+      throw Object.assign(new Error('refused'), { code: 'ECONNREFUSED' })
+    }
+    for (let i = 0; i < 3; i++) await expect(acquire(a)).rejects.toMatchObject({ code: 'CONNECTION_FAILED' })
+    await expect(slotsOf(a).take({}, 0)).resolves.not.toBeNull()
   })
 })

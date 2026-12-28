@@ -50,6 +50,7 @@
     "cf:check": "wrangler deploy --dry-run --outdir node_modules/.cache/cf-dry",
     "cf:deploy": "wrangler deploy",
     "prepare": "husky",
+    "load-test": "node scripts/load-test.mjs",
     "lighthouse": "lhci autorun --config=lighthouserc.cjs",
     "check:static": "bun run check && bun run check:quality"
   },

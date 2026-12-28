@@ -30,6 +30,7 @@ bun run check:coverage    # サーバー側のカバレッジの下限（単体 
 bun run mutation          # 変異試験（Stryker。重要なファイルだけ。試験が「間違いに気づくか」を見る。CI には入れない。数十分）
 bun run test:e2e          # Playwright
 bun run test:e2e:coverage # Playwright（Chromium）で、Web のコードのどこまで実行されるかを測る（約 7 分。画面ごとの割合と、一度も実行されないファイル）
+bun run load-test         # phpMyAdmin と同じ条件で負荷をかけて比べる（Docker、空きメモリ約 4 GB、約 25 分。`-- cells-12 --rounds=1` で 1 場面だけ）
 bun run lighthouse        # Lighthouse CI（警告のみ、要 Chrome）
 ```
 
@@ -46,8 +47,8 @@ bun run lighthouse        # Lighthouse CI（警告のみ、要 Chrome）
 
 ## 現在の規模（`scripts/validate-docs.mjs` が同期）
 
-- ユニット/API/Web テスト定義: <!-- stat:unit-tests -->3645<!-- /stat --> 件
-- Adapter conformance: <!-- stat:conformance -->236<!-- /stat --> 件 × 2 方言
+- ユニット/API/Web テスト定義: <!-- stat:unit-tests -->3662<!-- /stat --> 件
+- Adapter conformance: <!-- stat:conformance -->238<!-- /stat --> 件 × 2 方言
 - E2E: <!-- stat:e2e -->262<!-- /stat --> 件
 - API ルート: <!-- stat:routes -->104<!-- /stat -->
 

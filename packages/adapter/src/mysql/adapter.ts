@@ -35,11 +35,20 @@ import type {
   UserInfo,
   UserRef,
 } from '@tsmyadmin/shared'
-import type { Connection as CoreConnection } from 'mysql2'
+import type { Connection as CoreConnection, TypeCastField, TypeCastNext } from 'mysql2'
 import mysql, { type Connection, type FieldPacket, type Pool, type PoolConnection } from 'mysql2/promise'
 import { BaseAdapter } from '../base.ts'
-import { type Canceller, type Conn, firstResult, type RawResult, withinAcquireTimeout } from '../driver.ts'
-import type { QueryOptions } from '../sql/cells.ts'
+import {
+  ACQUIRE_TIMEOUT_MS,
+  type Canceller,
+  type Conn,
+  firstResult,
+  poolBusyError,
+  type RawResult,
+  withinAcquireTimeout,
+} from '../driver.ts'
+import { POOL_SIZE, type ServerSlots, slotsFor } from '../server-slots.ts'
+import { cutOnArrival, type QueryOptions } from '../sql/cells.ts'
 import { explainableStatement, explainResult, parseJsonCell } from '../sql/explain-statement.ts'
 import { quoteIdent } from '../sql/quote.ts'
 import { mysqlTransport } from '../tls.ts'
@@ -107,6 +116,18 @@ const OWN_THREADS_KEPT = 64
 const SESSION_SQL_MODE =
   "SET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','))"
 
+const readField = (field: TypeCastField, next: TypeCastNext): unknown =>
+  field.type === 'GEOMETRY' ? field.buffer() : next()
+
+/** For a read whose values are cut for display: cut as each one is parsed, not once the whole result is in memory. */
+function cutting(options: QueryOptions | undefined): {
+  typeCast?: (field: TypeCastField, next: TypeCastNext) => unknown
+} {
+  if (!options) return {}
+  const cut = cutOnArrival(options)
+  return { typeCast: (field, next) => cut(readField(field, next)) }
+}
+
 export class MysqlAdapter extends BaseAdapter {
   readonly dialect = 'mysql' as const
   readonly ddl = mysqlDdl
@@ -116,8 +137,11 @@ export class MysqlAdapter extends BaseAdapter {
   /** Thread ids of the connections this pool opened (the latest few: the pool is small, connections come and go). */
   private readonly ownThreads: number[] = []
 
+  private readonly slots: ServerSlots
+
   constructor(private readonly config: ConnectionConfig) {
     super()
+    this.slots = slotsFor(config)
   }
 
   /** The connection's collation. It reaches `SET NAMES` as text, so it is checked here as well as at login. */
@@ -137,13 +161,31 @@ export class MysqlAdapter extends BaseAdapter {
     return withinAcquireTimeout(this.getPool().getConnection())
   }
 
+  /** A connection once there is a place for it on the server (server-slots.ts), and the one way to give both back. */
+  private async checkOut(): Promise<{ conn: PoolConnection; release: () => void }> {
+    const leave = await this.slots.take(this, ACQUIRE_TIMEOUT_MS)
+    if (!leave) throw poolBusyError()
+    try {
+      const conn = await this.getConnection()
+      const release = () => {
+        if (this.broken.has(conn.connection) || this.slots.crowded) conn.destroy()
+        else conn.release()
+        leave()
+      }
+      return { conn, release }
+    } catch (err) {
+      leave()
+      throw err
+    }
+  }
+
   /** A connection for one call, under the same acquire timeout: `pool.query` itself would wait without end. */
   private async withPoolConnection<T>(fn: (conn: PoolConnection) => Promise<T>): Promise<T> {
-    const conn = await this.getConnection()
+    const { conn, release } = await this.checkOut()
     try {
       return await fn(conn)
     } finally {
-      conn.release()
+      release()
     }
   }
 
@@ -156,7 +198,7 @@ export class MysqlAdapter extends BaseAdapter {
       password: this.config.password,
       ...mysqlTransport(this.config),
       ...(this.config.database ? { database: this.config.database } : {}),
-      connectionLimit: 4,
+      connectionLimit: POOL_SIZE,
       // performance_schema.session_connect_attrs: the process list marks the tool's own connections.
       connectAttributes: { program_name: 'tsmyadmin' },
       connectTimeout: 10_000,
@@ -172,12 +214,14 @@ export class MysqlAdapter extends BaseAdapter {
       charset: this.collation,
       // GEOMETRY arrives as the raw SRID+WKB bytes (a binary cell that round-trips through a dump) instead of
       // the driver's lossy {x, y} objects.
-      typeCast: (field, next) => (field.type === 'GEOMETRY' ? field.buffer() : next()),
+      typeCast: readField,
     })
     // The general log names a statement's connection by thread id: these are the ones to leave out of its history.
     // (The event hands over the driver's core connection, not the promise wrapper the typings describe.)
     this.pool.on('connection', (conn) => {
-      this.ownThreads.push((conn as unknown as CoreConnection).threadId)
+      const core = conn as unknown as CoreConnection & { stream: { once(event: 'close', fn: () => void): void } }
+      core.stream.once('close', this.slots.opened())
+      this.ownThreads.push(core.threadId)
       if (this.ownThreads.length > OWN_THREADS_KEPT) this.ownThreads.shift()
     })
     return this.pool
@@ -202,8 +246,8 @@ export class MysqlAdapter extends BaseAdapter {
   ): Promise<RawResult | RawResult[]> {
     try {
       const [rows, fields] = (await (params
-        ? conn.query({ sql: text, values: params, rowsAsArray: true })
-        : conn.query({ sql: text, rowsAsArray: true }))) as QueryOutput
+        ? conn.query({ sql: text, values: params, rowsAsArray: true, ...cutting(options) })
+        : conn.query({ sql: text, rowsAsArray: true, ...cutting(options) }))) as QueryOutput
       return normalise(rows, fields, options)
     } catch (err) {
       const mapped = this.toAdapterError(err)
@@ -213,14 +257,10 @@ export class MysqlAdapter extends BaseAdapter {
   }
 
   protected async acquire(ns: Namespace): Promise<Conn> {
-    let conn: PoolConnection
-    try {
-      conn = await this.getConnection()
-    } catch (err) {
+    const { conn, release } = await this.checkOut().catch((err: unknown) => {
       throw this.toAdapterError(err)
-    }
+    })
     const core = conn.connection
-    const release = () => (this.broken.has(core) ? conn.destroy() : conn.release())
     if (this.mariadb === null) {
       try {
         const v = await this.run(conn, 'SELECT VERSION()')

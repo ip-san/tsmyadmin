@@ -14,6 +14,8 @@ export interface RawResult {
   affectedRows: number
   /** True when the statement produced a result set (even an empty one). */
   hasRows: boolean
+  /** The rows after these were left out: together they were too large to show (QueryOptions.resultBinaryLimit). */
+  cutShort?: true
   /** NOTICE / WARNING lines the server raised while running it (PostgreSQL). */
   notices?: string[]
 }
@@ -66,18 +68,19 @@ export function firstResult(r: RawResult | RawResult[]): RawResult {
 }
 
 /**
- * How long a request waits for one of a session's four pooled connections before giving up, in both dialects.
+ * How long a request waits for a connection (one of the session's four, and a place on the server: server-slots.ts)
+ * before giving up, in both dialects.
  * Without a limit a pool held by long statements, scans or exports leaves every other request of the session
  * hanging with no answer; with one, the caller is told, and the browser can show it and retry.
  */
-const ACQUIRE_TIMEOUT_MS = 10_000
+export const ACQUIRE_TIMEOUT_MS = 10_000
 
 /** What a request gets when no connection became free in time. */
 export function poolBusyError(): AdapterError {
   return new AdapterError(
     'CONNECTION_FAILED',
     'No connection became free in time',
-    'Every connection of this session is busy (a long statement, a scan or an export), or the server is slow to answer. Try again in a moment.'
+    'Every connection of this session is busy (a long statement, a scan or an export), too many people are using this server at once, or it is slow to answer. Try again in a moment.'
   )
 }
 
