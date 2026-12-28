@@ -1,5 +1,6 @@
+import { stripTrailingSemicolons } from '@tsmyadmin/shared'
 import { describe, expect, it } from 'vitest'
-import { explainStatement, stripTrailingSemicolons } from './sql-text.ts'
+import { explainStatement } from './sql-text.ts'
 
 describe('sql text', () => {
   it('strips trailing semicolons only', () => {

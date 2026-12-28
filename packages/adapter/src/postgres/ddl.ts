@@ -1,4 +1,4 @@
-import type { ColumnSpec, DdlOp, Namespace } from '@tsmyadmin/shared'
+import { type ColumnSpec, type DdlOp, type Namespace, stripTrailingSemicolons } from '@tsmyadmin/shared'
 import {
   addForeignKeySql,
   columnKeySql,
@@ -243,7 +243,7 @@ export const pgDdl: DdlBuilder = {
         const cols = op.columns && op.columns.length > 0 ? ` (${op.columns.map(id).join(', ')})` : ''
         const check = op.checkOption ? `\nWITH ${op.checkOption} CHECK OPTION` : ''
         return [
-          `CREATE ${op.orReplace ? 'OR REPLACE ' : ''}VIEW ${quoteTable('postgres', ns, op.name)}${cols} AS ${op.select.trim().replace(/[\s;]+$/, '')}${check}`,
+          `CREATE ${op.orReplace ? 'OR REPLACE ' : ''}VIEW ${quoteTable('postgres', ns, op.name)}${cols} AS ${stripTrailingSemicolons(op.select)}${check}`,
         ]
       }
       case 'dropRoutine':

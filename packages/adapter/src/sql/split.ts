@@ -13,7 +13,11 @@ const DELIMITER_LINE = /^[ \t]*DELIMITER[ \t]+(\S+)[ \t]*(?:\r?\n|$)/i
 /** `COPY table (cols) FROM stdin` — the data that follows is part of the statement (see splitStatements). */
 const COPY_FROM_STDIN = /^COPY\b[\s\S]*?\bFROM\s+STDIN\b/i
 
-const VERSION_COMMENT = /^\/\*!\d*\s*([\s\S]*?)\s*\*\/$/
+/** What a MySQL version comment (`/*!40000 ALTER TABLE … *\/`) has the server run; null when the text is not just one. */
+export function versionCommentBody(sql: string): string | null {
+  if (!sql.startsWith('/*!') || !sql.endsWith('*/') || sql.length < 5) return null
+  return sql.slice(3, -2).replace(/^\d+/, '').trim()
+}
 
 /**
  * The statement text without the comments a dump writes above it (a MySQL `/*!…*\/` version comment is code and
@@ -141,7 +145,7 @@ export function stripComments(sql: string, dialect: Dialect): string {
     }
     if (token.kind === 'literal' || token.kind === 'word') out += sql.slice(i, token.end)
     else if (token.kind === 'version-comment')
-      out += ` ${VERSION_COMMENT.exec(sql.slice(i, token.end))?.[1] ?? sql.slice(i + 2, token.end).replace(/\*\/$/, '')} `
+      out += ` ${versionCommentBody(sql.slice(i, token.end)) ?? sql.slice(i + 2, token.end).replace(/\*\/$/, '')} `
     else if (token.kind === 'comment') out += ' '
     i = token.end
   }
@@ -162,6 +166,46 @@ export function emptyStrings(sql: string, dialect: Dialect): string {
   return out
 }
 
+/**
+ * The text with every string, quoted identifier and comment (a version comment too) replaced by a space: a word that
+ * is left is one the server reads as code. What never closes stays: where it ends is not known, so what it holds
+ * counts (a statement is taken for a plain read by the words that are not in it).
+ */
+export function stripLiterals(sql: string, dialect: Dialect): string {
+  let out = ''
+  let i = 0
+  while (i < sql.length) {
+    const token = scanToken(sql, i, dialect)
+    const end = token?.end ?? i + 1
+    out += token?.closed && token.kind !== 'word' ? ' ' : sql.slice(i, end)
+    i = end
+  }
+  return out
+}
+
+/** The text without its last line break and the blanks before it; as it is when it does not end in one. */
+function withoutLineEnd(text: string): string {
+  if (!text.endsWith('\n')) return text
+  let end = text.length - 1
+  if (text[end - 1] === '\r') end--
+  while (text[end - 1] === ' ' || text[end - 1] === '\t') end--
+  return text.slice(0, end)
+}
+
+/**
+ * A COPY block as the splitter assembles it, in its two parts: the statement, then the data lines (each with its
+ * newline, so an empty table and one empty-string row stay distinct) up to the closing `\.`. Null for anything else.
+ */
+export function copyBlock(sql: string): { statement: string; data: string } | null {
+  const lineEnd = sql.indexOf('\n', COPY_FROM_STDIN.exec(sql)?.[0].length ?? sql.length)
+  if (lineEnd === -1 || lineEnd > sql.length - 3 || !sql.endsWith('\\.')) return null
+  const line = withoutLineEnd(sql.slice(0, lineEnd + 1))
+  return {
+    statement: line.endsWith(';') ? withoutLineEnd(`${line.slice(0, -1)}\n`) : line,
+    data: sql.slice(lineEnd + 1, -2),
+  }
+}
+
 /** One `name = value` pair of a SET list (the value runs to the next comma outside quotes / parentheses). */
 const SET_ASSIGNMENT =
   /(?:^|,)\s*(?:(?:SESSION|LOCAL)\s+|@@(?:session\.|global\.|persist\.|persist_only\.)?)?(sql_mode|autocommit|@[A-Za-z0-9_$.]+)\s*:?=\s*((?:'[^']*'|"[^"]*"|\([^)]*\)|[^,'"()])*)/gi
@@ -174,7 +218,7 @@ const SQL_MODE_REF = /^@@(?:session\.)?sql_mode$/i
  */
 export function setAssignments(statement: string): { name: string; value: string }[] {
   let sql = stripLeadingComments(statement, 'mysql')
-  sql = VERSION_COMMENT.exec(sql)?.[1] ?? sql
+  sql = versionCommentBody(sql) ?? sql
   if (!/^SET\s/i.test(sql) || /^SET\s+(?:GLOBAL|PERSIST|PERSIST_ONLY)\s/i.test(sql)) return []
   const out: { name: string; value: string }[] = []
   for (const m of sql.slice(3).matchAll(SET_ASSIGNMENT)) {
@@ -307,7 +351,7 @@ function scan(
       if (!m) unterminated = true
       const last = out[out.length - 1]
       // The terminator line itself is kept (`\.`), minus its line ending, so the executor can find the block's end.
-      if (last) last.sql = `${last.sql}\n${input.slice(from, stop).replace(/[ \t]*\r?\n$/, '')}`
+      if (last) last.sql = `${last.sql}\n${withoutLineEnd(input.slice(from, stop))}`
       skipTo(stop)
       start = i
       startLine = line

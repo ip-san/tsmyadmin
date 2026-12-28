@@ -16,6 +16,7 @@ export {
   splitStatements,
   stripComments,
   stripLeadingComments,
+  versionCommentBody,
 } from './sql/split.ts'
 export * from './types.ts'
 

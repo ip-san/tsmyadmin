@@ -31,9 +31,10 @@ export const sqlLiteralPattern = (n: number, whole = false): string =>
 const CONNECTION_PASSWORD = /(\bpassword\s*=\s*)(?:\\[\s\S]|[^\s'";\\])+/gi
 /**
  * `scheme://user:secret@host` (a libpq URI in CREATE SUBSCRIPTION / dblink, a MySQL FEDERATED table's CONNECTION):
- * up to the last `@`, so an unencoded `@` or `/` in the password hides more, not less.
+ * up to the last `@`, so an unencoded `@` or `/` in the password hides more, not less. The scheme is not looked at,
+ * and what follows the user is taken whole, then cut at its last `@`: each character is read once.
  */
-const CONNECTION_URL_PASSWORD = /(\b[A-Za-z][\w+.-]*:\/\/[^\s'"/@:]*:)[^\s'"]+(?=@)/g
+const CONNECTION_URL_PASSWORD = /(:\/\/[^\s'"/@:]*:)([^\s'"]+)/g
 /** A statement's credential part: the text up to and including the first keyword, and all that follows it. */
 const CREDENTIAL_PART = /^([\s\S]*?\b(?:\w+_)?(?:IDENTIFIED|PASSWORD)\b)([\s\S]*)$/i
 /**
@@ -69,7 +70,10 @@ function maskEnd(text: string, first: number): number {
 export function maskConnectionPassword(sql: string): string {
   return sql
     .replace(CONNECTION_PASSWORD, (_m, head: string) => `${head}${PASSWORD_MASK}`)
-    .replace(CONNECTION_URL_PASSWORD, (_m, head: string) => `${head}${PASSWORD_MASK}`)
+    .replace(CONNECTION_URL_PASSWORD, (whole, head: string, rest: string) => {
+      const at = rest.lastIndexOf('@')
+      return at > 0 ? `${head}${PASSWORD_MASK}${rest.slice(at)}` : whole
+    })
 }
 
 /**

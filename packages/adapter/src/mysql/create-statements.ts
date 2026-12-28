@@ -4,8 +4,11 @@ import { type Conn, firstResult } from '../driver.ts'
 import { quoteIdent, quoteTable } from '../sql/quote.ts'
 import { AdapterError } from '../types.ts'
 
-/** The table option MariaDB prints for a sequence (`CREATE TABLE … SEQUENCE=1`), outside string literals. */
-const SEQUENCE_OPTION = /^\)(?:[^'\n]|'(?:[^']|'')*')*\bSEQUENCE=1\b/m
+/**
+ * The table option MariaDB prints for a sequence (`CREATE TABLE … SEQUENCE=1`), outside string literals. A doubled
+ * quote reads as two strings side by side: spelled out inside one too, the ways to read it would double with each.
+ */
+const SEQUENCE_OPTION = /^\)(?:[^'\n]|'[^']*')*\bSEQUENCE=1\b/m
 
 /** The statements that recreate a table, or a MariaDB sequence and the value it would hand out next. */
 export async function mysqlShowCreateTable(

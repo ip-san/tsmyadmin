@@ -1,4 +1,4 @@
-import { EXPLAINABLE } from '@tsmyadmin/shared'
+import { EXPLAINABLE, stripTrailingSemicolons } from '@tsmyadmin/shared'
 import { Button } from '@/components/ui/Button.tsx'
 import { locale } from '@/config/locale-screens.ts'
 
@@ -26,10 +26,7 @@ export function StatementActions({
   const t = locale.sql.after
   const of = (action: string) => `${locale.sql.statement(index + 1)} ${action}`
   // One statement only: EXPLAIN over a script would explain its first statement, which is not what was run.
-  const single = !sql
-    .trim()
-    .replace(/;+\s*$/, '')
-    .includes(';')
+  const single = !stripTrailingSemicolons(sql).includes(';')
   return (
     <div className="flex flex-wrap items-center gap-2 print:hidden">
       <Button size="sm" onClick={() => handlers.edit(sql)} aria-label={of(t.edit)}>
