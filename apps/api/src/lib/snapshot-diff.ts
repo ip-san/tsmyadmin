@@ -4,7 +4,7 @@
  */
 import { AdapterError, type DatabaseAdapter } from '@tsmyadmin/adapter'
 import type { Namespace, SnapshotDiffEntry } from '@tsmyadmin/shared'
-import { SEQUENCE_VALUE } from './export.ts'
+import { SEQUENCE_VALUE } from './export-objects.ts'
 
 /** MariaDB's sequence position (see MysqlAdapter.showCreateTable): it moves with every insert. */
 const SEQUENCE_RESTART = /^ALTER SEQUENCE .* RESTART WITH /

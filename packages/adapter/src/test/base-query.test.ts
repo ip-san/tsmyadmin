@@ -98,6 +98,11 @@ describe('BaseAdapter.buildQuery', () => {
       code: 'NOT_FOUND',
       message: 'Unknown column: orders.nope',
     })
+    // A table that is not one of the query's.
+    await expect(build('mysql', spec({ columns: [col('id', { table: 'elsewhere' })] }))).rejects.toMatchObject({
+      code: 'NOT_FOUND',
+      message: 'Unknown column: elsewhere.id',
+    })
     await expect(build('mysql', spec({ where: [[cond('nope', 'eq', '1')]] }))).rejects.toMatchObject({
       code: 'NOT_FOUND',
     })
