@@ -75,6 +75,7 @@ docker build \
   -t tsmyadmin .
 docker run -d --name tsmyadmin \
   -p 127.0.0.1:3100:3100 \
+  --restart unless-stopped \
   --stop-timeout 35 \
   -e NODE_ENV=production \
   -e SESSION_SECRET="$(openssl rand -hex 32)" \
@@ -89,8 +90,9 @@ docker run -d --name tsmyadmin \
 - イメージは非 root ユーザー `bun`（uid/gid 1000）で動作し、本番依存のみを含みます。`HEALTHCHECK` は `/readyz` を見ます（`API_PORT` / `PORT` に従うので、コンテナ内のポートを変えても機能します）。既定のファイルベースのストアならこれが正しい判定です。`SESSION_STORE=redis` ではストアが共有なので、コンテナの health で自動的に動くもの（Swarm、autoheal）は、Redis が 60〜90 秒以上続けて落ちると全コンテナを同時に再起動します（`--interval=30s --retries=3`。一瞬の断では発火しません）
 - `/app/data` にセッションストアが置かれます。ボリュームを付けないと再起動で全員ログアウトになります（機能は損なわれません）。バインドマウントの場合は `chown 1000:1000 <dir>` が必要です
 - `/healthz`（生存）と `/readyz`（セッションストアの疎通）を公開します。**オーケストレータやロードバランサのプローブには `/healthz` を使ってください。** `/readyz` が見るセッションストアは全レプリカで共有なので、プローブに使うと一瞬の Redis 断で全レプリカが同時に外れます（[hosting.md](hosting.md)）
+- `--restart unless-stopped` を外さないでください。tsmyadmin は 1 つのプロセスで動くので、メモリ不足などで落ちると全員が切れます。自動で再起動すれば 1〜数秒で戻り、ログインも残ります（[operations.md](operations.md#tsmyadmin-自身が落ちたとき)）。`SESSION_SECRET` は、コンテナを作り直すときも同じ値を渡してください（変えると全員ログアウトになります）
 - `--stop-timeout`（compose では `stop_grace_period`）は Docker 既定の 10 秒では `SHUTDOWN_TIMEOUT_SECONDS`（30 秒）より短く、実行中のエクスポート / インポートが SIGKILL で切られます。`SHUTDOWN_TIMEOUT_SECONDS + 5` 秒以上にしてください
-- 目安のリソース: 1 vCPU / メモリ 512 MB。アイドル時は約 90 MB、64 MB のインポート（ファイル全体をメモリに置く）ではピークが数百 MB になります。エクスポートは 500 行ずつストリーミングし、テーブルの大きさに依存しません。`--memory` を 256 MB 未満にしないでください
+- 目安のリソース: 1 vCPU / メモリ 512 MB（数 MB の値が入った表を何人もが同時に開くなら 1 GB 以上。[測った値](operations.md#性能の目安参考値)）。アイドル時は約 90 MB、64 MB のインポート（ファイル全体をメモリに置く）ではピークが数百 MB になります。エクスポートは 500 行ずつストリーミングし、テーブルの大きさに依存しません。`--memory` を 256 MB 未満にしないでください
 
 ### docker compose の例
 

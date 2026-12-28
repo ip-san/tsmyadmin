@@ -1,4 +1,4 @@
-<!-- translated-from: README.md sha256:7c7b3532c3518d1c84ebe436f4f15e6eb4d9536cd2b851a3ca426eaf06db4a68 -->
+<!-- translated-from: README.md sha256:86f0698424a9bca538b5c065c5a0d76815dfa99bcd40ad3baccdb866cfa2bee3 -->
 
 # tsmyadmin
 
@@ -65,6 +65,7 @@ Development is what it is built for first, but it also has the safeguards for pr
 docker build -t tsmyadmin .
 docker run -d --name tsmyadmin \
   -p 127.0.0.1:3100:3100 \
+  --restart unless-stopped \
   --stop-timeout 35 \
   -v tsmyadmin-data:/app/data \
   -e SESSION_SECRET=$(openssl rand -hex 32) \

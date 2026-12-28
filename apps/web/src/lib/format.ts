@@ -73,6 +73,8 @@ export function errorMessage(err: unknown): string {
       const params = 'params' in err && err.params && typeof err.params === 'object' ? err.params : {}
       return render(params as Record<string, string | number>)
     }
+    // A proxy answers for a server that is down or starting again: unreachable too, with the status as the clue.
+    if (err instanceof ApiError && /^HTTP 50[234]$/.test(err.message)) return `${locale.errors.NETWORK}: ${err.message}`
     const code = err.code as keyof typeof locale.errors
     const base = locale.errors[code] ?? locale.errors.INTERNAL
     const message = 'message' in err && typeof err.message === 'string' ? err.message : ''

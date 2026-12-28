@@ -1,4 +1,4 @@
-<!-- translated-from: docs/operations.md sha256:e2e1a91c560497f8346083a34c52a58f147d8cbdadf410892337915a1c5e54b4 -->
+<!-- translated-from: docs/operations.md sha256:6d1b117ac7ed8db617846c548a752e0907fbb5d4a42e6e24160eaccf9ca9669a -->
 
 # Operations guide
 
@@ -104,6 +104,15 @@ When the database comes back, the next request succeeds **on the same login sess
 
 - A query that was running is lost on the server side, so that statement appears as an error in the result (with *Run in a single transaction* selected in an import, nothing from that file is applied)
 - To have a load balancer health check reflect the target database, poll something like `GET /api/databases` (which needs a session) from your monitoring rather than using `/readyz`
+
+## When tsmyadmin itself goes down
+
+tsmyadmin is one process, so when it goes down (out of memory, for example) everybody is cut off. With an automatic restart (`--restart unless-stopped` in Docker, `Restart=on-failure` in systemd) it is soon back. Measured with a 300 MB container brought down by opening a table of 30 MB values 20 times at once, it answered again after about a second.
+
+- **Everybody stays signed in** (with `SESSION_STORE=sqlite` or `redis` and the same `SESSION_SECRET`). Open screens stay as they are; repeat the action to go on. With `memory`, everyone signs in again
+- **A transaction that was not committed is rolled back.** A statement run outside a transaction may have gone in, or may still be running on the database server. Check the result before you run it again
+- **Snapshots are gone** (they are kept in memory). Exports and imports in flight are cut off
+- To tell whether memory was the cause, look at the count from `docker inspect -f '{{.RestartCount}}' tsmyadmin` and at the host's `dmesg` (`Out of memory` / `oom-kill`). The process ends by SIGKILL, so tsmyadmin's own log says nothing. If it keeps happening, raise `--memory`
 
 ## Whether an export is complete
 
