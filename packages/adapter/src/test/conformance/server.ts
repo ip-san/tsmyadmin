@@ -149,9 +149,17 @@ export function describeServer(env: ConformanceEnv): void {
 
     it('lists the costly statements with the database each ran in and its values, where the server keeps them', async () => {
       if (dialect !== 'mysql') return
-      const marker = `digestmark_${scratch}`
+      // The same text in every run: the server adds the runs up for as long as it is up, and keeps one of them as the
+      // sample, so a marker of this run's own might not be the one shown.
+      const marker = 'digestmark'
       // A second long: among the costliest 50 (they are ranked by time) on the test servers.
-      const statement = `SELECT SLEEP(1) AS m, '${marker}' AS k`
+      const statement = `SELECT SLEEP(1) AS slept, '${marker}' AS mark`
+      const runsSoFar = async () => {
+        const before = await env.db.diagnostics('statements')
+        if (before.status !== 'ok') return 0
+        return Number(before.rows.find((r) => r[0] === statement && r[1] === ns.database)?.[2] ?? 0)
+      }
+      const before = await runsSoFar()
       await execOk(statement)
       const report = await env.db.diagnostics('statements')
       // MariaDB keeps no digests by default, nor a sample of a statement: nothing to check there.
@@ -161,8 +169,8 @@ export function describeServer(env: ConformanceEnv): void {
       const lost = (await execOk("SHOW GLOBAL STATUS LIKE 'Performance_schema_digest_lost'"))[0]
       const full = lost?.kind === 'rows' && Number(lost.result.rows[0]?.[1] ?? 0) > 0
       // As it ran, values and all, in the database it ran in: its plan can be read there.
-      const row = report.rows.find((r) => r[0]?.includes(marker))
-      if (!full) expect(row?.slice(0, 3)).toEqual([statement, ns.database, '1'])
+      const row = report.rows.find((r) => r[0] === statement && r[1] === ns.database)
+      if (!full) expect(row?.slice(0, 3)).toEqual([statement, ns.database, String(before + 1)])
       // What this tool asks the server about itself is not among them.
       expect(report.rows.some((r) => /^\s*(SHOW|SET|EXPLAIN)\b/i.test(r[0] ?? ''))).toBe(false)
     })

@@ -74,6 +74,8 @@ describe('tlsError', () => {
     const e = new MysqlAdapter(my).toAdapterError(err)
     expect(e).toMatchObject({ code: 'DB_TLS_REQUIRED', nativeCode: 'PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED' })
     expect(`${e.message} ${e.detail}`).not.toContain('allowPublicKeyRetrieval')
+    // The operator is told which settings decide it.
+    expect(e.detail).toMatch(/TSMYADMIN_DB_TLS_HOSTS.*TSMYADMIN_MYSQL_KEY_RETRIEVAL/)
   })
 
   it('leaves every other error to the dialect', () => {
