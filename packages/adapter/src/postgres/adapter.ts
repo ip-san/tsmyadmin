@@ -523,7 +523,8 @@ export class PostgresAdapter extends BaseAdapter {
   }
 
   describeTable(ns: Namespace, table: string): Promise<TableSchema> {
-    return this.withConn(ns, (conn) => pgDescribeTable(conn, ns, table))
+    const read = () => this.withConn(ns, (conn) => pgDescribeTable(conn, ns, table))
+    return this.structures.read(JSON.stringify([ns.database, ns.schema ?? 'public', table]), read)
   }
 
   listForeignKeys(ns: Namespace): Promise<RelationDef[]> {

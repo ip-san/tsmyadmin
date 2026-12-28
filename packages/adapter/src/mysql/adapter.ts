@@ -689,11 +689,13 @@ export class MysqlAdapter extends BaseAdapter {
   }
 
   describeTable(ns: Namespace, table: string): Promise<TableSchema> {
-    return this.withConn(ns, async (conn) => {
-      const schema = await mysqlDescribeTable(conn, ns, table, this.mariadb === true)
-      if (this.mariadb !== true) await mysqlRecoverLossyDefaults(conn, ns, table, schema.columns)
-      return schema
-    })
+    const read = () =>
+      this.withConn(ns, async (conn) => {
+        const schema = await mysqlDescribeTable(conn, ns, table, this.mariadb === true)
+        if (this.mariadb !== true) await mysqlRecoverLossyDefaults(conn, ns, table, schema.columns)
+        return schema
+      })
+    return this.structures.read(JSON.stringify([ns.database, table]), read)
   }
 
   /** information_schema is readable by every account, so it is a safe namespace for server-level queries. */
