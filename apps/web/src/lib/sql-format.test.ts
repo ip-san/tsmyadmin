@@ -69,4 +69,12 @@ describe('formatSql', () => {
       expect(formatSql(once)).toBe(once)
     }
   })
+  it('takes a long script in its stride (the time grows with its length, not its square)', () => {
+    const statement = 'select a, b from t where x = 1 and y = 2;\n'
+    // 420 kB: well under a second, where rereading the whole text at every line took over five.
+    const started = performance.now()
+    const formatted = formatSql(statement.repeat(10_000))
+    expect(performance.now() - started).toBeLessThan(2500)
+    expect(formatted.split('\n\n')).toHaveLength(10_000)
+  })
 })

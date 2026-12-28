@@ -122,27 +122,54 @@ const ODS_VALUE_ATTRIBUTE: Readonly<Record<string, string>> = {
   string: 'office:string-value',
 }
 
-/** The sheets of an OpenDocument spreadsheet, each as rows of text (a value's own text, dates and numbers included). */
-export function readOds(bytes: Uint8Array, options: ReadOptions = {}): { name: string; rows: SourceRow[] }[] {
-  const skipBlank = options.skipBlank !== false
-  const shown = options.odsText ?? {}
-  let content: string
+/** The XML of an OpenDocument spreadsheet's cells. */
+function odsContent(bytes: Uint8Array): string {
   try {
     const file = readZip(bytes).find((f) => f.name === 'content.xml')
     if (!file) throw new Error('content.xml is missing')
-    content = new TextDecoder().decode(file.bytes(MAX_UNPACKED))
+    return new TextDecoder().decode(file.bytes(MAX_UNPACKED))
   } catch (err) {
     if (err instanceof UnpackLimitError) throw err
     throw new RowsParseError('PARSE', err instanceof Error ? err.message : String(err), {
       message: err instanceof Error ? err.message : String(err),
     })
   }
+}
+
+interface OdsCell {
+  value: RowCell
+  /** How many columns in a row hold it. */
+  repeat: number
+  /** Its value is its paragraphs, which follow, not `value`. */
+  typed: boolean
+}
+
+function odsCell(attrs: Record<string, string>, shown: NonNullable<ReadOptions['odsText']>): OdsCell {
+  const type = attrs['office:value-type']
+  // As it is shown: the cell's own paragraphs, read like a string's.
+  const asShown =
+    (type === 'percentage' && shown.percentage === true) ||
+    (type === 'currency' && shown.currency === true) ||
+    (type === 'date' && shown.date === true)
+  const value = asShown || type === undefined ? null : (attrs[ODS_VALUE_ATTRIBUTE[type] ?? ''] ?? null)
+  return {
+    value,
+    repeat: Math.min(Number(attrs['table:number-columns-repeated'] ?? 1) || 1, MAX_CELLS_PER_ROW),
+    typed: (type === 'string' && value === null) || asShown,
+  }
+}
+
+/** The sheets of an OpenDocument spreadsheet, each as rows of text (a value's own text, dates and numbers included). */
+export function readOds(bytes: Uint8Array, options: ReadOptions = {}): { name: string; rows: SourceRow[] }[] {
+  const skipBlank = options.skipBlank !== false
+  const shown = options.odsText ?? {}
+  const content = odsContent(bytes)
   const sheets: { name: string; rows: SourceRow[] }[] = []
   let sheet: { name: string; rows: SourceRow[] } | null = null
   let rowNumber = 0
   let row: RowCell[] | null = null
   let rowRepeat = 1
-  let cell: { value: RowCell; repeat: number; typed: boolean } | null = null
+  let cell: OdsCell | null = null
   let paragraphs: string[] = []
   let inParagraph = false
   let current = ''
@@ -170,22 +197,10 @@ export function readOds(bytes: Uint8Array, options: ReadOptions = {}): { name: s
           rowRepeat = Number(e.attrs['table:number-rows-repeated'] ?? 1) || 1
           break
         case 'table:table-cell':
-        case 'table:covered-table-cell': {
-          const type = e.attrs['office:value-type']
-          // As it is shown: the cell's own paragraphs, read like a string's.
-          const asShown =
-            (type === 'percentage' && shown.percentage === true) ||
-            (type === 'currency' && shown.currency === true) ||
-            (type === 'date' && shown.date === true)
-          const value = asShown || type === undefined ? null : (e.attrs[ODS_VALUE_ATTRIBUTE[type] ?? ''] ?? null)
-          cell = {
-            value,
-            repeat: Math.min(Number(e.attrs['table:number-columns-repeated'] ?? 1) || 1, MAX_CELLS_PER_ROW),
-            typed: (type === 'string' && value === null) || asShown,
-          }
+        case 'table:covered-table-cell':
+          cell = odsCell(e.attrs, shown)
           paragraphs = []
           break
-        }
         case 'text:p':
         case 'text:h':
           inParagraph = true
