@@ -13,14 +13,7 @@ export type Shape =
 
 /** How a column's values arrive: WKB bytes, PostGIS hex EWKB, or PostgreSQL's own geometric text. */
 export type Encoding =
-  | 'mysql-wkb'
-  | 'ewkb-hex'
-  | 'pg-point'
-  | 'pg-lseg'
-  | 'pg-box'
-  | 'pg-path'
-  | 'pg-polygon'
-  | 'pg-circle'
+  'mysql-wkb' | 'ewkb-hex' | 'pg-point' | 'pg-lseg' | 'pg-box' | 'pg-path' | 'pg-polygon' | 'pg-circle'
 
 const MYSQL_SPATIAL =
   /^(geometry|point|linestring|polygon|multipoint|multilinestring|multipolygon|geometrycollection|geomcollection)\b/i

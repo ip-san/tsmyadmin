@@ -271,8 +271,7 @@ export function withAllColumns(keyColumns: readonly string[], all: readonly stri
 
 /** How one key is drawn: a Bézier curve, or a run of straight segments. */
 export type Route =
-  | { kind: 'curve'; from: Point; control1: Point; control2: Point; to: Point }
-  | { kind: 'lines'; points: Point[] }
+  { kind: 'curve'; from: Point; control1: Point; control2: Point; to: Point } | { kind: 'lines'; points: Point[] }
 
 /** The line of one key between the two boxes it joins, from its column's row to the referenced column's row. */
 export function relationRoute(

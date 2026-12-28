@@ -38,8 +38,7 @@ export function staleRead(read: PlanRead, rows: RowEstimates | undefined, limite
  * taking them again does not mend).
  */
 export type StatsSign =
-  | ({ kind: 'list' } & StaleRead)
-  | { kind: 'measured'; table: string; expected: number; actual: number }
+  ({ kind: 'list' } & StaleRead) | { kind: 'measured'; table: string; expected: number; actual: number }
 
 /** The signs, one per table read (the run's first, where it was measured: what the server did, not what it thought). */
 export function statsSigns(

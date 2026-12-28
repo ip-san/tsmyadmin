@@ -13,12 +13,7 @@ const t = locale.secondFactor
 
 /** What a change did, for the page to announce once the controls that made it are gone. */
 export type SecondFactorOutcome =
-  | 'enrolled'
-  | 'disabled'
-  | 'totpAdded'
-  | 'totpRemoved'
-  | 'passkeyAdded'
-  | 'passkeyRemoved'
+  'enrolled' | 'disabled' | 'totpAdded' | 'totpRemoved' | 'passkeyAdded' | 'passkeyRemoved'
 
 type Action =
   | { kind: 'disable' }

@@ -37,15 +37,7 @@ export const EMPTY_COLUMN: ColumnFormValues = {
 }
 
 export type TypeGroupKey =
-  | 'numeric'
-  | 'text'
-  | 'binary'
-  | 'datetime'
-  | 'boolean'
-  | 'json'
-  | 'network'
-  | 'spatial'
-  | 'other'
+  'numeric' | 'text' | 'binary' | 'datetime' | 'boolean' | 'json' | 'network' | 'spatial' | 'other'
 
 /** The type names offered in the dropdown, by kind and most common first; length, values and attributes are typed beside it. */
 export const TYPE_GROUPS: Record<Dialect, { key: TypeGroupKey; names: string[] }[]> = {
