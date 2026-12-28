@@ -1,3 +1,5 @@
+// @vitest-environment node
+// (jsdom has no ReadableStream)
 import { describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import { ApiError } from './api.ts'
