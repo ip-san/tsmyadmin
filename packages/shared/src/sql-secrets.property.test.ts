@@ -1,4 +1,4 @@
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { maskConnectionPassword, maskCredentialPart } from './sql-secrets.ts'
 import { connectionStatement, credentialStatement, SECRET_MARK } from './testing/credential-sql.ts'

@@ -122,7 +122,8 @@ export default defineConfig({
     coverage: {
       provider: 'v8',
       reporter: ['text', 'json', 'html'],
-      include: ['packages/*/src/**', 'apps/*/src/**'],
+      // Relative to each project's root, not to this file (since Vitest 5): `packages/*/src/**` would match nothing.
+      include: ['src/**'],
       exclude: ['**/*.test.*', '**/testing/**', '**/test/**', '**/index.ts'],
     },
   },

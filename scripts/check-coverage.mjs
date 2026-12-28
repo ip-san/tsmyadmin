@@ -8,7 +8,9 @@
  * with no test of its else, an error path nobody triggers). Branches are the weaker number, and the one a test of the
  * happy path alone leaves behind. It fails when
  *   - a file that was in the baseline now runs `DROP` points less of its statements (a test that stopped
- *     covering something, or code that grew without one), or
+ *     covering something, or code that grew without one),
+ *   - a file in the baseline that still exists was not measured at all (an include pattern that no longer matches
+ *     would otherwise pass with nothing checked), or
  *   - a file that is not in the baseline starts below `NEW_FILE_MIN` percent (new code should come with tests).
  * Raising is free: `-- --update` records new highs and new files, never a lower number (lowering is done by hand,
  * with a reason, in the baseline).
@@ -59,6 +61,11 @@ function compare(now, baseline, { drop = DROP, newFileMin = NEW_FILE_MIN } = {})
   return problems
 }
 
+/** The files of the baselines that exist and were not measured. */
+function unmeasured(now, baseline, exists = (file) => existsSync(resolve(ROOT, file))) {
+  return Object.keys(baseline).filter((file) => now[file] === undefined && exists(file))
+}
+
 /** The baseline after an update: new files and higher numbers are taken, nothing is lowered or removed. */
 function raised(now, baseline) {
   const next = { ...baseline }
@@ -76,6 +83,8 @@ function selfTest() {
   assert(compare({ 'a.ts': 90, 'b.ts': 50, 'c.ts': 59 }, base).length === 1, 'a new file under 60% fails')
   assert(compare({ 'a.ts': 90, 'b.ts': 50, 'c.ts': 60 }, base).length === 0, 'a new file at 60% passes')
   assert(compare({ 'b.ts': 50 }, base).length === 0, 'a file that is gone is not a problem')
+  assert(unmeasured({}, base, () => true).length === 2, 'files that exist and were not measured are named')
+  assert(unmeasured({ 'a.ts': 1 }, base, () => false).length === 0, 'a deleted file need not be measured')
   const next = raised({ 'a.ts': 80, 'b.ts': 70, 'c.ts': 65 }, base)
   assert(next['a.ts'] === 90 && next['b.ts'] === 70 && next['c.ts'] === 65, 'update raises, never lowers, and adds')
   const pct = percentages(
@@ -117,6 +126,16 @@ function main() {
   const stored = existsSync(BASELINE) ? JSON.parse(readFileSync(BASELINE, 'utf8')) : {}
   const baselines = 'statements' in stored || 'branches' in stored ? stored : { statements: stored }
   const measured = Object.fromEntries(Object.keys(METRICS).map((m) => [m, percentages(summary, ROOT, m)]))
+  const missing = unmeasured(measured.statements, baselines.statements ?? {})
+  if (missing.length > 0) {
+    console.error(
+      `✗ coverage: ${missing.length} file(s) of the baseline were not measured (check coverage.include in vitest.config.ts):\n${missing
+        .slice(0, 10)
+        .map((f) => `  ${f}`)
+        .join('\n')}`
+    )
+    process.exit(1)
+  }
   if (args.includes('--update')) {
     const next = Object.fromEntries(Object.keys(METRICS).map((m) => [m, raised(measured[m], baselines[m] ?? {})]))
     writeFileSync(BASELINE, `${JSON.stringify(next, null, 2)}\n`)
