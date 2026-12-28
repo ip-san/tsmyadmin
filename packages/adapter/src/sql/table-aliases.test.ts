@@ -50,6 +50,20 @@ describe('tableAliases', () => {
     expect(of('SELECT * FROM (SELECT id FROM users) d')).toEqual({ users: 'users' })
   })
 
+  it('reads a string as the dialect does: double quotes on MySQL, a plain backslash and dollar quotes on PostgreSQL', () => {
+    expect(of('SELECT * FROM users u WHERE u.title = "news from sales u"')).toEqual({ users: 'users', u: 'users' })
+    expect(of("SELECT 'it\\'s from fake f' FROM users u")).toEqual({ users: 'users', u: 'users' })
+    expect(
+      of("SELECT * FROM a x WHERE x.p = 'C:\\' AND x.q IN (SELECT q FROM b y WHERE y.r = 'z')", 'postgres')
+    ).toEqual({
+      a: 'a',
+      x: 'a',
+      b: 'b',
+      y: 'b',
+    })
+    expect(of('SELECT $$ from fake f $$ FROM a x', 'postgres')).toEqual({ a: 'a', x: 'a' })
+  })
+
   it('takes a clause word for no alias whatever its case', () => {
     expect(of('select * from users where id = 1')).toEqual({ users: 'users' })
     expect(of('SELECT * FROM a, b c Where 1')).toEqual({ a: 'a', b: 'b', c: 'b' })

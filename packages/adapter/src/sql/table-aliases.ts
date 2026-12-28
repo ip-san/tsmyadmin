@@ -1,7 +1,7 @@
 /** The tables a statement names, by the alias it gives them: what an EXPLAIN that reports aliases is read against. */
 import type { Dialect } from '@tsmyadmin/shared'
 import { quoteIdent } from './quote.ts'
-import { stripComments } from './split.ts'
+import { emptyStrings, stripComments } from './split.ts'
 
 /** Words that can follow a table where an alias could stand, and so are not one. */
 const NOT_ALIAS = new Set(
@@ -11,8 +11,6 @@ const NOT_ALIAS = new Set(
     'TABLESAMPLE ONLY DEFAULT'
   ).split(' ')
 )
-
-const STRINGS = /'(?:[^'\\]|\\.|'')*'/g
 
 /**
  * Alias (or bare name) → table name, for the tables after FROM (and its comma list), JOIN, UPDATE and INTO. A derived
@@ -30,7 +28,7 @@ export function tableAliases(sql: string, dialect: Dialect): Map<string, string>
   const unquote = (s: string) => (s.startsWith(quote) ? s.slice(1, -1).replaceAll(`${quote}${quote}`, quote) : s)
   const last = (qualified: string) =>
     unquote(qualified.split(new RegExp(`\\s*\\.\\s*(?=${ident}$)`)).at(-1) ?? qualified)
-  const code = stripComments(sql, dialect).replace(STRINGS, "''")
+  const code = emptyStrings(stripComments(sql, dialect), dialect)
   const out = new Map<string, string>()
   const add = (qualified: string, alias: string | undefined) => {
     const table = last(qualified)
