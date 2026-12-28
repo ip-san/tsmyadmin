@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import path from 'node:path'
+import { getConnInfo, serveStatic } from '@hono/bun'
 import { createAdapter } from '@tsmyadmin/adapter'
-import { getConnInfo, serveStatic } from 'hono/bun'
 import { compress } from 'hono/compress'
 import { createApp } from './app.ts'
 import { ConfigError, loadConfig } from './config.ts'
@@ -147,7 +147,7 @@ const app = createApp(config, {
   },
 })
 
-// hono/bun serveStatic resolves paths relative to the process cwd (it prefixes "./"), so keep this relative.
+// @hono/bun serveStatic resolves paths relative to the process cwd (it prefixes "./"), so keep this relative.
 const webDist = config.webDist ?? path.relative(process.cwd(), path.resolve(import.meta.dir, '../../web/dist'))
 if (existsSync(webDist)) {
   // gzip for the SPA (the brotli budget in CI never reached a browser); API responses stay uncompressed so the
