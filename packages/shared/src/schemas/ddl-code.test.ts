@@ -6,7 +6,10 @@ describe('partition code', () => {
     expect(hasStatementBreak('VALUES LESS THAN (100); DROP TABLE x')).toBe(true)
     expect(hasStatementBreak("VALUES IN ('a;b', 'it''s; fine')")).toBe(false)
     expect(hasStatementBreak('FOR VALUES IN ("x;y")')).toBe(false)
-    expect(hasStatementBreak("VALUES IN ('a\\';b')")).toBe(false)
+    // Inside the literal on one of the two servers, outside it on the other: refused.
+    expect(hasStatementBreak("VALUES IN ('a\\';b')")).toBe(true)
+    expect(hasStatementBreak("'a\\'; DROP TABLE t; SELECT 'b\\'")).toBe(true)
+    expect(hasStatementBreak("VALUES IN ('a\\\\;b')")).toBe(false)
     expect(hasStatementBreak('VALUES IN ("a\\"; b")')).toBe(true)
     // A literal that never closes hides nothing after it.
     expect(hasStatementBreak("VALUES IN ('a; b")).toBe(true)

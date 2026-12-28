@@ -291,6 +291,6 @@ describe('MysqlAdapter.acquire: the places on the server', () => {
       throw Object.assign(new Error('refused'), { code: 'ECONNREFUSED' })
     }
     for (let i = 0; i < 3; i++) await expect(acquire(a)).rejects.toMatchObject({ code: 'CONNECTION_FAILED' })
-    await expect(slotsOf(a).take({}, 0)).resolves.not.toBeNull()
+    await expect(slotsOf(a).take({ session: {}, account: 'x' }, 0)).resolves.not.toBeNull()
   })
 })

@@ -254,7 +254,7 @@ export class PostgresAdapter extends BaseAdapter {
   protected async acquire(ns: Namespace): Promise<Conn> {
     let client: PoolClient
     const pool = this.poolFor(ns.database)
-    const leave = await this.slots.take(pool, ACQUIRE_TIMEOUT_MS)
+    const leave = await this.slots.take({ session: this, account: this.config.user }, ACQUIRE_TIMEOUT_MS)
     if (!leave) throw poolBusyError()
     try {
       client = await pool.connect()

@@ -142,8 +142,8 @@ const ACTIONS = {
       read(r, 'xxxx')
     ),
   /** A SELECT over a thousand rows of 100 kB, as text and as binary. */
-  text: (who) => runSql(who, 'SELECT * FROM mid', 'body'),
-  binary: (who) => runSql(who, 'SELECT id, CAST(body AS BINARY) AS body FROM mid', 'body'),
+  text: (who) => runSql(who, 'SELECT * FROM mid', 'c4ca4238a0b9'),
+  binary: (who) => runSql(who, 'SELECT id, CAST(body AS BINARY) AS body FROM mid', OURS ? '$bin' : 'BLOB'),
   /** A million rows as SQL. */
   export: (who) =>
     OURS

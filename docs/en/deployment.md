@@ -1,4 +1,4 @@
-<!-- translated-from: docs/deployment.md sha256:0a1334e9011c3e1a19956e4a667223868687d6390db9d0b7416334dc9e2014b1 -->
+<!-- translated-from: docs/deployment.md sha256:3b00db652e5d8090c3ca30c9728ed29519ac9ab8f0005b505fbbd38ea1689aec -->
 
 # Deployment guide
 
@@ -58,7 +58,7 @@ tsmyadmin runs as **a single container whose one process (Bun) serves both the A
 | `LOG_FORMAT` | `json` in production, `pretty` in development | One JSON object per line (for a log collector), or a human-readable form |
 | `WEB_DIST` | `apps/web/dist` | The directory of the SPA build to serve. When unset it is resolved from the location of the API source, so it does not depend on the working directory. If you do set it, use an absolute path or one relative to the working directory |
 | `IMPORT_MAX_CONCURRENT` | `2` (1–32) | How many imports this process runs at once (**snapshot restores included**: a restore runs its dump the way a SQL import does). One holds the upload, what it unpacks to and the decoded text at the same time, so a file at the limits (64 MB uploaded, 256 MB unpacked) takes about 0.6 GB. Any beyond that are turned away with `429 RATE_LIMITED` (`Retry-After: 5`) before their body is read. With several processes the limit is per process |
-| `TSMYADMIN_DB_MAX_ACTIVE` | `40` (1–1000) | How many connections this process uses at once on one database server, all sessions together. The rest wait their turn instead of failing; a request that waited 10 seconds gets `502 CONNECTION_FAILED`. Counting idle ones, at most twice this many are open. With several processes, the limit is per process |
+| `TSMYADMIN_DB_MAX_ACTIVE` | `40` (1–1000) | How many connections this process uses at once on one database server, all sessions together. One database account gets at most three quarters of them, so one person's long statements cannot hold up everybody. The rest wait their turn instead of failing; a request that waited 10 seconds gets `502 CONNECTION_FAILED`. Counting idle ones, at most twice this many are open. With several processes, the limit is per process |
 | `SHUTDOWN_TIMEOUT_SECONDS` | `30` (0–600) | How long to wait, after `SIGTERM`, for requests in flight (a long SQL statement, an export, an import) to finish. Past that the process exits immediately |
 
 These are validated at startup: anything out of range or malformed prints the reason and exits with code 1 (the message always starts with `Invalid environment: ...`). An empty value (`NAME=`) counts as unset and takes the default. The one exception is `TSMYADMIN_ALLOWED_HOSTS=`, which means "do not even allow the default localhost — only the preset servers". An unknown key in a `TSMYADMIN_SERVERS` preset (`password`, say) is refused at startup.

@@ -163,7 +163,7 @@ export class MysqlAdapter extends BaseAdapter {
 
   /** A connection once there is a place for it on the server (server-slots.ts), and the one way to give both back. */
   private async checkOut(): Promise<{ conn: PoolConnection; release: () => void }> {
-    const leave = await this.slots.take(this, ACQUIRE_TIMEOUT_MS)
+    const leave = await this.slots.take({ session: this, account: this.config.user }, ACQUIRE_TIMEOUT_MS)
     if (!leave) throw poolBusyError()
     try {
       const conn = await this.getConnection()

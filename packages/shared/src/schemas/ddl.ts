@@ -137,6 +137,11 @@ export type PartitionMethod = z.infer<typeof PartitionMethodSchema>
  * a schema runs its checks on text over its length limit too.
  */
 export function hasStatementBreak(code: string): boolean {
+  // The schema does not know the server: MySQL reads \' inside '…' as a quote, PostgreSQL as the end of the literal.
+  return breaks(code, true) || breaks(code, false)
+}
+
+function breaks(code: string, backslashEscapes: boolean): boolean {
   let quote = ''
   let opened = 0
   for (let i = 0; i < code.length; i++) {
@@ -147,7 +152,7 @@ export function hasStatementBreak(code: string): boolean {
         quote = ch
         opened = i
       }
-    } else if (ch === '\\' && quote === "'") i++
+    } else if (ch === '\\' && quote === "'" && backslashEscapes) i++
     // A doubled quote closes one literal and opens the next: the same text is inside either way.
     else if (ch === quote) quote = ''
   }

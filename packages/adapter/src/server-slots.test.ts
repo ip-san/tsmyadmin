@@ -4,10 +4,11 @@ import { DEFAULT_MAX_IN_USE, POOL_SIZE, ServerSlots, slotsFor } from './server-s
 beforeEach(() => void vi.useFakeTimers())
 afterEach(() => void vi.useRealTimers())
 
+let people = 0
 /** What a request that may have to wait has got so far. */
-function ask(slots: ServerSlots, pool: object, ms = 1000) {
+function ask(slots: ServerSlots, session: object, ms = 1000, account = `account ${++people}`) {
   const asked: { leave?: () => void; refused?: true } = {}
-  void slots.take(pool, ms).then((leave) => {
+  void slots.take({ session, account }, ms).then((leave) => {
     if (leave) asked.leave = leave
     else asked.refused = true
   })
@@ -29,7 +30,7 @@ describe('ServerSlots', () => {
     expect(asked[3]?.leave).toBeDefined()
   })
 
-  it('gives one pool its size at most, and passes over it for the others behind', async () => {
+  it('gives one session its size at most, and passes over it for the others behind', async () => {
     const slots = new ServerSlots(POOL_SIZE + 1)
     const greedy = {}
     const own = Array.from({ length: POOL_SIZE + 1 }, () => ask(slots, greedy))
@@ -37,13 +38,25 @@ describe('ServerSlots', () => {
     await settle()
     expect(own.map((a) => a.leave !== undefined)).toEqual([true, true, true, true, false])
     expect(other.leave).toBeDefined()
-    // A place that comes free elsewhere is of no use to the pool that is full.
+    // A place that comes free elsewhere is of no use to the session that is full.
     other.leave?.()
     await settle()
     expect(own[POOL_SIZE]?.leave).toBeUndefined()
     own[0]?.leave?.()
     await settle()
     expect(own[POOL_SIZE]?.leave).toBeDefined()
+  })
+
+  it('never gives every place to one account, however many sessions it has', async () => {
+    const slots = new ServerSlots(8)
+    const own = Array.from({ length: 8 }, () => ask(slots, {}, 1000, 'root'))
+    const other = ask(slots, {}, 1000, 'app')
+    await settle()
+    expect(own.filter((a) => a.leave)).toHaveLength(6)
+    expect(other.leave).toBeDefined()
+    own[0]?.leave?.()
+    await settle()
+    expect(own.filter((a) => a.leave)).toHaveLength(7)
   })
 
   it('refuses after the time given, and does not hand the place to who has gone', async () => {
