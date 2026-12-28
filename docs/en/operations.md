@@ -1,4 +1,4 @@
-<!-- translated-from: docs/operations.md sha256:1a2be804a2bb80379fcb5d418315f152158fb534417c294c1a3624cbefb84b13 -->
+<!-- translated-from: docs/operations.md sha256:e2e1a91c560497f8346083a34c52a58f147d8cbdadf410892337915a1c5e54b4 -->
 
 # Operations guide
 
@@ -138,6 +138,8 @@ Measured on local Docker (MySQL 8.4 / PostgreSQL 17) against a 200,000-row, 4-co
 
 - **tsmyadmin is one process**, so running out of memory ends it for everybody; with phpMyAdmin only the person who asked fails. If many people open values larger than 8 MB, leave memory to spare. The 20 people above took about 720 MB at most.
 - A SQL result full of large values takes more memory in tsmyadmin (a thousand rows of 100 kB for 12 people: about 570 MB against 140 MB). phpMyAdmin shows 25 rows at a time and only the beginning of each value.
+
+On **PostgreSQL 17** (tsmyadmin alone, as phpMyAdmin does not support it: `bun run load-test -- --postgres`) nothing failed in the same situations either. Medians of three rounds: 115 pages per second for 100 people browsing, 5.5 s for 20 people opening the table of 8 MB values at once (about 680 MB at most; others browsing meanwhile may wait around 1.8 s), and 6.3 s for 4 people exporting a million rows at once.
 
 ## A user with few privileges
 
