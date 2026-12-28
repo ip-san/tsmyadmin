@@ -74,7 +74,7 @@ docker run -d --name tsmyadmin \
 
 ## このリポジトリの開発
 
-前提は **Bun 1.4 以上**（CI は 1.4.0）、**Docker**（Compose v2。`db:up` は `docker compose up --wait` を使います）、**Node**（`bun run check` などの検査スクリプトは Node で動きます）です。`.env` は要りません。既定でメモリセッション、許可ホストは `127.0.0.1,localhost` です（変数の一覧は `.env.example` と [docs/deployment.md](docs/deployment.md)）。
+前提は **Bun 1.4 以上**（CI は 1.5.0）、**Docker**（Compose v2。`db:up` は `docker compose up --wait` を使います）、**Node**（`bun run check` などの検査スクリプトは Node で動きます）です。`.env` は要りません。既定でメモリセッション、許可ホストは `127.0.0.1,localhost` です（変数の一覧は `.env.example` と [docs/deployment.md](docs/deployment.md)）。
 
 ```bash
 bun install
