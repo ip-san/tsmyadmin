@@ -115,7 +115,7 @@ function SizeLine({ tableRef }: { tableRef: TableRef }) {
 function UsageLine({ tableRef }: { tableRef: TableRef }) {
   const usage = useQuery(tableUsageQuery(tableRef.db, tableRef.schema))
   const own = usage.data?.status === 'ok' ? usage.data.tables.find((u) => u.table === tableRef.table) : undefined
-  if (!usage.data || usage.data.status !== 'ok') return null
+  if (usage.data?.status !== 'ok') return null
   return (
     <p className="text-xs text-ink-sub">
       {own ? t.usage(own.fullReads, own.indexReads, usage.data.unit) : t.usageNone}

@@ -248,10 +248,10 @@ export function bounds(shapes: readonly Shape[]): { minX: number; minY: number; 
   const visit = (s: Shape) => {
     if (s.type === 'point') add(s.at)
     else if (s.type === 'circle') add(s.at, s.r)
-    else if (s.type === 'line') s.points.forEach((p) => add(p))
-    else if (s.type === 'polygon') s.rings.forEach((ring) => ring.forEach((p) => add(p)))
-    else s.parts.forEach(visit)
+    else if (s.type === 'line') for (const p of s.points) add(p)
+    else if (s.type === 'polygon') for (const p of s.rings.flat()) add(p)
+    else for (const part of s.parts) visit(part)
   }
-  shapes.forEach(visit)
+  for (const s of shapes) visit(s)
   return Number.isFinite(minX) ? { minX, minY, maxX, maxY } : null
 }

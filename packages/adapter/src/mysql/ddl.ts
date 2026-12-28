@@ -103,6 +103,53 @@ export function mysqlPartitionBound(method: string, description: string | null):
   return method.startsWith('LIST') ? `VALUES IN (${description})` : ''
 }
 
+/** A copy of a database, table by table: the structure, the rows, then what depends on both. */
+function copyDatabaseSql(op: Extract<DdlOp, { op: 'copyDatabase' }>): string[] {
+  if (!op.tables) throw new AdapterError('VALIDATION', 'copyDatabase needs the list of tables to copy')
+  const from = { database: op.name }
+  const to = { database: op.newName }
+  const structure = op.structure !== false
+  if (!structure && !op.withData)
+    throw new AdapterError('VALIDATION', 'Copying neither the structure nor the rows copies nothing')
+  const out = structure ? [createDatabaseSql(op.newName, op.collation)] : []
+  for (const t of op.tables) {
+    const source = quoteTable('mysql', from, t.name)
+    const target = quoteTable('mysql', to, t.name)
+    // LIKE keeps indexes, keys and AUTO_INCREMENT; foreign keys are not copied (as in copyTable).
+    if (structure) out.push(`CREATE TABLE ${target} LIKE ${source}`)
+    if (op.withData && t.columns.length > 0) {
+      const cols = t.columns.map((c) => quoteIdent('mysql', c)).join(', ')
+      out.push(`INSERT INTO ${target} (${cols}) SELECT ${cols} FROM ${source}`)
+    }
+  }
+  // After the rows, which would set the counter from their maximum: the source's own next value wins.
+  if (op.autoIncrement)
+    for (const t of op.tables)
+      if (t.autoIncrement)
+        out.push(`ALTER TABLE ${quoteTable('mysql', to, t.name)} AUTO_INCREMENT = ${t.autoIncrement}`)
+  // A key that pointed into the source database points at the copy's own table instead.
+  if (op.foreignKeys && structure)
+    for (const t of op.tables)
+      for (const fk of t.foreignKeys ?? [])
+        out.push(
+          addForeignKeySql('mysql', to, {
+            op: 'addForeignKey',
+            table: t.name,
+            ...fk,
+            refDatabase: !fk.refDatabase || fk.refDatabase === op.name ? op.newName : fk.refDatabase,
+          })
+        )
+  if (op.privileges && structure)
+    for (const g of op.grants ?? []) {
+      const privs = g.privileges.filter((p) => /^[A-Z][A-Z ]*$/.test(p) && p !== 'GRANT OPTION')
+      if (privs.length > 0)
+        out.push(
+          `GRANT ${privs.join(', ')} ON ${id(op.newName)}.* TO ${mysqlLiteral(g.user)}@${mysqlLiteral(g.host)}${g.grantable ? ' WITH GRANT OPTION' : ''}`
+        )
+    }
+  return out
+}
+
 export const mysqlDdl: DdlBuilder = {
   build(ns: Namespace, op: DdlOp): string[] {
     // Database-level ops have no table; handle them before touching op.table.
@@ -175,51 +222,8 @@ export const mysqlDdl: DdlBuilder = {
             : []),
         ]
       }
-      case 'copyDatabase': {
-        if (!op.tables) throw new AdapterError('VALIDATION', 'copyDatabase needs the list of tables to copy')
-        const from = { database: op.name }
-        const to = { database: op.newName }
-        const structure = op.structure !== false
-        if (!structure && !op.withData)
-          throw new AdapterError('VALIDATION', 'Copying neither the structure nor the rows copies nothing')
-        const out = structure ? [createDatabaseSql(op.newName, op.collation)] : []
-        for (const t of op.tables) {
-          const source = quoteTable('mysql', from, t.name)
-          const target = quoteTable('mysql', to, t.name)
-          // LIKE keeps indexes, keys and AUTO_INCREMENT; foreign keys are not copied (as in copyTable).
-          if (structure) out.push(`CREATE TABLE ${target} LIKE ${source}`)
-          if (op.withData && t.columns.length > 0) {
-            const cols = t.columns.map((c) => quoteIdent('mysql', c)).join(', ')
-            out.push(`INSERT INTO ${target} (${cols}) SELECT ${cols} FROM ${source}`)
-          }
-        }
-        // After the rows, which would set the counter from their maximum: the source's own next value wins.
-        if (op.autoIncrement)
-          for (const t of op.tables)
-            if (t.autoIncrement)
-              out.push(`ALTER TABLE ${quoteTable('mysql', to, t.name)} AUTO_INCREMENT = ${t.autoIncrement}`)
-        // A key that pointed into the source database points at the copy's own table instead.
-        if (op.foreignKeys && structure)
-          for (const t of op.tables)
-            for (const fk of t.foreignKeys ?? [])
-              out.push(
-                addForeignKeySql('mysql', to, {
-                  op: 'addForeignKey',
-                  table: t.name,
-                  ...fk,
-                  refDatabase: !fk.refDatabase || fk.refDatabase === op.name ? op.newName : fk.refDatabase,
-                })
-              )
-        if (op.privileges && structure)
-          for (const g of op.grants ?? []) {
-            const privs = g.privileges.filter((p) => /^[A-Z][A-Z ]*$/.test(p) && p !== 'GRANT OPTION')
-            if (privs.length > 0)
-              out.push(
-                `GRANT ${privs.join(', ')} ON ${id(op.newName)}.* TO ${mysqlLiteral(g.user)}@${mysqlLiteral(g.host)}${g.grantable ? ' WITH GRANT OPTION' : ''}`
-              )
-          }
-        return out
-      }
+      case 'copyDatabase':
+        return copyDatabaseSql(op)
       case 'replaceInColumn': {
         const c = id(op.column)
         const replaced = `${op.regex ? 'REGEXP_REPLACE' : 'REPLACE'}(${c}, ${mysqlLiteral(op.find)}, ${mysqlLiteral(op.replace)})`

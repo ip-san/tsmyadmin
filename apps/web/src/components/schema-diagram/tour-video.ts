@@ -71,7 +71,7 @@ export function frameAt(
 }
 
 const clamp01 = (k: number) => Math.max(0, Math.min(1, k))
-const faintness = (s: FigureScene | undefined, lit: (s: FigureScene) => boolean) => (s && s.fade && !lit(s) ? FAINT : 1)
+const faintness = (s: FigureScene | undefined, lit: (s: FigureScene) => boolean) => (s?.fade && !lit(s) ? FAINT : 1)
 
 /**
  * Lays scene `index` over the figure as it stands `u` ms into the scene: what the page does with classes and CSS

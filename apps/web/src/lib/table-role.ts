@@ -23,6 +23,13 @@ export interface RoleGuess {
   self: boolean
 }
 
+function roleOf(keys: { junction: boolean; refersTo: boolean; referredBy: boolean; self: boolean }): TableRole {
+  if (keys.junction) return 'junction'
+  if (keys.refersTo) return keys.referredBy ? 'middle' : 'detail'
+  if (keys.referredBy) return 'master'
+  return keys.self ? 'tree' : 'isolated'
+}
+
 /**
  * The role of a table, from its foreign keys and the keys of others that refer to it. `home` says which namespace
  * the table is in: a key to a table of the same name in another database or schema is not to itself, and two
@@ -45,16 +52,6 @@ export function tableRole(
   const keyed = new Set(schema.foreignKeys.flatMap((k) => k.columns))
   const junction =
     schema.foreignKeys.length >= 2 && schema.primaryKey.length >= 2 && schema.primaryKey.every((c) => keyed.has(c))
-  const role: TableRole = junction
-    ? 'junction'
-    : refersTo > 0 && referredBy > 0
-      ? 'middle'
-      : referredBy > 0
-        ? 'master'
-        : refersTo > 0
-          ? 'detail'
-          : self
-            ? 'tree'
-            : 'isolated'
+  const role = roleOf({ junction, refersTo: refersTo > 0, referredBy: referredBy > 0, self })
   return { role, refersTo, referredBy, self }
 }

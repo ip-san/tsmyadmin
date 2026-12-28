@@ -36,8 +36,9 @@ const SQL_BUILDER_ALLOWLIST = [
 ]
 /** UI text, never SQL: English labels legitimately read "Show all", "Delete 3 rows", "Create a table". */
 const NOT_SQL = [/^apps\/web\/src\/config\/locales\/[a-z-]+\.ts$/]
+// `join buffer` is how MySQL's plan names a way of joining (shown to the user), not a clause.
 const SQL_KEYWORD =
-  /\b(SELECT|INSERT|UPDATE|DELETE|ALTER|CREATE|DROP|TRUNCATE|GRANT|REVOKE|KILL|SHOW|SET SESSION|SET search_path|USE|WHERE|JOIN|ORDER BY|GROUP BY|VALUES)\b/i
+  /\b(SELECT|INSERT|UPDATE|DELETE|ALTER|CREATE|DROP|TRUNCATE|GRANT|REVOKE|KILL|SHOW|SET SESSION|SET search_path|USE|WHERE|JOIN(?! buffer)|ORDER BY|GROUP BY|VALUES)\b/i
 const DRIVERS = ['mysql2', 'pg']
 
 function walk(dir, out = []) {
@@ -67,6 +68,23 @@ function staticText(text) {
     }
     out += text[i]
     i++
+  }
+  return out
+}
+
+/** The code inside each ${...} of a template literal, and where in it that code starts. */
+function interpolations(text) {
+  const out = []
+  let i = text.indexOf('${')
+  while (i !== -1) {
+    const at = i + 2
+    let end = at
+    for (let depth = 1; end < text.length && depth > 0; end++) {
+      if (text[end] === '{') depth++
+      else if (text[end] === '}') depth--
+    }
+    out.push({ text: text.slice(at, end - 1), at })
+    i = text.indexOf('${', end)
   }
   return out
 }
@@ -107,7 +125,12 @@ function templateLiterals(source) {
     const queryArg =
       /\.(query|execute|exec)(<[^>]*>)?\(\s*(\{\s*(sql|text)\s*:\s*)?$/.test(before) ||
       /\.run\(\s*\w+\s*,\s*$/.test(before)
-    out.push({ text, line: source.slice(0, start).split('\n').length, queryArg })
+    const line = source.slice(0, start).split('\n').length
+    out.push({ text, line, queryArg })
+    // A literal inside an interpolation is SQL text of its own: `${drop ? `DROP TABLE ${x}` : ''};`.
+    for (const inner of interpolations(text))
+      for (const nested of templateLiterals(inner.text))
+        out.push({ ...nested, line: line + text.slice(0, inner.at).split('\n').length - 1 + nested.line - 1 })
     i = j + 1
   }
   return out
@@ -187,6 +210,7 @@ const SELF_TEST = [
   { rel: 'apps/api/src/x.ts', bad: true, source: 'this.run(conn, `${TABLES} WHERE id = ${id}`)' },
   { rel: 'apps/api/src/x.ts', bad: true, source: "const q = 'select * from t where x = ' + v" },
   { rel: 'apps/api/src/x.ts', bad: true, source: 'const q = `SELECT * FROM ${table}`' },
+  { rel: 'apps/api/src/x.ts', bad: true, source: "yield `${drop ? `DROP TABLE ${table}` : ''};`" },
   { rel: 'apps/web/src/x.ts', bad: true, source: "import mysql from 'mysql2/promise'" },
   {
     rel: 'packages/adapter/src/mysql/introspect.ts',

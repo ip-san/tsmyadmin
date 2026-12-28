@@ -9,6 +9,19 @@ import type { MeasuredPlan } from './use-measured-plan.ts'
 
 const t = locale.plan
 
+/** What the measuring is doing, or came to: said as it changes. */
+function measureStatus({ step, result, stopping, stopped, progress, times: ran }: MeasuredPlan): string {
+  if (stopping) return t.measureStopping
+  if (step === 'running') return progress ? t.measuringOf(progress.at, progress.of) : t.measuring
+  if (stopped) return t.measureStopped
+  const times = summarizeRuns(ran)
+  if (times && times.count > 1)
+    return t.measuredRuns(times.count, t.duration(times.median), t.duration(times.min), t.duration(times.max))
+  if (!result) return ''
+  const ms = result.measured?.ms ?? null
+  return t.measured(ms === null ? null : t.duration(ms))
+}
+
 /**
  * "Run and measure": asks first, since it runs the statement on the server (a read only, rolled back, stopped after
  * the time limit), then runs it once. What it is doing is there from the start (empty) and said as it changes. The
@@ -24,7 +37,7 @@ export function MeasurePlan({
   runs: MeasureRuns
   onRuns: (runs: MeasureRuns) => void
 }) {
-  const { step, result, error, stopping, stopped, progress } = measure
+  const { step, error, stopping } = measure
   const opener = useRef<HTMLButtonElement>(null)
   const runner = useRef<HTMLButtonElement>(null)
   const was = useRef(step)
@@ -35,21 +48,7 @@ export function MeasurePlan({
     else if (step === 'idle' && was.current !== 'idle') opener.current?.focus()
     was.current = step
   }, [step])
-  const ms = result?.measured?.ms ?? null
-  const times = summarizeRuns(measure.times)
-  const said = stopping
-    ? t.measureStopping
-    : step === 'running'
-      ? progress
-        ? t.measuringOf(progress.at, progress.of)
-        : t.measuring
-      : stopped
-        ? t.measureStopped
-        : times && times.count > 1
-          ? t.measuredRuns(times.count, t.duration(times.median), t.duration(times.min), t.duration(times.max))
-          : result
-            ? t.measured(ms === null ? null : t.duration(ms))
-            : ''
+  const said = measureStatus(measure)
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-2">

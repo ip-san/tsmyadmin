@@ -111,6 +111,17 @@ export interface ReadOptions {
   odsText?: { percentage?: boolean; currency?: boolean; date?: boolean }
 }
 
+/** The attribute that holds a cell's value, by the type the cell says it has. */
+const ODS_VALUE_ATTRIBUTE: Readonly<Record<string, string>> = {
+  float: 'office:value',
+  percentage: 'office:value',
+  currency: 'office:value',
+  date: 'office:date-value',
+  time: 'office:time-value',
+  boolean: 'office:boolean-value',
+  string: 'office:string-value',
+}
+
 /** The sheets of an OpenDocument spreadsheet, each as rows of text (a value's own text, dates and numbers included). */
 export function readOds(bytes: Uint8Array, options: ReadOptions = {}): { name: string; rows: SourceRow[] }[] {
   const skipBlank = options.skipBlank !== false
@@ -166,19 +177,7 @@ export function readOds(bytes: Uint8Array, options: ReadOptions = {}): { name: s
             (type === 'percentage' && shown.percentage === true) ||
             (type === 'currency' && shown.currency === true) ||
             (type === 'date' && shown.date === true)
-          const value = asShown
-            ? null
-            : type === 'float' || type === 'percentage' || type === 'currency'
-              ? (e.attrs['office:value'] ?? null)
-              : type === 'date'
-                ? (e.attrs['office:date-value'] ?? null)
-                : type === 'time'
-                  ? (e.attrs['office:time-value'] ?? null)
-                  : type === 'boolean'
-                    ? (e.attrs['office:boolean-value'] ?? null)
-                    : type === 'string' && e.attrs['office:string-value'] !== undefined
-                      ? e.attrs['office:string-value']
-                      : null
+          const value = asShown || type === undefined ? null : (e.attrs[ODS_VALUE_ATTRIBUTE[type] ?? ''] ?? null)
           cell = {
             value,
             repeat: Math.min(Number(e.attrs['table:number-columns-repeated'] ?? 1) || 1, MAX_CELLS_PER_ROW),

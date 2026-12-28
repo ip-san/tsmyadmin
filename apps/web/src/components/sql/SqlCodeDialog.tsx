@@ -22,19 +22,17 @@ export function SqlCodeDialog({ sql, onClose }: { sql: string | null; onClose: (
         onClose()
       }}
       footer={
-        <>
-          <Button
-            variant="primary"
-            onClick={() =>
-              void copyText(code).then(
-                () => setCopied('done'),
-                () => setCopied('failed')
-              )
-            }
-          >
-            {t.copy}
-          </Button>
-        </>
+        <Button
+          variant="primary"
+          onClick={() =>
+            void copyText(code).then(
+              () => setCopied('done'),
+              () => setCopied('failed')
+            )
+          }
+        >
+          {t.copy}
+        </Button>
       }
     >
       <div className="space-y-3">

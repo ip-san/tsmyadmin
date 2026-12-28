@@ -44,6 +44,19 @@ export function apiError(code: ApiErrorCode, message: string, detail?: string, n
   }
 }
 
+const CODE_BY_STATUS: Readonly<Partial<Record<number, ApiErrorCode>>> = {
+  401: 'UNAUTHENTICATED',
+  403: 'FORBIDDEN',
+  404: 'NOT_FOUND',
+  413: 'PAYLOAD_TOO_LARGE',
+  429: 'RATE_LIMITED',
+}
+
+/** The code of a status the framework answered with; any other 4xx is a request that was wrong. */
+function codeOfStatus(status: number): ApiErrorCode {
+  return CODE_BY_STATUS[status] ?? (status >= 400 && status < 500 ? 'VALIDATION' : 'INTERNAL')
+}
+
 /** Normalises anything thrown by a route into the error envelope plus the HTTP status it deserves. */
 export function toApiError(err: unknown): { body: ApiError; status: ContentfulStatusCode } {
   if (err instanceof AdapterError) {
@@ -52,20 +65,7 @@ export function toApiError(err: unknown): { body: ApiError; status: ContentfulSt
   }
   if (err instanceof HTTPException) {
     // Framework 4xx (CSRF 403, body limit 413, …) keep their own status; the code follows the status where one exists.
-    const code: ApiErrorCode =
-      err.status === 401
-        ? 'UNAUTHENTICATED'
-        : err.status === 403
-          ? 'FORBIDDEN'
-          : err.status === 404
-            ? 'NOT_FOUND'
-            : err.status === 413
-              ? 'PAYLOAD_TOO_LARGE'
-              : err.status === 429
-                ? 'RATE_LIMITED'
-                : err.status >= 400 && err.status < 500
-                  ? 'VALIDATION'
-                  : 'INTERNAL'
+    const code = codeOfStatus(err.status)
     const status = code === 'INTERNAL' ? STATUS_BY_CODE.INTERNAL : (err.status as ContentfulStatusCode)
     const message = err.status === 413 ? 'Request body too large' : err.message || `HTTP ${err.status}`
     return { body: apiError(code, message), status }

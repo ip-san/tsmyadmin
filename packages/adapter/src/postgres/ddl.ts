@@ -149,6 +149,43 @@ function inTransaction(statements: string[]): string[] {
   return statements.length > 1 ? ['BEGIN', ...statements, 'COMMIT'] : statements
 }
 
+/** The changes to one column of `t` (quoted), one statement each. */
+function modifyColumnSql(t: string, op: Extract<DdlOp, { op: 'modifyColumn' }>): string[] {
+  const c = op.column
+  const prev = op.previous
+  if (op.first || op.after) throw new AdapterError('UNSUPPORTED', 'PostgreSQL cannot reorder columns')
+  const out: string[] = []
+  if (op.name !== c.name) out.push(`ALTER TABLE ${t} RENAME COLUMN ${id(op.name)} TO ${id(c.name)}`)
+  const col = id(c.name)
+  const generated = generatedChange(t, col, prev === undefined ? undefined : prev.generated, c.generated)
+  // With the current definition known, only what changed is emitted: an ALTER TYPE rewrites the table
+  // and a DROP DEFAULT the user never asked for is exactly what a reviewing DBA refuses to run.
+  if (prev === undefined || prev.dataType !== c.dataType || (prev.collation ?? null) !== c.collation) {
+    // A change of type with no implicit conversion (text to integer, say) needs the cast spelled out; when the
+    // type is unchanged (only the collation) there is nothing to convert.
+    const using = prev !== undefined && prev.dataType !== c.dataType ? ` USING ${col}::${c.dataType}` : ''
+    out.push(
+      `ALTER TABLE ${t} ALTER COLUMN ${col} TYPE ${c.dataType}${c.collation ? ` COLLATE ${id(c.collation)}` : ''}${using}`
+    )
+  }
+  out.push(...generated)
+  if (prev === undefined || prev.nullable !== c.nullable) {
+    out.push(`ALTER TABLE ${t} ALTER COLUMN ${col} ${c.nullable ? 'DROP NOT NULL' : 'SET NOT NULL'}`)
+  }
+  // A serial / identity column keeps its generator: touching DEFAULT would drop nextval() or fail on an
+  // identity column. Turning a plain column into an identity one is left to hand-written SQL.
+  if (!c.autoIncrement && !c.generated && (prev === undefined || defaultSql(prev) !== defaultSql(c))) {
+    const def = defaultSql(c)
+    out.push(`ALTER TABLE ${t} ALTER COLUMN ${col} ${def ? `SET DEFAULT ${def}` : 'DROP DEFAULT'}`)
+  }
+  if (c.comment !== null && (prev === undefined || prev.comment !== c.comment)) {
+    out.push(`COMMENT ON COLUMN ${t}.${col} IS ${pgLiteral(c.comment)}`)
+  } else if (c.comment === null && prev?.comment != null) {
+    out.push(`COMMENT ON COLUMN ${t}.${col} IS NULL`)
+  }
+  return out
+}
+
 export const pgDdl: DdlBuilder = {
   build(ns: Namespace, op: DdlOp): string[] {
     // Database-level ops have no table; handle them before touching op.table.
@@ -379,41 +416,8 @@ export const pgDdl: DdlBuilder = {
           ...commentSql(t, op.column),
           ...columnKeySql('postgres', ns, op),
         ]
-      case 'modifyColumn': {
-        const c = op.column
-        const prev = op.previous
-        if (op.first || op.after) throw new AdapterError('UNSUPPORTED', 'PostgreSQL cannot reorder columns')
-        const out: string[] = []
-        if (op.name !== c.name) out.push(`ALTER TABLE ${t} RENAME COLUMN ${id(op.name)} TO ${id(c.name)}`)
-        const col = id(c.name)
-        const generated = generatedChange(t, col, prev === undefined ? undefined : prev.generated, c.generated)
-        // With the current definition known, only what changed is emitted: an ALTER TYPE rewrites the table
-        // and a DROP DEFAULT the user never asked for is exactly what a reviewing DBA refuses to run.
-        if (prev === undefined || prev.dataType !== c.dataType || (prev.collation ?? null) !== c.collation) {
-          // A change of type with no implicit conversion (text to integer, say) needs the cast spelled out; when the
-          // type is unchanged (only the collation) there is nothing to convert.
-          const using = prev !== undefined && prev.dataType !== c.dataType ? ` USING ${col}::${c.dataType}` : ''
-          out.push(
-            `ALTER TABLE ${t} ALTER COLUMN ${col} TYPE ${c.dataType}${c.collation ? ` COLLATE ${id(c.collation)}` : ''}${using}`
-          )
-        }
-        out.push(...generated)
-        if (prev === undefined || prev.nullable !== c.nullable) {
-          out.push(`ALTER TABLE ${t} ALTER COLUMN ${col} ${c.nullable ? 'DROP NOT NULL' : 'SET NOT NULL'}`)
-        }
-        // A serial / identity column keeps its generator: touching DEFAULT would drop nextval() or fail on an
-        // identity column. Turning a plain column into an identity one is left to hand-written SQL.
-        if (!c.autoIncrement && !c.generated && (prev === undefined || defaultSql(prev) !== defaultSql(c))) {
-          const def = defaultSql(c)
-          out.push(`ALTER TABLE ${t} ALTER COLUMN ${col} ${def ? `SET DEFAULT ${def}` : 'DROP DEFAULT'}`)
-        }
-        if (c.comment !== null && (prev === undefined || prev.comment !== c.comment)) {
-          out.push(`COMMENT ON COLUMN ${t}.${col} IS ${pgLiteral(c.comment)}`)
-        } else if (c.comment === null && prev?.comment != null) {
-          out.push(`COMMENT ON COLUMN ${t}.${col} IS NULL`)
-        }
-        return out
-      }
+      case 'modifyColumn':
+        return modifyColumnSql(t, op)
       case 'dropColumn':
         return [`ALTER TABLE ${t} DROP COLUMN ${id(op.name)}`]
       case 'dropColumns':

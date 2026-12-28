@@ -41,12 +41,15 @@
         "noAdjacentSpacesInRegex": "error",
         "noBannedTypes": "error",
         "noExtraBooleanCast": "error",
+        "noForEach": "error",
         "noStaticOnlyClass": "error",
         "noUselessCatch": "error",
         "noUselessConstructor": "error",
         "noUselessEscapeInRegex": "error",
+        "noUselessFragments": "error",
         "noUselessThisAlias": "error",
-        "noUselessTypeConstraint": "error"
+        "noUselessTypeConstraint": "error",
+        "useOptionalChain": "error"
       },
       "correctness": {
         "noConstAssign": "error",

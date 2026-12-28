@@ -32,6 +32,11 @@ export function createTableFromColumns(
   return `CREATE TABLE ${id(name)} (\n${list}\n)`
 }
 
+/** Drops a table of that name before `createTableFromColumns` makes it, named the same way. */
+export function dropTableIfExists(dialect: Dialect, name: string): string {
+  return `DROP TABLE IF EXISTS ${quoteIdent(dialect, name)}`
+}
+
 /**
  * Table reference inside a dump. MySQL dumps name tables without the database (as mysqldump does): SHOW CREATE
  * TABLE is unqualified anyway, and the target database is chosen at import time — a dump of `prod` must restore

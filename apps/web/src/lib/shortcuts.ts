@@ -67,30 +67,22 @@ export function useShortcuts(shortcuts: Shortcut[]): void {
   }, [])
 }
 
+/** How a key is shown; one that is not here is its letter, in upper case. */
+const KEY_LABELS: Readonly<Record<string, string>> = {
+  mod: IS_MAC ? '⌘' : 'Ctrl',
+  ctrl: 'Ctrl',
+  space: 'Space',
+  shift: 'Shift',
+  alt: 'Alt',
+  arrowleft: '←',
+  arrowright: '→',
+  enter: 'Enter',
+}
+
 /** Human-readable label for the help dialog. */
 export function shortcutLabel(keys: string): string {
   return keys
     .split('+')
-    .map((k) =>
-      k === 'mod'
-        ? IS_MAC
-          ? '⌘'
-          : 'Ctrl'
-        : k === 'ctrl'
-          ? 'Ctrl'
-          : k === 'space'
-            ? 'Space'
-            : k === 'shift'
-              ? 'Shift'
-              : k === 'alt'
-                ? 'Alt'
-                : k === 'arrowleft'
-                  ? '←'
-                  : k === 'arrowright'
-                    ? '→'
-                    : k === 'enter'
-                      ? 'Enter'
-                      : k.toUpperCase()
-    )
+    .map((k) => KEY_LABELS[k] ?? k.toUpperCase())
     .join(' + ')
 }

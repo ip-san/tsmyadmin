@@ -87,15 +87,14 @@ export function ExportForm({ db, schema, table, initialTables }: ExportFormProps
     setOptions(template.options)
   }
   const noParts = holdsStructure(format) && !options.structure && !options.data
-  const blockedReason = csvBlocked
-    ? locale.export.csvSingle
-    : nothing
-      ? locale.export.nothing
-      : noParts
-        ? locale.export.noParts
-        : tooLong
-          ? locale.export.selectionTooLong
-          : null
+  // The first that holds is the one said.
+  const blockedReason =
+    [
+      { when: csvBlocked, say: locale.export.csvSingle },
+      { when: nothing, say: locale.export.nothing },
+      { when: noParts, say: locale.export.noParts },
+      { when: tooLong, say: locale.export.selectionTooLong },
+    ].find((reason) => reason.when)?.say ?? null
   const reasonId = useId()
 
   return (
