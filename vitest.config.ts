@@ -6,6 +6,8 @@ import { activeVitestRuns, maxWorkersFor } from './scripts/test-workers.mjs'
 /**
  * Vitest projects:
  * - adapter / api / web: DB 不要。`bun run test` と pre-commit の対象
+ *   ワーカーは、サーバー側が threads、web が vmThreads（jsdom をファイルごとに作り直さない）。既定の forks の
+ *   約 3 倍速い（全体で 80 秒 → 25 秒ほど）。ファイルどうしの分離は、どちらも保たれる
  * - adapter-integration / api-integration: docker compose の DB が必要。
  *   `bun run test:integration`（INTEGRATION=1）でのみ実行
  */
@@ -56,6 +58,7 @@ export default defineConfig({
       {
         test: {
           name: 'shared',
+          pool: 'threads',
           testTimeout: UNIT_TIMEOUT_MS,
           root: 'packages/shared',
           environment: 'node',
@@ -65,6 +68,7 @@ export default defineConfig({
       {
         test: {
           name: 'adapter',
+          pool: 'threads',
           testTimeout: UNIT_TIMEOUT_MS,
           root: 'packages/adapter',
           environment: 'node',
@@ -75,6 +79,7 @@ export default defineConfig({
       {
         test: {
           name: 'api',
+          pool: 'threads',
           testTimeout: UNIT_TIMEOUT_MS,
           root: 'apps/api',
           environment: 'node',
@@ -87,6 +92,7 @@ export default defineConfig({
         define: { __APP_VERSION__: '"test"' },
         test: {
           name: 'web',
+          pool: 'vmThreads',
           testTimeout: UNIT_TIMEOUT_MS,
           root: 'apps/web',
           environment: 'jsdom',
