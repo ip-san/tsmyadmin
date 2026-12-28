@@ -1,7 +1,6 @@
 /** A piece of sanitised markup: only what the allowlist below lets through, as plain data (never as an HTML string). */
 export type SafeNode =
-  | { type: 'text'; text: string }
-  | { type: 'el'; tag: AllowedTag; href?: string; children: SafeNode[] }
+  { type: 'text'; text: string } | { type: 'el'; tag: AllowedTag; href?: string; children: SafeNode[] }
 
 const ALLOWED_TAGS = [
   'p',
