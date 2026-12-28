@@ -63,6 +63,7 @@ Docker の自動検出のほかに、開発中のアプリと DB のやり取り
 docker build -t tsmyadmin .
 docker run -d --name tsmyadmin \
   -p 127.0.0.1:3100:3100 \
+  --restart unless-stopped \
   --stop-timeout 35 \
   -v tsmyadmin-data:/app/data \
   -e SESSION_SECRET=$(openssl rand -hex 32) \

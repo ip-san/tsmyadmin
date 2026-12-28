@@ -298,6 +298,7 @@ export const en = {
     PAYLOAD_TOO_LARGE: 'The request is too large',
     STORE_UNAVAILABLE: 'The server cannot use its session store right now. Try again in a moment',
     INTERNAL: 'Something went wrong on the server',
-    NETWORK: 'The server cannot be reached. Check your network connection',
+    NETWORK:
+      'The server cannot be reached. Wait a few seconds and try again (if you were changing something, check first whether it went in). If it goes on, check your network connection',
   },
 } as const satisfies Locale

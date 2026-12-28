@@ -1,4 +1,4 @@
-<!-- translated-from: docs/deployment.md sha256:3b00db652e5d8090c3ca30c9728ed29519ac9ab8f0005b505fbbd38ea1689aec -->
+<!-- translated-from: docs/deployment.md sha256:d9ab0b665f8b15efe2c651de43faf2dfe110f4e00d5589c37d2a0f89ef80795b -->
 
 # Deployment guide
 
@@ -77,6 +77,7 @@ docker build \
   -t tsmyadmin .
 docker run -d --name tsmyadmin \
   -p 127.0.0.1:3100:3100 \
+  --restart unless-stopped \
   --stop-timeout 35 \
   -e NODE_ENV=production \
   -e SESSION_SECRET="$(openssl rand -hex 32)" \
@@ -91,8 +92,9 @@ docker run -d --name tsmyadmin \
 - The image runs as the non-root user `bun` (uid/gid 1000) and contains production dependencies only. `HEALTHCHECK` looks at `/readyz` (it follows `API_PORT` / `PORT`, so changing the port inside the container still works). That is the right check for the default file-backed store. With `SESSION_STORE=redis` the store is shared, so anything that acts on container health by itself (Swarm, autoheal) restarts every container at once — but only after Redis has been down for 60–90 seconds (`--interval=30s --retries=3`), not on a blip
 - The session store lives in `/app/data`. Without a volume, a restart signs everyone out (nothing else breaks). A bind mount needs `chown 1000:1000 <dir>`
 - `/healthz` (liveness) and `/readyz` (the session store answers) are exposed. **Point an orchestrator's or load balancer's probe at `/healthz`.** The session store `/readyz` checks is shared by every replica under `SESSION_STORE=redis`, so probing it takes them all out of rotation together on a momentary Redis outage ([hosting.md](hosting.md))
+- Keep `--restart unless-stopped`. tsmyadmin is one process, so running out of memory, for example, cuts everybody off. Restarted automatically, it is back in one to a few seconds with everybody still signed in ([operations.md](operations.md#when-tsmyadmin-itself-goes-down)). Pass the same `SESSION_SECRET` when you recreate the container; a new one signs everyone out
 - `--stop-timeout` (`stop_grace_period` in compose) defaults to 10 seconds in Docker, which is shorter than `SHUTDOWN_TIMEOUT_SECONDS` (30), so an export or import in flight would be cut off by SIGKILL. Set it to at least `SHUTDOWN_TIMEOUT_SECONDS + 5`
-- Rough resources: 1 vCPU and 512 MB of memory. Idle sits around 90 MB; a 64 MB import (the whole file is held in memory) peaks in the hundreds of MB. Exports stream 500 rows at a time and do not depend on the size of the table. Do not set `--memory` below 256 MB
+- Rough resources: 1 vCPU and 512 MB of memory (1 GB or more if several people open tables holding values of several MB at once; [measured](operations.md#rough-performance-figures)). Idle sits around 90 MB; a 64 MB import (the whole file is held in memory) peaks in the hundreds of MB. Exports stream 500 rows at a time and do not depend on the size of the table. Do not set `--memory` below 256 MB
 
 ### A docker compose example
 

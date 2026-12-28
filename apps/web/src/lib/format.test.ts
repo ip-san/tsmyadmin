@@ -43,7 +43,11 @@ describe('errorMessage', () => {
   it('reports an unreachable server as a network problem and keeps a bare upstream status', () => {
     expect(errorMessage(new ApiError(0, { code: 'INTERNAL', message: 'Failed to fetch' }))).toBe(locale.errors.NETWORK)
     expect(errorMessage(new ApiError(502, { code: 'INTERNAL', message: 'HTTP 502' }))).toBe(
-      `${locale.errors.INTERNAL}: HTTP 502`
+      `${locale.errors.NETWORK}: HTTP 502`
+    )
+    // Any other status is an answer from something that is up.
+    expect(errorMessage(new ApiError(500, { code: 'INTERNAL', message: 'HTTP 500' }))).toBe(
+      `${locale.errors.INTERNAL}: HTTP 500`
     )
     // Self-explanatory codes drop the English echo.
     expect(errorMessage(new ApiError(429, { code: 'RATE_LIMITED', message: 'Too many login attempts' }))).toBe(

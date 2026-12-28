@@ -293,7 +293,8 @@ export const ja = {
     PAYLOAD_TOO_LARGE: '送信データが大きすぎます',
     STORE_UNAVAILABLE: 'サーバーのセッション保存先がいま使えません。しばらくしてからもう一度お試しください',
     INTERNAL: '内部エラーが発生しました',
-    NETWORK: 'サーバーと通信できません。ネットワーク接続を確認してください',
+    NETWORK:
+      'サーバーと通信できません。数秒待ってから、もう一度試してください（変更の途中だったときは、反映されたかを先に確かめてください）。続くときは、ネットワーク接続を確認してください',
   } satisfies Record<ApiErrorCode | 'NETWORK', string>,
 } as const
 
