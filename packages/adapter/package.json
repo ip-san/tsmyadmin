@@ -10,7 +10,7 @@
   "dependencies": {
     "@tsmyadmin/shared": "workspace:*",
     "mysql2": "^3.27.0",
-    "pg": "^8.23.0",
+    "pg": "^8.23.1",
     "pg-copy-streams": "^7"
   },
   "devDependencies": {
