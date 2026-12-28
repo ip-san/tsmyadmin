@@ -13,7 +13,7 @@ export function joinPlan(
   d: Dialect,
   ns: Namespace,
   tables: string[],
-  schemas: Map<string, TableSchema>,
+  schemas: ReadonlyMap<string, TableSchema>,
   explicit: readonly QueryBuilderJoin[] = []
 ): string[] {
   return joinSql(d, ns, joinSteps(d, ns, tables, schemas, explicit))
@@ -36,7 +36,7 @@ export function joinSteps(
   d: Dialect,
   ns: Namespace,
   tables: string[],
-  schemas: Map<string, TableSchema>,
+  schemas: ReadonlyMap<string, TableSchema>,
   explicit: readonly QueryBuilderJoin[] = []
 ): QueryJoinStep[] {
   const home = (other: Namespace) =>

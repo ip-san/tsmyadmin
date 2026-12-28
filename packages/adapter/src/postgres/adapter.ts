@@ -35,28 +35,20 @@ import type {
   UserInfo,
   UserRef,
 } from '@tsmyadmin/shared'
-import { isViewKind } from '@tsmyadmin/shared'
 import pg, { type FieldDef, type PoolClient, type QueryResult } from 'pg'
 import { from as copyFrom } from 'pg-copy-streams'
 import { BaseAdapter } from '../base.ts'
 import { ACQUIRE_TIMEOUT_MS, type Canceller, type Conn, firstResult, poolBusyError, type RawResult } from '../driver.ts'
 import { POOL_SIZE, type ServerSlots, slotsFor } from '../server-slots.ts'
 import { cutOnArrival, type QueryOptions, toRows, UNCAPPED } from '../sql/cells.ts'
-import { pgIndexCommentSql } from '../sql/ddl-common.ts'
 import { explainableStatement, explainResult, measurableStatement, parseJsonCell } from '../sql/explain-statement.ts'
 import { hypopgSchema, pgHypotheticalPlan } from '../sql/hypopg.ts'
-import { pgLiteral } from '../sql/literal.ts'
 import { quoteIdent, quoteTable } from '../sql/quote.ts'
-import { pgTransport, tlsError } from '../tls.ts'
-import {
-  AdapterError,
-  type AdapterErrorCode,
-  type ConnectionConfig,
-  type ExplainOptions,
-  type RowBatch,
-} from '../types.ts'
-import { pgCreateStatements, pgTableCatalog } from './create-statements.ts'
+import { pgTransport } from '../tls.ts'
+import { AdapterError, type ConnectionConfig, type ExplainOptions, type RowBatch } from '../types.ts'
+import { pgShowCreateTable } from './create-statements.ts'
 import { pgDdl } from './ddl.ts'
+import { mapPgError } from './errors.ts'
 import { parsePgPlan, pgExecutionMs } from './explain.ts'
 import { pgExporter } from './export.ts'
 import {
@@ -85,25 +77,6 @@ import {
 } from './server.ts'
 import { pgCanManageAccount, pgListUsers, pgShowGrants, pgUsers } from './users.ts'
 import { PG_TYPE_NAMES, pgTypes } from './values.ts'
-
-const AUTH_CODES = new Set(['28P01', '28000'])
-/** Socket-level failures reported without a SQLSTATE (e.g. after pg_terminate_backend). */
-const CONNECTION_MESSAGES = /terminat|closed|ECONNRESET|not queryable/i
-const NOT_FOUND_CODES = new Set(['3D000', '3F000', '42P01', '42703'])
-/** insufficient_privilege */
-const PERMISSION_CODES = new Set(['42501'])
-const CONNECTION_CODES = new Set([
-  'ECONNREFUSED',
-  'ECONNRESET',
-  'ETIMEDOUT',
-  'ENOTFOUND',
-  'EHOSTUNREACH',
-  '57P01',
-  '57P03',
-  // too_many_connections: the server has no slot to give (max_connections, or the role's connection limit). A capacity
-  // problem on the server's side, not a mistake in the request: CONNECTION_FAILED (502) rather than QUERY_FAILED (400).
-  '53300',
-])
 
 type ArrayResult = QueryResult<unknown[]>
 
@@ -663,129 +636,11 @@ export class PostgresAdapter extends BaseAdapter {
     return this.withConn(this.serverNs(), (conn) => pgCanManageAccount(conn, name))
   }
 
-  /**
-   * PostgreSQL has no SHOW CREATE TABLE; the DDL is reconstructed from the catalog (columns, defaults,
-   * collations, identity options, PK, indexes, constraints as the server prints them, UNLOGGED, storage
-   * parameters, INHERITS, PARTITION BY with the partitions, comments on the table, its columns and its indexes). Not covered: ownership/grants, policies,
-   * tablespaces, user-defined types (a domain or composite type is not dumped, so a routine built on one cannot be
-   * restored into an empty database).
-   */
   showCreateTable(ns: Namespace, table: string, known?: TableSchema): Promise<string[]> {
-    return this.withConn(ns, async (conn) => {
-      const schema = known ?? (await pgDescribeTable(conn, ns, table))
-      if (schema.kind === 'sequence') return this.createSequence(conn, ns, table)
-      if (isViewKind(schema.kind)) {
-        const t = quoteTable('postgres', ns, table)
-        const r = firstResult(
-          await conn.query(
-            "SELECT pg_get_viewdef(c.oid, true), c.reloptions, obj_description(c.oid, 'pg_class') FROM pg_class c WHERE c.oid = $1::regclass",
-            [t]
-          )
-        )
-        const row = r.rows[0]
-        const keyword = schema.kind === 'materialized_view' ? 'CREATE MATERIALIZED VIEW' : 'CREATE VIEW'
-        // reloptions carry check_option / security_barrier / security_invoker (text[] arrives as its literal).
-        const options = String(row?.[1] ?? '')
-          .replace(/^\{|\}$/g, '')
-          .split(',')
-          .map((o) => o.trim())
-          .filter((o) => o.length > 0)
-        const checkOption = options.find((o) => o.startsWith('check_option='))?.slice('check_option='.length)
-        const withOptions = options.filter((o) => /^(security_barrier|security_invoker)=/.test(o))
-        const withClause = withOptions.length > 0 ? ` WITH (${withOptions.join(', ')})` : ''
-        const check = checkOption ? `\nWITH ${checkOption.toUpperCase()} CHECK OPTION` : ''
-        // pg_get_viewdef ends with `;`, which must not sit between the body and the CHECK OPTION clause.
-        const body = String(row?.[0] ?? '').replace(/;\s*$/, '')
-        const out = [`${keyword} ${t}${withClause} AS\n${body}${check}`]
-        const comment = row?.[2]
-        if (typeof comment === 'string' && comment.length > 0) {
-          out.push(
-            `COMMENT ON ${schema.kind === 'materialized_view' ? 'MATERIALIZED VIEW' : 'VIEW'} ${t} IS ${pgLiteral(comment)}`
-          )
-        }
-        // A materialized view's indexes (REFRESH … CONCURRENTLY needs its unique index back), with their comments.
-        if (schema.kind === 'materialized_view') {
-          const idx = firstResult(
-            await conn.query(
-              // Not one a failed concurrent build left unusable (as the tables' indexes in the dump).
-              `SELECT x.indexdef, x.indexname, obj_description(i.indexrelid, 'pg_class') FROM pg_indexes x
-               JOIN pg_index i ON i.indexrelid = format('%I.%I', x.schemaname, x.indexname)::regclass
-               WHERE x.schemaname = $1 AND x.tablename = $2 AND i.indisvalid ORDER BY x.indexname`,
-              [ns.schema ?? 'public', table]
-            )
-          )
-          for (const r of idx.rows) {
-            out.push(String(r[0] ?? ''))
-            const comment = typeof r[2] === 'string' ? r[2] : undefined
-            out.push(...pgIndexCommentSql(ns, { name: String(r[1] ?? ''), comment }))
-          }
-        }
-        return out
-      }
-      return pgCreateStatements(ns, schema, await pgTableCatalog(conn, quoteTable('postgres', ns, table)))
-    })
-  }
-
-  /**
-   * A standalone sequence: its definition, then (when a column owns it) the OWNED BY link — which needs the table,
-   * so a dump defers it — and its current position as pg_dump's SEQUENCE SET writes it.
-   */
-  private async createSequence(conn: Conn, ns: Namespace, name: string): Promise<string[]> {
-    const t = quoteTable('postgres', ns, name)
-    const r = firstResult(
-      await conn.query(
-        `SELECT format_type(s.seqtypid, NULL), s.seqstart, s.seqincrement, s.seqmin, s.seqmax, s.seqcache, s.seqcycle,
-                own.relname, own.attname,
-                (SELECT last_value FROM ${t}), (SELECT is_called FROM ${t}), obj_description(s.seqrelid, 'pg_class')
-         FROM pg_sequence s
-         LEFT JOIN LATERAL (SELECT o.relname, a.attname FROM pg_depend d
-                              JOIN pg_class o ON o.oid = d.refobjid
-                              JOIN pg_attribute a ON a.attrelid = o.oid AND a.attnum = d.refobjsubid
-                            WHERE d.objid = s.seqrelid AND d.classid = 'pg_class'::regclass
-                              AND d.refclassid = 'pg_class'::regclass AND d.deptype = 'a' LIMIT 1) own ON true
-         WHERE s.seqrelid = $1::regclass`,
-        [t]
-      )
-    )
-    const row = r.rows[0]
-    if (!row) throw new AdapterError('NOT_FOUND', `Sequence not found: ${name}`)
-    const [type, start, inc, min, max, cache] = [row[0], row[1], row[2], row[3], row[4], row[5]].map((v) =>
-      String(v ?? '')
-    )
-    const out = [
-      `CREATE SEQUENCE ${t} AS ${type} INCREMENT BY ${inc} MINVALUE ${min} MAXVALUE ${max} START WITH ${start} CACHE ${cache}${row[6] === true ? ' CYCLE' : ''}`,
-    ]
-    if (typeof row[7] === 'string' && typeof row[8] === 'string') {
-      out.push(`ALTER SEQUENCE ${t} OWNED BY ${quoteTable('postgres', ns, row[7])}.${quoteIdent('postgres', row[8])}`)
-    }
-    if (typeof row[11] === 'string' && row[11].length > 0) out.push(`COMMENT ON SEQUENCE ${t} IS ${pgLiteral(row[11])}`)
-    out.push(
-      `SELECT pg_catalog.setval(${pgLiteral(t)}, ${String(row[9] ?? '1')}, ${row[10] === true ? 'true' : 'false'})`
-    )
-    return out
+    return this.withConn(ns, (conn) => pgShowCreateTable(conn, ns, table, known))
   }
 
   toAdapterError(err: unknown): AdapterError {
-    if (err instanceof AdapterError) return err
-    const tls = tlsError(err)
-    if (tls) return tls
-    const e = err as { code?: unknown; message?: unknown; detail?: unknown; hint?: unknown; position?: unknown }
-    // pg-pool's wording when every connection stayed busy (or a new one did not open) for connectionTimeoutMillis.
-    if (e.code === undefined && e.message === 'timeout exceeded when trying to connect') return poolBusyError()
-    const code = typeof e.code === 'string' ? e.code : 'UNKNOWN'
-    const message = typeof e.message === 'string' ? e.message : String(err)
-    let kind: AdapterErrorCode = 'QUERY_FAILED'
-    if (AUTH_CODES.has(code)) kind = 'AUTH_FAILED'
-    else if (CONNECTION_CODES.has(code) || (code === 'UNKNOWN' && CONNECTION_MESSAGES.test(message)))
-      kind = 'CONNECTION_FAILED'
-    else if (PERMISSION_CODES.has(code)) kind = 'PERMISSION_DENIED'
-    else if (NOT_FOUND_CODES.has(code)) kind = 'NOT_FOUND'
-    const extra = [e.detail, e.hint].filter((x): x is string => typeof x === 'string' && x.length > 0)
-    const detail = extra.length > 0 ? `${message} (${extra.join('; ')})` : message
-    const position = Number(e.position)
-    return new AdapterError(kind, `${code}: ${message}`, detail, {
-      ...(code === 'UNKNOWN' ? {} : { nativeCode: code }),
-      ...(Number.isInteger(position) && position > 0 ? { position } : {}),
-    })
+    return mapPgError(err)
   }
 }

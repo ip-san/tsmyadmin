@@ -1,9 +1,12 @@
 import type { Namespace, TableSchema } from '@tsmyadmin/shared'
+import { isViewKind } from '@tsmyadmin/shared'
 import { type Conn, firstResult } from '../driver.ts'
 import { pgIndexCommentSql } from '../sql/ddl-common.ts'
 import { pgLiteral } from '../sql/literal.ts'
 import { OPTIONS_SEQUENCE_OF_COLUMN } from '../sql/pg-sequence.ts'
 import { quoteIdent, quoteTable } from '../sql/quote.ts'
+import { AdapterError } from '../types.ts'
+import { pgDescribeTable } from './introspect.ts'
 
 /**
  * The CREATE statements of a PostgreSQL table, from what the catalog says it is made of: `pgTableCatalog` reads the
@@ -335,4 +338,109 @@ export function pgCreateStatements(ns: Namespace, schema: TableSchema, catalog?:
   // primary key's keeps its name above).
   for (const i of schema.indexes) out.push(...pgIndexCommentSql(ns, { name: i.name, comment: i.comment ?? undefined }))
   return out
+}
+
+/**
+ * A standalone sequence: its definition, then (when a column owns it) the OWNED BY link — which needs the table,
+ * so a dump defers it — and its current position as pg_dump's SEQUENCE SET writes it.
+ */
+async function createSequence(conn: Conn, ns: Namespace, name: string): Promise<string[]> {
+  const t = quoteTable('postgres', ns, name)
+  const r = firstResult(
+    await conn.query(
+      `SELECT format_type(s.seqtypid, NULL), s.seqstart, s.seqincrement, s.seqmin, s.seqmax, s.seqcache, s.seqcycle,
+              own.relname, own.attname,
+              (SELECT last_value FROM ${t}), (SELECT is_called FROM ${t}), obj_description(s.seqrelid, 'pg_class')
+       FROM pg_sequence s
+       LEFT JOIN LATERAL (SELECT o.relname, a.attname FROM pg_depend d
+                            JOIN pg_class o ON o.oid = d.refobjid
+                            JOIN pg_attribute a ON a.attrelid = o.oid AND a.attnum = d.refobjsubid
+                          WHERE d.objid = s.seqrelid AND d.classid = 'pg_class'::regclass
+                            AND d.refclassid = 'pg_class'::regclass AND d.deptype = 'a' LIMIT 1) own ON true
+       WHERE s.seqrelid = $1::regclass`,
+      [t]
+    )
+  )
+  const row = r.rows[0]
+  if (!row) throw new AdapterError('NOT_FOUND', `Sequence not found: ${name}`)
+  const [type, start, inc, min, max, cache] = [row[0], row[1], row[2], row[3], row[4], row[5]].map((v) =>
+    String(v ?? '')
+  )
+  const out = [
+    `CREATE SEQUENCE ${t} AS ${type} INCREMENT BY ${inc} MINVALUE ${min} MAXVALUE ${max} START WITH ${start} CACHE ${cache}${row[6] === true ? ' CYCLE' : ''}`,
+  ]
+  if (typeof row[7] === 'string' && typeof row[8] === 'string') {
+    out.push(`ALTER SEQUENCE ${t} OWNED BY ${quoteTable('postgres', ns, row[7])}.${quoteIdent('postgres', row[8])}`)
+  }
+  if (typeof row[11] === 'string' && row[11].length > 0) out.push(`COMMENT ON SEQUENCE ${t} IS ${pgLiteral(row[11])}`)
+  out.push(
+    `SELECT pg_catalog.setval(${pgLiteral(t)}, ${String(row[9] ?? '1')}, ${row[10] === true ? 'true' : 'false'})`
+  )
+  return out
+}
+
+/**
+ * PostgreSQL has no SHOW CREATE TABLE; the DDL is reconstructed from the catalog (columns, defaults,
+ * collations, identity options, PK, indexes, constraints as the server prints them, UNLOGGED, storage
+ * parameters, INHERITS, PARTITION BY with the partitions, comments on the table, its columns and its indexes). Not covered: ownership/grants, policies,
+ * tablespaces, user-defined types (a domain or composite type is not dumped, so a routine built on one cannot be
+ * restored into an empty database).
+ */
+export async function pgShowCreateTable(
+  conn: Conn,
+  ns: Namespace,
+  table: string,
+  known?: TableSchema
+): Promise<string[]> {
+  const schema = known ?? (await pgDescribeTable(conn, ns, table))
+  if (schema.kind === 'sequence') return createSequence(conn, ns, table)
+  if (isViewKind(schema.kind)) {
+    const t = quoteTable('postgres', ns, table)
+    const r = firstResult(
+      await conn.query(
+        "SELECT pg_get_viewdef(c.oid, true), c.reloptions, obj_description(c.oid, 'pg_class') FROM pg_class c WHERE c.oid = $1::regclass",
+        [t]
+      )
+    )
+    const row = r.rows[0]
+    const keyword = schema.kind === 'materialized_view' ? 'CREATE MATERIALIZED VIEW' : 'CREATE VIEW'
+    // reloptions carry check_option / security_barrier / security_invoker (text[] arrives as its literal).
+    const options = String(row?.[1] ?? '')
+      .replace(/^\{|\}$/g, '')
+      .split(',')
+      .map((o) => o.trim())
+      .filter((o) => o.length > 0)
+    const checkOption = options.find((o) => o.startsWith('check_option='))?.slice('check_option='.length)
+    const withOptions = options.filter((o) => /^(security_barrier|security_invoker)=/.test(o))
+    const withClause = withOptions.length > 0 ? ` WITH (${withOptions.join(', ')})` : ''
+    const check = checkOption ? `\nWITH ${checkOption.toUpperCase()} CHECK OPTION` : ''
+    // pg_get_viewdef ends with `;`, which must not sit between the body and the CHECK OPTION clause.
+    const body = String(row?.[0] ?? '').replace(/;\s*$/, '')
+    const out = [`${keyword} ${t}${withClause} AS\n${body}${check}`]
+    const comment = row?.[2]
+    if (typeof comment === 'string' && comment.length > 0) {
+      out.push(
+        `COMMENT ON ${schema.kind === 'materialized_view' ? 'MATERIALIZED VIEW' : 'VIEW'} ${t} IS ${pgLiteral(comment)}`
+      )
+    }
+    // A materialized view's indexes (REFRESH … CONCURRENTLY needs its unique index back), with their comments.
+    if (schema.kind === 'materialized_view') {
+      const idx = firstResult(
+        await conn.query(
+          // Not one a failed concurrent build left unusable (as the tables' indexes in the dump).
+          `SELECT x.indexdef, x.indexname, obj_description(i.indexrelid, 'pg_class') FROM pg_indexes x
+           JOIN pg_index i ON i.indexrelid = format('%I.%I', x.schemaname, x.indexname)::regclass
+           WHERE x.schemaname = $1 AND x.tablename = $2 AND i.indisvalid ORDER BY x.indexname`,
+          [ns.schema ?? 'public', table]
+        )
+      )
+      for (const r of idx.rows) {
+        out.push(String(r[0] ?? ''))
+        const comment = typeof r[2] === 'string' ? r[2] : undefined
+        out.push(...pgIndexCommentSql(ns, { name: String(r[1] ?? ''), comment }))
+      }
+    }
+    return out
+  }
+  return pgCreateStatements(ns, schema, await pgTableCatalog(conn, quoteTable('postgres', ns, table)))
 }
