@@ -1,6 +1,7 @@
 import type {
   ColumnDef,
   DatabaseGrant,
+  DatabaseInfo,
   ForeignKeyDef,
   IndexComment,
   IndexDef,
@@ -27,6 +28,35 @@ const num = (v: unknown): number | null => {
 /** information_schema TABLE_TYPE → kind ('SEQUENCE' is MariaDB's sequence object). */
 function mysqlKind(tableType: string): TableInfo['kind'] {
   return tableType.includes('VIEW') ? 'view' : tableType === 'SEQUENCE' ? 'sequence' : 'table'
+}
+
+/** Every database; `read` runs a statement outside any of them. */
+export async function mysqlListDatabases(
+  read: (sql: string) => Promise<unknown[][]>,
+  withStats: boolean
+): Promise<DatabaseInfo[]> {
+  const rows = await read('SHOW DATABASES')
+  // One aggregate over the catalog for every database (sizes are the storage engine's estimates).
+  const stats = withStats
+    ? await read(
+        'SELECT TABLE_SCHEMA, SUM(COALESCE(DATA_LENGTH, 0) + COALESCE(INDEX_LENGTH, 0)), COUNT(*) FROM information_schema.TABLES GROUP BY TABLE_SCHEMA'
+      )
+    : []
+  const byName = new Map(stats.map((r) => [String(r[0]), { size: Number(r[1]), count: Number(r[2]) }]))
+  const schemata = await read('SELECT SCHEMA_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA')
+  const collations = new Map(schemata.map((r) => [String(r[0]), r[1] === null ? null : String(r[1])]))
+  return rows
+    .map((r) => {
+      const name = String(r[0])
+      const s = byName.get(name)
+      return {
+        name,
+        sizeBytes: withStats ? (s ? s.size : 0) : null,
+        tableCount: withStats ? (s ? s.count : 0) : null,
+        collation: collations.get(name) ?? null,
+      }
+    })
+    .sort((a, b) => a.name.localeCompare(b.name))
 }
 
 export async function mysqlListTables(conn: Conn, ns: Namespace): Promise<TableInfo[]> {

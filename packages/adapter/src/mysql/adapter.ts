@@ -49,7 +49,8 @@ import {
 } from '../driver.ts'
 import { POOL_SIZE, type ServerSlots, slotsFor } from '../server-slots.ts'
 import { cutOnArrival, type QueryOptions } from '../sql/cells.ts'
-import { explainableStatement, explainResult, parseJsonCell } from '../sql/explain-statement.ts'
+import { explainableStatement, explainResult } from '../sql/explain-statement.ts'
+import { mysqlEstimatedPlan, mysqlMeasuredPlan } from '../sql/mysql-plan.ts'
 import { quoteIdent } from '../sql/quote.ts'
 import { mysqlTransport } from '../tls.ts'
 import { AdapterError, type ConnectionConfig, type ExplainOptions, type RowBatch } from '../types.ts'
@@ -61,6 +62,7 @@ import { mysqlExporter } from './export.ts'
 import {
   mysqlDatabaseGrants,
   mysqlDescribeTable,
+  mysqlListDatabases,
   mysqlListForeignKeys,
   mysqlListIndexComments,
   mysqlListPartitions,
@@ -101,8 +103,6 @@ const WRAPPER_ONLY_ERRORS: ReadonlySet<string> = new Set([
 ])
 type QueryOutput = [unknown, FieldPacket[] | FieldPacket[][] | undefined]
 
-/** A statement interrupted: by KILL QUERY or a time limit (ER_QUERY_INTERRUPTED, ER_QUERY_TIMEOUT, MariaDB's 1969). */
-const INTERRUPTED: ReadonlySet<number> = new Set([1317, 3024, 1969])
 /** Collation negotiated at handshake unless the login chose another; SET NAMES after a connection reset must restore it. */
 const DEFAULT_COLLATION = 'utf8mb4_unicode_ci'
 /** How many of the pool's own thread ids are remembered (see `ownThreads`). */
@@ -500,41 +500,11 @@ export class MysqlAdapter extends BaseAdapter {
     if (pool) await pool.end()
   }
 
-  async listDatabases({ stats: withStats = true }: { stats?: boolean } = {}): Promise<DatabaseInfo[]> {
+  async listDatabases({ stats = true }: { stats?: boolean } = {}): Promise<DatabaseInfo[]> {
+    const read = async (sql: string) =>
+      (await this.withPoolConnection((c) => c.query({ sql, rowsAsArray: true })))[0] as unknown[][]
     try {
-      const [rows] = (await this.withPoolConnection((c) => c.query({ sql: 'SHOW DATABASES', rowsAsArray: true }))) as [
-        unknown[][],
-        unknown,
-      ]
-      // One aggregate over the catalog for every database (sizes are the storage engine's estimates).
-      const [stats] = withStats
-        ? ((await this.withPoolConnection((c) =>
-            c.query({
-              sql: 'SELECT TABLE_SCHEMA, SUM(COALESCE(DATA_LENGTH, 0) + COALESCE(INDEX_LENGTH, 0)), COUNT(*) FROM information_schema.TABLES GROUP BY TABLE_SCHEMA',
-              rowsAsArray: true,
-            })
-          )) as [unknown[][], unknown])
-        : [[] as unknown[][]]
-      const byName = new Map(stats.map((r) => [String(r[0]), { size: Number(r[1]), count: Number(r[2]) }]))
-      const [schemata] = (await this.withPoolConnection((c) =>
-        c.query({
-          sql: 'SELECT SCHEMA_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA',
-          rowsAsArray: true,
-        })
-      )) as [unknown[][], unknown]
-      const collations = new Map(schemata.map((r) => [String(r[0]), r[1] === null ? null : String(r[1])]))
-      return rows
-        .map((r) => {
-          const name = String(r[0])
-          const s = byName.get(name)
-          return {
-            name,
-            sizeBytes: withStats ? (s ? s.size : 0) : null,
-            tableCount: withStats ? (s ? s.count : 0) : null,
-            collation: collations.get(name) ?? null,
-          }
-        })
-        .sort((a, b) => a.name.localeCompare(b.name))
+      return await mysqlListDatabases(read, stats)
     } catch (err) {
       throw this.toAdapterError(err)
     }
@@ -607,19 +577,7 @@ export class MysqlAdapter extends BaseAdapter {
         ns,
         async (conn) => {
           try {
-            if (this.mariadb !== true) await this.jsonFormat2(conn)
-            await conn.query('START TRANSACTION READ ONLY')
-            await run.publish(conn)
-            const sent = this.mariadb ? `ANALYZE FORMAT=JSON ${statement}` : `EXPLAIN ANALYZE FORMAT=JSON ${statement}`
-            const raw = parseJsonCell(firstResult(await run.send(() => conn.query(sent))).rows[0]?.[0] ?? null)
-            // KILL QUERY, like the time limit, may leave MySQL answering with the plan of a run cut short.
-            if (run.cancelled) throw run.stopped()
-            // MySQL stopped by its time limit still answers, with the plan of a run cut short (the steps it had not
-            // reached say nothing, the top one says 0 rows): only a warning tells.
-            const warnings = firstResult(await conn.query('SHOW WARNINGS')).rows
-            if (warnings.some((w) => INTERRUPTED.has(Number(w[1])))) {
-              throw new AdapterError('QUERY_FAILED', 'The statement was stopped before it finished (its time ran out)')
-            }
+            const raw = await mysqlMeasuredPlan(conn, statement, run, this.mariadb === true)
             return explainResult(parseMysqlPlan(raw, statement), raw, { ms: mysqlExecutionMs(raw) })
           } catch (err) {
             throw run.cancelled ? run.stopped() : err
@@ -640,18 +598,6 @@ export class MysqlAdapter extends BaseAdapter {
     }
   }
 
-  /** Format 2 for this session; a server without the variable (before 8.3) cannot measure in JSON. */
-  private async jsonFormat2(conn: Conn): Promise<void> {
-    try {
-      await conn.query('SET SESSION explain_json_format_version = 2')
-    } catch (err) {
-      if (err instanceof AdapterError && err.nativeCode === 'ER_UNKNOWN_SYSTEM_VARIABLE') {
-        throw new AdapterError('UNSUPPORTED', 'Measuring a plan needs MySQL 8.3 or later')
-      }
-      throw err
-    }
-  }
-
   /**
    * Not READ ONLY: MySQL refuses to EXPLAIN an UPDATE in a read-only transaction. The optimizer may still call a
    * function it can fold to a constant; what that writes is rolled back.
@@ -661,24 +607,8 @@ export class MysqlAdapter extends BaseAdapter {
     if (opts?.generic) throw new AdapterError('UNSUPPORTED', 'A plan without values needs PostgreSQL 16 or later')
     const statement = explainableStatement(sql, 'mysql')
     return this.withConn(ns, async (conn) => {
-      const read = async () =>
-        parseJsonCell(firstResult(await conn.query(`EXPLAIN FORMAT=JSON ${statement}`)).rows[0]?.[0] ?? null)
-      await conn.query('START TRANSACTION')
-      try {
-        let raw = await read()
-        // Format 2 (MySQL 9's default) has no plan for an UPDATE or DELETE; format 1 has.
-        if (needsFormat1(raw)) {
-          await conn.query('SET SESSION explain_json_format_version = 1')
-          try {
-            raw = await read()
-          } finally {
-            await conn.query('SET SESSION explain_json_format_version = DEFAULT')
-          }
-        }
-        return explainResult(parseMysqlPlan(raw, statement), raw)
-      } finally {
-        await conn.query('ROLLBACK')
-      }
+      const raw = await mysqlEstimatedPlan(conn, statement, needsFormat1)
+      return explainResult(parseMysqlPlan(raw, statement), raw)
     })
   }
 
