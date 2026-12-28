@@ -146,6 +146,12 @@ describe('insertRows: duplicates', () => {
     expect(await head('postgres', { onDuplicate: 'replace', keyColumns: ['name', 'id'] })).toContain(
       'VALUES ($1, $2) ON CONFLICT DO NOTHING'
     )
+    const threeColumns = adapterFor('postgres')
+    await threeColumns.adapter.insertRows(ns, 't', ['a', 'b', 'c'], [[1, 2, 3]], {
+      onDuplicate: 'replace',
+      keyColumns: ['a', 'b'],
+    })
+    expect(threeColumns.asked[0]?.text).toContain('ON CONFLICT ("a", "b") DO UPDATE SET "c" = EXCLUDED."c"')
     expect(await head('postgres', { onDuplicate: 'replace', keyColumns: ['we"ird'] })).toContain(
       'ON CONFLICT ("we""ird") DO UPDATE SET "id" = EXCLUDED."id", "name" = EXCLUDED."name"'
     )
@@ -250,6 +256,10 @@ describe('insertRows: a failure points at the rows', () => {
     await expect(
       failing('mysql', dataTooLong, 2).adapter.insertRows(ns, 't', ['a'], fiveHundredAnd(3))
     ).rejects.toMatchObject({ rows: [502, 502] })
+    const late = new AdapterError('QUERY_FAILED', "Bad value for column 'a' at row 123")
+    await expect(
+      failing('mysql', late, 2).adapter.insertRows(ns, 't', ['a'], fiveHundredAnd(200))
+    ).rejects.toMatchObject({ rows: [622, 622] })
     const inDetail = new AdapterError('QUERY_FAILED', 'x', 'Out of range value at ROW 1')
     await expect(failing('mysql', inDetail).adapter.insertRows(ns, 't', ['a'], [[1]])).rejects.toMatchObject({
       rows: [0, 0],
@@ -294,6 +304,7 @@ describe('insertRow and insertPreview', () => {
     expect(preview.params).toContain(1)
     expect(preview.params).toContainEqual({ $bin: 'AQI=' })
     expect(preview.params).toContain('x')
+    expect(preview.sql).toBe('INSERT INTO `d`.`t` (`a`, `b`, `c`) VALUES (?, ?, ?)')
   })
 
   it('writes INSERT IGNORE for the preview and the insert only when asked for ignore', async () => {
