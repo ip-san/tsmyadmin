@@ -279,6 +279,9 @@ export const en = {
     VALIDATION: 'Some of the input is not valid',
     CONNECTION_FAILED: 'The database server cannot be reached',
     AUTH_FAILED: 'Authentication failed',
+    DB_TLS_REQUIRED: 'Signing in to this database needs a TLS connection to be set up. Ask your administrator',
+    DB_TLS_FAILED:
+      'No secure (TLS) connection to the database could be made. Ask your administrator to check the certificate settings',
     NOT_FOUND: 'The database, table or object was not found',
     QUERY_FAILED: 'The query failed',
     CONFLICT: 'Another change landed at the same time, so this one was not applied. Try again',

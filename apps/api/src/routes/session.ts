@@ -188,7 +188,16 @@ export function sessionRoutes(cfg: SessionConfig, deps: SessionRouteDeps) {
           } catch (err) {
             // A store that is down is not a wrong guess: the slot goes back with the 503 it will answer with.
             failed = !isStoreUnavailable(err)
-            deps.logger.log('warn', 'login.failed', audit)
+            const tlsFailure =
+              err instanceof AdapterError && (err.code === 'DB_TLS_FAILED' || err.code === 'DB_TLS_REQUIRED')
+                ? err
+                : null
+            deps.logger.log('warn', 'login.failed', {
+              ...audit,
+              ...(tlsFailure ? { code: tlsFailure.code, reason: tlsFailure.detail } : {}),
+            })
+            // What the certificate says is for the operator's log, not for a caller who has not signed in.
+            if (tlsFailure) return c.json(apiError(tlsFailure.code, tlsFailure.message), 502)
             // The server's own wording ("Access denied for user 'u'@'<api host address>'") would hand an
             // unauthenticated caller the API's egress address; the code says everything the user needs.
             // A development deployment says what went wrong and how to fix it (the address is the developer's own).

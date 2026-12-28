@@ -40,6 +40,9 @@ tsmyadmin は **1 プロセス（Bun）で API と SPA を配信する単一コ�
 | `REDIS_URL` | （なし） | `SESSION_STORE=redis` のとき必須（`redis://host:6379`、TLS は `rediss://`）。未設定なら起動時に終了する。セッションと保存済みクエリはここに入り、暗号化は sqlite と同一（`SESSION_SECRET` 由来の鍵、行ごとに結合） |
 | `TSMYADMIN_ALLOWED_HOSTS` | `127.0.0.1,localhost` | ログイン画面から接続を許可する DB ホスト。カンマ区切りで、完全一致 / `*.suffix` / `*`（無制限）、それぞれ `:port` 付き可（`db.internal:5432`、`[::1]:3306`）。ポート省略は全ポート許可 — **本番ではポートまで指定する**（`docs/security.md`）。**SSRF・踏み台防止の要** |
 | `TSMYADMIN_SERVERS` | （なし） | ログイン画面に出す接続先プリセットの JSON 配列。例: `[{"name":"prod","dialect":"postgres","host":"db.internal","port":5432,"database":"app"}]`。利用者はユーザー名とパスワードだけを入力。プリセットのホストは自動的に allowlist に加わる。**パスワードは書かない** |
+| `TSMYADMIN_DB_TLS_HOSTS` | （空） | **証明書を検証する TLS でだけ接続する DB**。書き方は `TSMYADMIN_ALLOWED_HOSTS` と同じ（`db.internal:5432`、`*.rds.amazonaws.com`、全部なら `*`）。ここに無い接続先には TLS を使わない。下の「データベースへの TLS 接続」 |
+| `TSMYADMIN_DB_TLS_CA` | （なし） | 上の証明書を発行した CA（PEM ファイルのパスか、PEM の中身そのもの。複数並べてよい）。設定すると、これだけを信頼する。未設定なら Bun が持つ公開 CA の一覧 |
+| `TSMYADMIN_MYSQL_KEY_RETRIEVAL` | 開発 `1` / 本番はローカルホストだけ許可 | TLS なしで MySQL につなぐとき、パスワードを暗号化する公開鍵をサーバーから受け取ってよいか。`1` は常に許可、`0` は常に拒否。通信に割り込める人がいると、鍵をすり替えてパスワードを読める。拒否したログインは `DB_TLS_REQUIRED` になる |
 | `TSMYADMIN_DOCKER_DISCOVERY` | `0` | `1` で、ローカルの Docker デーモンが動かしている MySQL / MariaDB / PostgreSQL のコンテナを、ログイン画面の接続先（`docker: プロジェクト/サービス`）に出し、その公開ポートへの接続を許可する。**開発専用**: Docker ソケットを読めることはホストの root 相当なので、`NODE_ENV=production` では起動時に拒否する。下の「Docker で開発用に使う」 |
 | `TSMYADMIN_DOCKER_LOGIN` | `0` | `TSMYADMIN_DOCKER_DISCOVERY=1` と一緒に `1` にすると、検出したコンテナの環境変数（`MYSQL_ROOT_PASSWORD` / `POSTGRES_PASSWORD` など）から ログインの資格情報を読み、ログイン画面で**パスワードなしの 1 クリック**で接続できるようにする。パスワードはこのプロセスの中だけに置き、ブラウザには返さず、ログにも保存にも出さない。**開発専用**（`DISCOVERY` が本番で拒否されるので、本番では使えない）。下の「Docker で開発用に使う」 |
 | `TSMYADMIN_DOCKER_SOCKET` | `/var/run/docker.sock` | 検出に使う Docker Engine API の Unix ソケット。GET しか発行しない |
@@ -161,6 +164,21 @@ docker run -d --name tsmyadmin --user 0 \
 - **ログインに失敗したとき（開発時のみ）**: `NODE_ENV` が `production` でなければ、ログインの失敗に理由と直し方が付きます。MySQL が拒否したアカウントと接続元のアドレス（`'root'@'172.x'` のように、コンテナからの接続は Docker のゲートウェイのアドレスになります）、MySQL のホスト制限と締め出し、PostgreSQL の `pg_hba.conf` に行がないこと、パスワード違い、ポートで待ち受けていないこと（localhost を指定したなら、コンテナの中ではコンテナ自身だという注意つき）、届かない・名前を引けないホストです。本番では、接続元のアドレスを漏らさないよう、これまでどおり「認証に失敗しました」だけを返します
 - **届く条件**: このプロセスから公開ポートに接続できる必要があります。Docker Desktop（macOS / Windows）は `host.docker.internal` で届きます。Linux の Docker Engine で、ホストの `127.0.0.1` だけに公開したポート（`127.0.0.1:5433:5432` など）は、コンテナからは届かないことがあります。その場合は `0.0.0.0` で公開するか、`TSMYADMIN_DOCKER_CONNECT_HOST` を届く名前にしてください。Docker に届かないとき（ソケットがない、権限がない）は、検出は空になり、理由が 1 回だけログに出ます
 - **ソケットの権限**: `docker.sock` を `:ro` でマウントしても Docker API への書き込みは防げません（`:ro` はファイルシステムの操作を止めるだけです）。tsmyadmin は `GET /containers/json` と `GET /containers/<id>/json` しか発行しませんが、ソケットを渡す時点でコンテナ内のプロセスはホストの Docker を操作できます。信頼できる手元の開発環境だけで使い、公開ネットワークには出さないでください
+
+## データベースへの TLS 接続
+
+既定では、データベースへの接続に TLS を使いません。別のホストの DB につなぐときは、`TSMYADMIN_DB_TLS_HOSTS` に書いてください（MySQL / MariaDB と PostgreSQL の両方に効きます）。
+
+```bash
+TSMYADMIN_ALLOWED_HOSTS=db.internal:3306
+TSMYADMIN_DB_TLS_HOSTS=db.internal:3306
+TSMYADMIN_DB_TLS_CA=/etc/tsmyadmin/db-ca.pem
+```
+
+- **検証は省けません**: 証明書が信頼する CA から発行されていて、接続先のホスト名（または IP アドレス）が書かれていることを必ず確かめます。確かめられないときや、サーバーが TLS に対応していないときは、平文に落とさず `DB_TLS_FAILED` で断ります。理由はログの `login.failed` の `reason` に出ます
+- **マネージド DB**（RDS など）は、独自の CA を使うことが多いので、サービスが配っている CA のファイルを `TSMYADMIN_DB_TLS_CA` に渡します
+- **MySQL が自動で作る証明書は使えません**（ホスト名が入っていないため）。ホスト名を入れた証明書を作って、サーバーに設定してください
+- **MySQL 8 以降に TLS なしでつなぐ場合**: 本番では、ローカルホスト以外へのログインが `DB_TLS_REQUIRED` で断られます（既定の認証 `caching_sha2_password` のとき）。TLS を設定するのが本筋です。同じホストの Docker ネットワークや VPN のように、割り込まれないと言える経路だけなら `TSMYADMIN_MYSQL_KEY_RETRIEVAL=1` で許可できます（起動時に `config.mysql_key_retrieval` を警告します）。サーバーがパスワードを覚えているあいだは公開鍵が要らないので、設定しなくても通ることがあります。DB の再起動などで忘れると断られます
 
 ## リバースプロキシと TLS
 

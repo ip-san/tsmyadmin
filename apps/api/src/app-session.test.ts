@@ -69,6 +69,21 @@ describe('session', () => {
     expect(ApiErrorSchema.parse(JSON.parse(body)).code).toBe('CONNECTION_FAILED')
   })
 
+  it.each(['DB_TLS_FAILED', 'DB_TLS_REQUIRED'] as const)(
+    'answers %s without what the certificate says, which goes to the log',
+    async (code) => {
+      const lines: Record<string, unknown>[] = []
+      const adapter = fixtureAdapter({ failWith: new AdapterError(code, 'No TLS', 'altnames: DNS:secret.internal') })
+      const h = harness(adapter, { logger: createLogger('json', (l) => lines.push(JSON.parse(l))) })
+      stores.push(h.store)
+      const res = await h.login()
+      expect(res.status).toBe(502)
+      expect(await res.json()).toEqual({ code, message: 'No TLS' })
+      const failed = lines.find((l) => l.event === 'login.failed')
+      expect(failed).toMatchObject({ code, reason: 'altnames: DNS:secret.internal', host: 'db' })
+    }
+  )
+
   it('maps unreachable hosts to 502 CONNECTION_FAILED', async () => {
     const h = harness(fixtureAdapter({ failWith: new AdapterError('CONNECTION_FAILED', 'ECONNREFUSED') }))
     stores.push(h.store)

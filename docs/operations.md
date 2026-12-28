@@ -81,6 +81,8 @@ API が返すコードは `apps/api/src/lib/errors.ts` の `STATUS_BY_CODE` が�
 | `UNAUTHENTICATED` | 401 | セッションがない / 失効。画面は自動でログインへ戻ります |
 | `AUTH_FAILED` | 401 | DB の資格情報が誤り。接続先の egress アドレスを漏らさないため、詳細は返しません |
 | `CONNECTION_FAILED` | 502 | 接続先 DB に到達できない。下の「接続先 DB の再起動・障害」を参照 |
+| `DB_TLS_REQUIRED` | 502 | TLS なしの MySQL へのログインで、公開鍵の受け取りを許可していない。`TSMYADMIN_DB_TLS_HOSTS` を設定する（`docs/deployment.md` の「データベースへの TLS 接続」） |
+| `DB_TLS_FAILED` | 502 | DB が TLS に対応していないか、証明書を検証できない。理由はログの `login.failed` の `reason` |
 | `HOST_NOT_ALLOWED` | 403 | 接続先が `TSMYADMIN_ALLOWED_HOSTS` にない |
 | `INSECURE_TRANSPORT` | 400 | 上記のとおり、`Secure` Cookie を平文 HTTP で発行しようとした |
 | `RATE_LIMITED` | 429 | ログインのレート制限。`Retry-After` 秒後に再試行 |

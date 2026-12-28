@@ -1,4 +1,4 @@
-<!-- translated-from: docs/hosting.md sha256:372d954d5f2f97f367bf953dc2da6e0805c3c7c228de3403e94e33b1f40f96ac -->
+<!-- translated-from: docs/hosting.md sha256:7436e738df8d56596f871d642bfee93c568c073511821da344b0366acaa99b6f -->
 
 # Where to run it (VPS / AWS / Azure)
 
@@ -50,6 +50,7 @@ services:
       NODE_ENV: production
       SESSION_SECRET: "…"          # openssl rand -hex 32
       TSMYADMIN_ALLOWED_HOSTS: "db.example.com:3306"
+      TSMYADMIN_DB_TLS_HOSTS: "db.example.com:3306"   # verified TLS; a private CA also needs TSMYADMIN_DB_TLS_CA
       TRUST_PROXY: "1"
     ports:
       - "127.0.0.1:3100:3100"     # Loopback only; this is what Caddy connects to

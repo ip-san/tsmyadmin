@@ -7,6 +7,7 @@ import { createApp } from './app.ts'
 import { ConfigError, loadConfig } from './config.ts'
 import { entriesWithoutPort } from './lib/allowlist.ts'
 import { auditedAdapterFactory } from './lib/audit.ts'
+import { withTransport } from './lib/db-transport.ts'
 import { createDockerDiscovery, dockerSocketGet } from './lib/docker-discovery.ts'
 import { createLogger } from './lib/logging.ts'
 import { RedisSessionStore } from './session/redis-store.ts'
@@ -37,6 +38,10 @@ if (config.isProd && !config.cookieSecure)
   logger.log('warn', 'config.cookie_insecure', {
     hint: 'COOKIE_SECURE=0: the session cookie travels over plain HTTP; only for networks that never see TLS',
   })
+if (config.isProd && config.dbTransport.keyRetrieval === 'always')
+  logger.log('warn', 'config.mysql_key_retrieval', {
+    hint: 'TSMYADMIN_MYSQL_KEY_RETRIEVAL=1: MySQL passwords can be read by anyone able to alter traffic to the server; prefer TSMYADMIN_DB_TLS_HOSTS',
+  })
 const anyPort = entriesWithoutPort(config.allowedHosts)
 if (config.isProd && anyPort.length > 0)
   logger.log('warn', 'config.allowlist_without_port', {
@@ -45,7 +50,7 @@ if (config.isProd && anyPort.length > 0)
   })
 
 // Every adapter a session ever sees goes through this factory, so auditing cannot be bypassed.
-const adapterFactory = auditedAdapterFactory(createAdapter, logger)
+const adapterFactory = auditedAdapterFactory((c) => createAdapter(withTransport(c, config.dbTransport)), logger)
 function openSqliteStore(): SqliteSessionStore {
   try {
     const sqlite = new SqliteSessionStore({

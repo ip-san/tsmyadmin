@@ -1,6 +1,9 @@
+import { X509Certificate } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { type ServerPreset, ServerPresetsSchema } from '@tsmyadmin/shared'
 import { z } from 'zod'
 import { invalidEntries, presetEntry } from './lib/allowlist.ts'
+import type { DbTransport } from './lib/db-transport.ts'
 import type { TrustProxy } from './lib/logging.ts'
 
 const formatIssues = (e: z.ZodError) => e.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')
@@ -45,6 +48,19 @@ const EnvSchema = z.object({
    * Preset hosts are allowed automatically. Never put passwords here.
    */
   TSMYADMIN_SERVERS: z.string().optional(),
+  /**
+   * Database servers that must be reached over TLS with a verified certificate, in the syntax of
+   * TSMYADMIN_ALLOWED_HOSTS (`db.internal:5432`, `*.rds.amazonaws.com`, `*`). Others are connected to without TLS.
+   */
+  TSMYADMIN_DB_TLS_HOSTS: z.string().default(''),
+  /** The CAs those certificates may come from: a PEM file's path, or the PEM text. Unset: the runtime's own list. */
+  TSMYADMIN_DB_TLS_CA: z.string().optional(),
+  /**
+   * MySQL without TLS: `1` lets the driver ask the server for the public key it encrypts the password with, which
+   * someone on the network path could replace with their own. Unset: allowed in development, and in production only
+   * to a loopback address. `0`: never.
+   */
+  TSMYADMIN_MYSQL_KEY_RETRIEVAL: z.enum(['0', '1']).optional(),
   /**
    * Hosts the "image link" display transformation may load pictures from (added to the CSP's img-src). Comma-separated
    * `host` or `*.suffix` entries, each optionally with `:port`; without one, the default port. Empty: none.
@@ -115,6 +131,8 @@ export type AppConfig = {
   sessionTtlMs: number
   allowedHosts: string[]
   servers: ServerPreset[]
+  /** TLS to the database servers (TSMYADMIN_DB_TLS_*) and what MySQL may do without it. */
+  dbTransport: DbTransport
   loginRateLimit: { max: number; windowMs: number }
   trustProxy: TrustProxy
   logFormat: 'json' | 'pretty'
@@ -172,11 +190,17 @@ export function loadConfig(env: Record<string, string | undefined>): AppConfig {
   const allowedHosts = [...new Set([...csv(e.TSMYADMIN_ALLOWED_HOSTS), ...servers.map(presetEntry)])]
   if (allowedHosts.length === 0) throw new ConfigError('TSMYADMIN_ALLOWED_HOSTS must list at least one host (or "*")')
   const invalid = invalidEntries(allowedHosts)
+  // (the checker reads "use host" as SQL: the hint lives in a plain string)
+  const hint = 'expected host, host:port or [ipv6]:port with a numeric port'
   if (invalid.length > 0) {
-    // (the checker reads "use host" as SQL: the hint lives in a plain string)
-    const hint = 'expected host, host:port or [ipv6]:port with a numeric port'
     throw new ConfigError(`TSMYADMIN_ALLOWED_HOSTS: invalid entry ${invalid.join(', ')} (${hint})`)
   }
+  const tlsHosts = csv(e.TSMYADMIN_DB_TLS_HOSTS)
+  const badTlsHosts = invalidEntries(tlsHosts)
+  if (badTlsHosts.length > 0)
+    throw new ConfigError(`TSMYADMIN_DB_TLS_HOSTS: invalid entry ${badTlsHosts.join(', ')} (${hint})`)
+  if (e.TSMYADMIN_DB_TLS_CA && tlsHosts.length === 0)
+    throw new ConfigError('TSMYADMIN_DB_TLS_CA needs TSMYADMIN_DB_TLS_HOSTS (without it no connection uses TLS)')
   const imageHosts = csv(e.TSMYADMIN_IMAGE_HOSTS).map((h) => h.toLowerCase())
   const badImageHosts = imageHosts.filter((h) => !IMAGE_HOST.test(h))
   if (badImageHosts.length > 0) {
@@ -204,6 +228,18 @@ export function loadConfig(env: Record<string, string | undefined>): AppConfig {
     sessionTtlMs: e.SESSION_TTL_MINUTES * 60_000,
     allowedHosts,
     servers,
+    dbTransport: {
+      tlsHosts,
+      tlsCa: e.TSMYADMIN_DB_TLS_CA ? readCa(e.TSMYADMIN_DB_TLS_CA) : undefined,
+      keyRetrieval:
+        e.TSMYADMIN_MYSQL_KEY_RETRIEVAL === undefined
+          ? isProd
+            ? 'loopback'
+            : 'always'
+          : e.TSMYADMIN_MYSQL_KEY_RETRIEVAL === '1'
+            ? 'always'
+            : 'never',
+    },
     loginRateLimit: { max: e.LOGIN_RATE_LIMIT, windowMs: e.LOGIN_RATE_WINDOW_SECONDS * 1000 },
     trustProxy: e.TRUST_PROXY === '0' ? 'none' : e.TRUST_PROXY === 'cloudflare' ? 'cloudflare' : 'forwarded',
     logFormat: e.LOG_FORMAT ?? (isProd ? 'json' : 'pretty'),
@@ -228,6 +264,27 @@ export function loadConfig(env: Record<string, string | undefined>): AppConfig {
 
 /** A host name or IPv4 address, a leading `*.` allowed, and an optional port: nothing that could add to a CSP source list. */
 const IMAGE_HOST = /^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:\d{1,5})?$/
+
+/** The CA certificates as PEM text, each one parsed so a wrong file stops the start, not the first login. */
+function readCa(value: string): string {
+  let pem = value
+  if (!value.includes('-----BEGIN')) {
+    try {
+      pem = readFileSync(value, 'utf8')
+    } catch {
+      throw new ConfigError(`TSMYADMIN_DB_TLS_CA: cannot read ${value}`)
+    }
+  }
+  const certificates = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) ?? []
+  try {
+    for (const c of certificates) new X509Certificate(c)
+  } catch {
+    certificates.length = 0
+  }
+  if (certificates.length === 0) throw new ConfigError('TSMYADMIN_DB_TLS_CA: not a PEM file of CA certificates')
+  // Only the certificates: a file that also holds a private key must not hand it on.
+  return certificates.join('\n')
+}
 
 function parseServers(raw: string | undefined): ServerPreset[] {
   if (!raw || raw.trim() === '') return []

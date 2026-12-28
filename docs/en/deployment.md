@@ -1,4 +1,4 @@
-<!-- translated-from: docs/deployment.md sha256:08f0289bb0047a18fb49ca2e3ca84d049c5e1ac87ef655f1f6352bc050d0b717 -->
+<!-- translated-from: docs/deployment.md sha256:ff981cd100525733d010464de4f50faa382e28cb6428b8f6a4d70aaec22405a4 -->
 
 # Deployment guide
 
@@ -42,6 +42,9 @@ tsmyadmin runs as **a single container whose one process (Bun) serves both the A
 | `REDIS_URL` | (none) | Required with `SESSION_STORE=redis` (`redis://host:6379`, or `rediss://` for TLS). Without it the process exits at startup. Sessions and saved queries live here, encrypted exactly as the SQLite store encrypts them (a key derived from `SESSION_SECRET`, each value bound to its own key) |
 | `TSMYADMIN_ALLOWED_HOSTS` | `127.0.0.1,localhost` | The database hosts the login screen may connect to. Comma-separated; each entry is an exact name, `*.suffix` or `*` (no restriction), optionally with `:port` (`db.internal:5432`, `[::1]:3306`). Leaving the port off allows every port — **name the port in production** (see [security.md](security.md)). **This is what stops SSRF and use as a jump host** |
 | `TSMYADMIN_SERVERS` | (none) | A JSON array of the server presets offered on the login screen. For example: `[{"name":"prod","dialect":"postgres","host":"db.internal","port":5432,"database":"app"}]`. Users then enter only a username and password. A preset's host joins the allowlist automatically. **Never put a password here** |
+| `TSMYADMIN_DB_TLS_HOSTS` | (empty) | **Databases to connect to only over TLS with a verified certificate.** Written like `TSMYADMIN_ALLOWED_HOSTS` (`db.internal:5432`, `*.rds.amazonaws.com`, or `*` for all). A server not listed is connected to without TLS. See *TLS to the databases* below |
+| `TSMYADMIN_DB_TLS_CA` | (none) | The CA that issued those certificates: the path of a PEM file, or the PEM text itself; several may follow one another. When set, only these are trusted. Unset, it is the list of public CAs Bun carries |
+| `TSMYADMIN_MYSQL_KEY_RETRIEVAL` | `1` in development; loopback only in production | Whether a MySQL connection without TLS may ask the server for the public key that encrypts the password. `1` always allows it, `0` never does. Anyone able to intercept the traffic can swap the key and read the password. A login refused for this reason gets `DB_TLS_REQUIRED` |
 | `TSMYADMIN_DOCKER_DISCOVERY` | `0` | `1` lists the MySQL / MariaDB / PostgreSQL containers the local Docker daemon is running as login targets (`docker: project/service`) and allows connecting to their published ports. **Development only**: being able to read the Docker socket is root on the host, so `NODE_ENV=production` refuses it at startup. See "Using it for development with Docker" below |
 | `TSMYADMIN_DOCKER_LOGIN` | `0` | With `TSMYADMIN_DOCKER_DISCOVERY=1`, `1` reads each discovered container's login from its environment (`MYSQL_ROOT_PASSWORD`, `POSTGRES_PASSWORD`, …) and lets the login screen sign in to it **in one click, with no password typed**. The password stays inside this process: it is never sent to the browser, logged or stored. **Development only** (`DISCOVERY` is refused in production, so this cannot be used there). See "Using it for development with Docker" below |
 | `TSMYADMIN_DOCKER_SOCKET` | `/var/run/docker.sock` | The Unix socket of the Docker Engine API used for discovery. Only GET requests are issued |
@@ -164,6 +167,21 @@ When you run `bun run dev` on the host, it is on without anything extra (targets
 - **When a login fails (development only)**: unless `NODE_ENV` is `production`, a failed login says why and how to fix it: the account MySQL refused and the address it came from (a connection from a container comes from the Docker gateway's address, as in `'root'@'172.x'`), MySQL's host restriction and blocking, a PostgreSQL `pg_hba.conf` with no line for it, a wrong password, nothing listening on the port (with a note that inside a container, localhost is the container itself), and a host that cannot be reached or does not resolve. In production it still answers only "Authentication failed", so as not to give out the address it connects from
 - **When it reaches**: this process must be able to connect to the published port. Docker Desktop (macOS / Windows) reaches it through `host.docker.internal`. With Docker Engine on Linux, a port published only on the host's `127.0.0.1` (`127.0.0.1:5433:5432`, say) may not be reachable from a container: publish it on `0.0.0.0`, or set `TSMYADMIN_DOCKER_CONNECT_HOST` to a name that reaches it. When Docker cannot be reached (no socket, no permission), discovery is simply empty and the reason is logged once
 - **The socket's power**: mounting `docker.sock` as `:ro` does not stop writes to the Docker API (`:ro` only stops file-system operations). tsmyadmin issues only `GET /containers/json` and `GET /containers/<id>/json`, but handing over the socket lets any process in the container drive the host's Docker. Use it only on a trusted development machine and never on a public network
+
+## TLS to the databases
+
+By default, connections to the databases do not use TLS. For a database on another host, list it in `TSMYADMIN_DB_TLS_HOSTS` (this covers MySQL / MariaDB and PostgreSQL alike).
+
+```bash
+TSMYADMIN_ALLOWED_HOSTS=db.internal:3306
+TSMYADMIN_DB_TLS_HOSTS=db.internal:3306
+TSMYADMIN_DB_TLS_CA=/etc/tsmyadmin/db-ca.pem
+```
+
+- **Verification cannot be skipped**: the certificate must come from a trusted CA and name the host (or IP address) connected to. When that cannot be established, or the server has no TLS, the connection is refused with `DB_TLS_FAILED` rather than falling back to plain text. The cause is in the log, as `reason` on `login.failed`
+- **Managed databases** (RDS and others) often use a CA of their own: pass the CA file the service publishes as `TSMYADMIN_DB_TLS_CA`
+- **The certificate MySQL generates for itself will not do**, because it names no host. Create one that does and configure the server with it
+- **MySQL 8 and later without TLS**: in production, signing in to anything but a loopback address is refused with `DB_TLS_REQUIRED` (with the default authentication, `caching_sha2_password`). Setting up TLS is the proper answer. Where the path cannot be intercepted, such as a Docker network on the same host or a VPN, `TSMYADMIN_MYSQL_KEY_RETRIEVAL=1` allows it (and warns at startup as `config.mysql_key_retrieval`). While the server remembers a password no public key is needed, so a login may succeed without the setting; once it forgets, after a database restart for example, the login is refused
 
 ## Reverse proxies and TLS
 

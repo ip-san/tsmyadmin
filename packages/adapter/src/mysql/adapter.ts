@@ -42,6 +42,7 @@ import { type Canceller, type Conn, firstResult, type RawResult, withinAcquireTi
 import type { QueryOptions } from '../sql/cells.ts'
 import { explainableStatement, explainResult, parseJsonCell } from '../sql/explain-statement.ts'
 import { quoteIdent } from '../sql/quote.ts'
+import { mysqlTransport } from '../tls.ts'
 import { AdapterError, type ConnectionConfig, type ExplainOptions, type RowBatch } from '../types.ts'
 import { mysqlRecoverLossyDefaults, mysqlShowCreateTable } from './create-statements.ts'
 import { mysqlDdl } from './ddl.ts'
@@ -98,13 +99,6 @@ const DEFAULT_COLLATION = 'utf8mb4_unicode_ci'
 /** How many of the pool's own thread ids are remembered (see `ownThreads`). */
 const OWN_THREADS_KEPT = 64
 /**
- * The adapter connects without TLS, and `caching_sha2_password` (the MySQL 8 default) then encrypts the password with
- * a public key it asks the server for. mysql2 refuses that since 3.26 unless told otherwise, because someone on the
- * network path could answer with their own key; without it, a MySQL 8 account whose password the server has not cached
- * yet could not log in.
- */
-const PLAIN_CONNECTION_AUTH = { allowPublicKeyRetrieval: true } as const
-/**
  * Placeholder values are escaped client-side by the driver with backslashes (mysql2 does not prepare `query()`);
  * a server running with NO_BACKSLASH_ESCAPES would read `\'` as a backslash plus a string terminator, turning any
  * quote in a filter value or row key into a syntax error or a WHERE-clause injection. The flag is removed from
@@ -160,7 +154,7 @@ export class MysqlAdapter extends BaseAdapter {
       port: this.config.port,
       user: this.config.user,
       password: this.config.password,
-      ...PLAIN_CONNECTION_AUTH,
+      ...mysqlTransport(this.config),
       ...(this.config.database ? { database: this.config.database } : {}),
       connectionLimit: 4,
       // performance_schema.session_connect_attrs: the process list marks the tool's own connections.
@@ -410,7 +404,7 @@ export class MysqlAdapter extends BaseAdapter {
         port: this.config.port,
         user: this.config.user,
         password: this.config.password,
-        ...PLAIN_CONNECTION_AUTH,
+        ...mysqlTransport(this.config),
         connectTimeout: 10_000,
       })
     } catch (err) {
