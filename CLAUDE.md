@@ -46,7 +46,7 @@ bun run lighthouse        # Lighthouse CI（警告のみ、要 Chrome）
 
 ## 現在の規模（`scripts/validate-docs.mjs` が同期）
 
-- ユニット/API/Web テスト定義: <!-- stat:unit-tests -->3644<!-- /stat --> 件
+- ユニット/API/Web テスト定義: <!-- stat:unit-tests -->3645<!-- /stat --> 件
 - Adapter conformance: <!-- stat:conformance -->236<!-- /stat --> 件 × 2 方言
 - E2E: <!-- stat:e2e -->262<!-- /stat --> 件
 - API ルート: <!-- stat:routes -->104<!-- /stat -->
@@ -79,6 +79,6 @@ IMPORTANT: コンテキスト圧縮後も以下を必ず守ること。
 - **YOU MUST** API の入出力は先に `packages/shared` の Zod スキーマを定義し、web は `hc<AppType>` 経由でのみ呼ぶ（例外: ダウンロード等ブラウザのナビゲーションで開く GET は URL ビルダー経由の `<a href>` 可）
 - **YOU MUST** 利用者に見える変更（機能・挙動・文言・対応バージョン）は `CHANGELOG.md` の `[Unreleased]` に追記する
 
-**検査が止めるもの**（違反は `bun run check:static` が fail する。直し方は出力に出るので、ここでは繰り返さない）: `mysql2` / `pg` の import が `packages/adapter/src/**` の外にあること（`check:arch`）、1 ファイル 800 行（`check:file-size`。既存の大きなファイルは基準線で「増やさない」。基準線は下がるだけで、足すには、分けられない理由を書いて手で足す）、日英の訳のずれ（`docs:i18n`）、アダプターの外で DB の種類を尋ねる場所が増えること（`check:dialect-leaks`）、アダプターのメソッドに conformance の試験が無いこと（`spec-consistency`）、統合テストを `*.integration.test.ts` と名付けないこと（DB なしの `bun run test` で落ちる）
+**検査が止めるもの**（違反は `bun run check:static` が fail する。直し方は出力に出るので、ここでは繰り返さない）: `mysql2` / `pg` の import が `packages/adapter/src/**` の外にあること（`check:arch`）、1 ファイル 800 行（`check:file-size`。既存の大きなファイルは基準線で「増やさない」。基準線は下がるだけで、足すには、分けられない理由を書いて手で足す）、日英の訳のずれ（`docs:i18n`）、アダプターの外で DB の種類を尋ねる場所が増えること（`check:dialect-leaks`）、入力しだいで極端に遅くなる正規表現（`check:regex`）、アダプターのメソッドに conformance の試験が無いこと（`spec-consistency`）、統合テストを `*.integration.test.ts` と名付けないこと（DB なしの `bun run test` で落ちる）
 
 **触るパスごとの規則**は、そのパスを触ると読み込まれる。更新場所の一覧（アダプターのメソッド・`DdlOp`・環境変数・置き場所・日英の文書・フィクスチャ・UI 文字列・E2E の流儀）はそちらにある。上の「詳細ルール」を見る。

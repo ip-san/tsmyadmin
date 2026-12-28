@@ -133,10 +133,26 @@ export const PartitionMethodSchema = z.enum(['range', 'list', 'hash', 'key'])
 export type PartitionMethod = z.infer<typeof PartitionMethodSchema>
 /**
  * Whether code has a `;` outside its quoted literals ('…', "…", `…`): a second statement riding along. A partition
- * bound or key never needs one, and the preview would show it only as part of the same statement's text.
+ * bound or key never needs one, and the preview would show it only as part of the same statement's text. One pass:
+ * a schema runs its checks on text over its length limit too.
  */
 export function hasStatementBreak(code: string): boolean {
-  return code.replace(/'(?:[^'\\]|\\.|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`/g, '').includes(';')
+  let quote = ''
+  let opened = 0
+  for (let i = 0; i < code.length; i++) {
+    const ch = code.charAt(i)
+    if (quote === '') {
+      if (ch === ';') return true
+      if (ch === "'" || ch === '"' || ch === '`') {
+        quote = ch
+        opened = i
+      }
+    } else if (ch === '\\' && quote === "'") i++
+    // A doubled quote closes one literal and opens the next: the same text is inside either way.
+    else if (ch === quote) quote = ''
+  }
+  // A literal that never closes hides nothing.
+  return quote !== '' && code.includes(';', opened)
 }
 const noBreak = (s: string) => !hasStatementBreak(s)
 const PartitionCode = z.string().trim().min(1).max(10_000).refine(noBreak, 'A partition key cannot contain ;')
