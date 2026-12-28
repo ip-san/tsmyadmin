@@ -66,6 +66,54 @@ export function SecondFactorPage() {
   if (status.isError) return <ErrorBox error={status.error} onRetry={() => void status.refetch()} />
   const { state, passkeysAvailable } = status.data
 
+  const body = () => {
+    if (state === 'unsupported') return <Notice role="status">{t.unsupported}</Notice>
+    if (view?.kind === 'totp')
+      return (
+        <TotpSetup
+          setup={view.setup}
+          onDone={() => settled(view.fresh ? 'enrolled' : 'totpAdded')}
+          onCancel={() => setView(null)}
+        />
+      )
+    if (view?.kind === 'codes')
+      return (
+        <div className="space-y-3">
+          <RecoveryCodes codes={view.codes} />
+          <Button variant="primary" onClick={() => setView(null)}>
+            {t.recoverySaved}
+          </Button>
+        </div>
+      )
+    if (state === 'enrolled')
+      return (
+        <SecondFactorManage
+          status={status.data}
+          onSettled={settled}
+          onTotpSetup={(setup) => {
+            setDone(null)
+            setView({ kind: 'totp', setup, fresh: false })
+          }}
+        />
+      )
+    return (
+      <div className="space-y-2">
+        <div className="flex flex-wrap gap-2">
+          <Button variant="primary" onClick={() => beginTotp.mutate()} disabled={beginTotp.isPending}>
+            {t.enrol}
+          </Button>
+          {passkeysAvailable && passkeysSupported() ? (
+            <Button onClick={() => firstPasskey.mutate()} disabled={firstPasskey.isPending}>
+              {t.enrolPasskey}
+            </Button>
+          ) : null}
+        </div>
+        {beginTotp.isError ? <ErrorBox error={beginTotp.error} /> : null}
+        {firstPasskey.isError ? <ErrorBox error={firstPasskey.error} /> : null}
+      </div>
+    )
+  }
+
   return (
     <section className="max-w-2xl space-y-4">
       <h2 ref={heading} tabIndex={-1} className="text-sm font-semibold text-ink outline-none">
@@ -77,46 +125,7 @@ export function SecondFactorPage() {
         {done ? NOTICES[done] : ''}
       </output>
 
-      {state === 'unsupported' ? (
-        <Notice role="status">{t.unsupported}</Notice>
-      ) : view?.kind === 'totp' ? (
-        <TotpSetup
-          setup={view.setup}
-          onDone={() => settled(view.fresh ? 'enrolled' : 'totpAdded')}
-          onCancel={() => setView(null)}
-        />
-      ) : view?.kind === 'codes' ? (
-        <div className="space-y-3">
-          <RecoveryCodes codes={view.codes} />
-          <Button variant="primary" onClick={() => setView(null)}>
-            {t.recoverySaved}
-          </Button>
-        </div>
-      ) : state === 'enrolled' ? (
-        <SecondFactorManage
-          status={status.data}
-          onSettled={settled}
-          onTotpSetup={(setup) => {
-            setDone(null)
-            setView({ kind: 'totp', setup, fresh: false })
-          }}
-        />
-      ) : (
-        <div className="space-y-2">
-          <div className="flex flex-wrap gap-2">
-            <Button variant="primary" onClick={() => beginTotp.mutate()} disabled={beginTotp.isPending}>
-              {t.enrol}
-            </Button>
-            {passkeysAvailable && passkeysSupported() ? (
-              <Button onClick={() => firstPasskey.mutate()} disabled={firstPasskey.isPending}>
-                {t.enrolPasskey}
-              </Button>
-            ) : null}
-          </div>
-          {beginTotp.isError ? <ErrorBox error={beginTotp.error} /> : null}
-          {firstPasskey.isError ? <ErrorBox error={firstPasskey.error} /> : null}
-        </div>
-      )}
+      {body()}
     </section>
   )
 }

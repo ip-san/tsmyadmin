@@ -34,17 +34,14 @@ export function SidebarResizer({
   }
   const key = (e: KeyboardEvent<HTMLDivElement>) => {
     const step = e.shiftKey ? STEP * 4 : STEP
-    const next =
-      e.key === 'ArrowLeft'
-        ? width - step
-        : e.key === 'ArrowRight'
-          ? width + step
-          : e.key === 'Home'
-            ? NAV_MIN
-            : e.key === 'End'
-              ? NAV_MAX
-              : null
-    if (next === null) return
+    const moves: Partial<Record<string, number>> = {
+      ArrowLeft: width - step,
+      ArrowRight: width + step,
+      Home: NAV_MIN,
+      End: NAV_MAX,
+    }
+    const next = moves[e.key]
+    if (next === undefined) return
     e.preventDefault()
     onCommit(clampWidth(next))
   }

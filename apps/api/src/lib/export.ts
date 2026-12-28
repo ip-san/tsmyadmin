@@ -4,11 +4,12 @@ import {
   commentText,
   createNamespaceStatements,
   createTableFromColumns,
+  dropTableIfExists,
   quoteIdent,
   quoteTable,
   splitStatements,
 } from '@tsmyadmin/adapter'
-import type { ExportQuery, Namespace, ObjectDependency, TableInfo } from '@tsmyadmin/shared'
+import type { ExportQuery, Namespace, ObjectDependency, TableInfo, TableSchema } from '@tsmyadmin/shared'
 import { CSV_DELIMITERS, capabilities, csvField, EXPORT_BATCH_SIZE, isGeneratedColumn } from '@tsmyadmin/shared'
 import { DATA_ONLY, docOptions, htmlBody, latexBody, mediawikiBody, texyBody } from './export-documents.ts'
 import { markdownBody, xmlBody, yamlBody } from './export-formats.ts'
@@ -294,6 +295,106 @@ function orderObjects(objects: LateObject[], catalog: ObjectDependency[] | null)
   return out
 }
 
+/** The views of a dump, as text for after the tables; `viewTables` are those written as tables of their own instead. */
+async function collectViews(
+  adapter: DatabaseAdapter,
+  ns: Namespace,
+  infos: Map<string, TableInfo>,
+  q: ExportQuery,
+  heading: Heading
+): Promise<{ late: LateObject[]; unreadableViews: string[]; viewTables: Set<string> }> {
+  const { dump } = capabilities(adapter.dialect)
+  const structure = q.structure === '1'
+  const drops = structure && q.dropTable === '1'
+  const late: LateObject[] = []
+  const unreadableViews: string[] = []
+  // Views written as tables of their own (their columns, and their rows as data).
+  const viewTables = new Set<string>()
+  for (const [table, info] of infos) {
+    if (info.kind === 'table' || info.kind === 'sequence') continue
+    if (q.viewsAsTables === '1' && (info.kind === 'view' || info.kind === 'materialized_view')) {
+      viewTables.add(table)
+      continue
+    }
+    // A data-only dump still refreshes its materialized views, in dependency order: listed without text.
+    if (!structure) {
+      if (info.kind === 'materialized_view') late.push({ kind: 'view', name: table, statements: [], text: '' })
+      continue
+    }
+    let created: string[]
+    try {
+      created = await adapter.showCreateTable(ns, table)
+    } catch (err) {
+      // SHOW VIEW privilege missing: named in the dump (like routines) instead of failing the download.
+      if (err instanceof AdapterError && err.code === 'PERMISSION_DENIED') {
+        unreadableViews.push(table)
+        continue
+      }
+      throw err
+    }
+    const statements = created.map((stmt) => (q.stripDefiner === '1' ? adapter.exporter.withoutDefiner(stmt) : stmt))
+    // Like pg_dump: a materialized view is created empty and refreshed once its sources hold their rows (below),
+    // so a structure-only dump followed by a data-only one does not leave it stale.
+    if (info.kind === 'materialized_view' && dump.materializedViews && statements[0])
+      statements[0] = `${statements[0]}\nWITH NO DATA`
+    const all = drops && !dump.dropsInOneSection ? [adapter.exporter.dropIfExists(ns, info), ...statements] : statements
+    late.push({
+      kind: 'view',
+      name: table,
+      statements,
+      text: `${heading(`View: ${commentText(table)}`)}${all.map((stmt) => `${stmt};\n\n`).join('')}`,
+    })
+  }
+  return { late, unreadableViews, viewTables }
+}
+
+/** What drops a table before it is made, where the dump does so table by table; empty where it has a section for it. */
+function tableDrop(adapter: DatabaseAdapter, ns: Namespace, schema: TableSchema, asTable: boolean): string {
+  // A view written as a table replaces a table of that name; PostgreSQL's Drop section has no entry for it.
+  if (asTable) return `${dropTableIfExists(adapter.dialect, schema.name)};\n`
+  if (capabilities(adapter.dialect).dump.dropsInOneSection) return ''
+  return `${adapter.exporter.dropIfExists(ns, schema)};\n`
+}
+
+/** The rows of one table as INSERT statements, a batch at a time. */
+async function* tableRows(
+  adapter: DatabaseAdapter,
+  ns: Namespace,
+  schema: TableSchema,
+  q: ExportQuery
+): AsyncIterable<string> {
+  // Generated columns are computed by the server and rejected in INSERT; identity ALWAYS columns need
+  // OVERRIDING SYSTEM VALUE; sequences are advanced afterwards so the next insert does not collide.
+  const generated = new Set(schema.columns.filter((c) => isGeneratedColumn(c.extra)).map((c) => c.name))
+  const overriding = schema.columns.some((c) => c.extra === 'identity always')
+  // LOCK TABLES is MySQL's, and only where rows are written.
+  const lock = q.lockTables === '1' && capabilities(adapter.dialect).dump.lockTables
+  if (lock) yield `LOCK TABLES ${quoteIdent('mysql', schema.name)} WRITE;\n`
+  // Generated columns cannot be written, so a positional VALUES list would be short: names are kept then.
+  const insertOptions = {
+    overriding,
+    kind: q.statement,
+    ignore: q.ignore === '1',
+    columnNames: q.columnNames === '1' || generated.size > 0 || q.statement !== 'insert',
+    extended: q.extended === '1',
+    maxQuery: q.maxQuery,
+    keyColumns: schema.primaryKey,
+  }
+  for await (const b of adapter.iterateRows(ns, schema.name, { ...ITER_OPTS, schema, utc: q.utc === '1' })) {
+    const keep = b.columns.map((c, i) => (generated.has(c.name) ? -1 : i)).filter((i) => i >= 0)
+    const stmt = adapter.exporter.insert(
+      ns,
+      schema.name,
+      keep.map((i) => b.columns[i]?.name ?? ''),
+      b.rows.map((row) => keep.map((i) => row[i] ?? null)),
+      insertOptions
+    )
+    if (stmt) yield `${stmt}\n\n`
+  }
+  if (lock) yield 'UNLOCK TABLES;\n\n'
+  for (const stmt of adapter.exporter.afterData(ns, schema)) yield `${stmt}\n\n`
+}
+
 async function* sqlBody(
   adapter: DatabaseAdapter,
   ns: Namespace,
@@ -345,45 +446,7 @@ async function* sqlBody(
     programs && everything ? await collectRoutines(adapter, ns, q.stripDefiner === '1', relationBound) : null
   // Views and SQL-standard routines are emitted after every table, in dependency order (decided up front so a
   // PostgreSQL dump can also drop them first, dependents before their dependencies).
-  const late: LateObject[] = []
-  const unreadableViews: string[] = []
-  // Views written as tables of their own (their columns, and their rows as data).
-  const viewTables = new Set<string>()
-  for (const [table, info] of infos) {
-    if (info.kind === 'table' || info.kind === 'sequence') continue
-    if (q.viewsAsTables === '1' && (info.kind === 'view' || info.kind === 'materialized_view')) {
-      viewTables.add(table)
-      continue
-    }
-    // A data-only dump still refreshes its materialized views, in dependency order: listed without text.
-    if (!structure) {
-      if (info.kind === 'materialized_view') late.push({ kind: 'view', name: table, statements: [], text: '' })
-      continue
-    }
-    let created: string[]
-    try {
-      created = await adapter.showCreateTable(ns, table)
-    } catch (err) {
-      // SHOW VIEW privilege missing: named in the dump (like routines) instead of failing the download.
-      if (err instanceof AdapterError && err.code === 'PERMISSION_DENIED') {
-        unreadableViews.push(table)
-        continue
-      }
-      throw err
-    }
-    const statements = created.map((stmt) => (q.stripDefiner === '1' ? adapter.exporter.withoutDefiner(stmt) : stmt))
-    // Like pg_dump: a materialized view is created empty and refreshed once its sources hold their rows (below),
-    // so a structure-only dump followed by a data-only one does not leave it stale.
-    if (info.kind === 'materialized_view' && dump.materializedViews && statements[0])
-      statements[0] = `${statements[0]}\nWITH NO DATA`
-    const all = drops && !dump.dropsInOneSection ? [adapter.exporter.dropIfExists(ns, info), ...statements] : statements
-    late.push({
-      kind: 'view',
-      name: table,
-      statements,
-      text: `${heading(`View: ${commentText(table)}`)}${all.map((stmt) => `${stmt};\n\n`).join('')}`,
-    })
-  }
+  const { late, unreadableViews, viewTables } = await collectViews(adapter, ns, infos, q, heading)
   for (const [name, statements] of routines?.late ?? []) {
     late.push({
       kind: 'routine',
@@ -412,10 +475,7 @@ async function* sqlBody(
     const schema = await adapter.describeTable(ns, table)
     yield heading(`Table: ${commentText(table)}`)
     if (structure) {
-      if (drops) {
-        // A view written as a table replaces a table of that name; PostgreSQL's Drop section has no entry for it.
-        yield `${asTable ? `DROP TABLE IF EXISTS ${quoteIdent(adapter.dialect, table)}` : dump.dropsInOneSection ? '' : adapter.exporter.dropIfExists(ns, schema)}${asTable || !dump.dropsInOneSection ? ';\n' : ''}`
-      }
+      if (drops) yield tableDrop(adapter, ns, schema, asTable)
       const statements = asTable
         ? [createTableFromColumns(adapter.dialect, table, schema.columns)]
         : await adapter.showCreateTable(ns, table, schema)
@@ -426,38 +486,7 @@ async function* sqlBody(
         else yield `${stmt};\n\n`
       }
     }
-    if (q.data === '1' && (schema.kind === 'table' || asTable)) {
-      // Generated columns are computed by the server and rejected in INSERT; identity ALWAYS columns need
-      // OVERRIDING SYSTEM VALUE; sequences are advanced afterwards so the next insert does not collide.
-      const generated = new Set(schema.columns.filter((c) => isGeneratedColumn(c.extra)).map((c) => c.name))
-      const overriding = schema.columns.some((c) => c.extra === 'identity always')
-      // LOCK TABLES is MySQL's, and only where rows are written.
-      const lock = q.lockTables === '1' && dump.lockTables
-      if (lock) yield `LOCK TABLES ${quoteIdent('mysql', table)} WRITE;\n`
-      // Generated columns cannot be written, so a positional VALUES list would be short: names are kept then.
-      const insertOptions = {
-        overriding,
-        kind: q.statement,
-        ignore: q.ignore === '1',
-        columnNames: q.columnNames === '1' || generated.size > 0 || q.statement !== 'insert',
-        extended: q.extended === '1',
-        maxQuery: q.maxQuery,
-        keyColumns: schema.primaryKey,
-      }
-      for await (const b of adapter.iterateRows(ns, table, { ...ITER_OPTS, schema, utc })) {
-        const keep = b.columns.map((c, i) => (generated.has(c.name) ? -1 : i)).filter((i) => i >= 0)
-        const stmt = adapter.exporter.insert(
-          ns,
-          table,
-          keep.map((i) => b.columns[i]?.name ?? ''),
-          b.rows.map((row) => keep.map((i) => row[i] ?? null)),
-          insertOptions
-        )
-        if (stmt) yield `${stmt}\n\n`
-      }
-      if (lock) yield 'UNLOCK TABLES;\n\n'
-      for (const stmt of adapter.exporter.afterData(ns, schema)) yield `${stmt}\n\n`
-    }
+    if (q.data === '1' && (schema.kind === 'table' || asTable)) yield* tableRows(adapter, ns, schema, q)
   }
   if (deferred.length > 0) {
     yield heading('Foreign keys')

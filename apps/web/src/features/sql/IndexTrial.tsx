@@ -13,6 +13,15 @@ import type { IndexTrial as Trial } from './use-index-trial.ts'
 
 const t = locale.plan
 
+/** What the trial is doing, or came to: said as it changes. */
+function trialStatus({ tried, after, measuring, stopping, stopped, progress }: Trial, forecasting: boolean): string {
+  if (forecasting) return t.trialForecasting
+  if (stopping) return t.measureStopping
+  if (measuring) return progress ? t.trialMeasuringOf(progress.at, progress.of) : t.trialMeasuring
+  if (stopped) return t.trialStopped
+  return after && tried ? t.trialDone(tried.name) : ''
+}
+
 /**
  * Trying an index the plan suggests: the candidates (each with why), and once one is made, the run before beside the
  * run after: the whole time, each table's read, whether the server used the index at all, and a way to drop it again.
@@ -39,7 +48,7 @@ export function IndexTrial({
   /** Indexes tried from a plan before (in any browser) still on the tables the plan reads. */
   triedBefore?: readonly { table: string; name: string; online: boolean }[]
 }) {
-  const { tried, after, forecast, measuring, stopping, stopped, error, flow, progress } = trial
+  const { tried, after, forecast, measuring, stopping, error, flow } = trial
   const busy = flow.running || measuring || build.forecasting
   const onlineNote = useId()
   // The stop button goes when the run ends: the focus it had goes to measuring again, never to the page. A blur as it
@@ -51,19 +60,7 @@ export function IndexTrial({
     stopFocused.current = false
     if (document.activeElement === null || document.activeElement === document.body) again.current?.focus()
   }, [measuring])
-  const said = build.forecasting
-    ? t.trialForecasting
-    : stopping
-      ? locale.plan.measureStopping
-      : measuring
-        ? progress
-          ? t.trialMeasuringOf(progress.at, progress.of)
-          : t.trialMeasuring
-        : stopped
-          ? t.trialStopped
-          : after && tried
-            ? t.trialDone(tried.name)
-            : ''
+  const said = trialStatus(trial, build.forecasting)
   // Compared by the medians where runs were kept (the trees are each the last run).
   const beforeMs = runsTime(beforeTimes, before.measured?.ms)
   const afterMs = runsTime(trial.afterTimes, after?.measured?.ms)

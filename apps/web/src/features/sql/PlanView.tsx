@@ -38,6 +38,20 @@ export function plannedStatement(sql: string, dialect: Dialect): { sql: string; 
     : { sql, generic: false, missing: true }
 }
 
+/** Why there is no plan; `generic` when it was asked for any value of the parameters. */
+function PlanFailure({ error, generic }: { error: Error; generic: boolean }) {
+  if (!generic) return <ErrorBox error={error} />
+  // A server before PostgreSQL 16 plans only with the values: said as such, not as a failure.
+  if (isApiError(error, 'UNSUPPORTED')) return <Notice>{t.genericUnsupported}</Notice>
+  // Planned for any value, a parameter's type may not follow from the statement (`SELECT $1`): values mend it.
+  return (
+    <div className="space-y-2">
+      <ErrorBox error={error} />
+      <Notice>{t.genericFailed}</Notice>
+    </div>
+  )
+}
+
 /**
  * The plan of one statement, estimated on the server: the tree as the server gave it, and the tables it reads drawn
  * on their own, lit in the order they are read (full reads apart from reads through an index), with the same story
@@ -98,18 +112,7 @@ export function PlanView({
       ) : plan.isPending || relations.isPending ? (
         <Spinner label={t.loading} />
       ) : plan.isError ? (
-        // A server before PostgreSQL 16 plans only with the values: said as such, not as a failure.
-        statement.generic && isApiError(plan.error, 'UNSUPPORTED') ? (
-          <Notice>{t.genericUnsupported}</Notice>
-        ) : statement.generic ? (
-          // Planned for any value, a parameter's type may not follow from the statement (`SELECT $1`): values mend it.
-          <div className="space-y-2">
-            <ErrorBox error={plan.error} />
-            <Notice>{t.genericFailed}</Notice>
-          </div>
-        ) : (
-          <ErrorBox error={plan.error} />
-        )
+        <PlanFailure error={plan.error} generic={statement.generic} />
       ) : relations.isError ? (
         <ErrorBox error={relations.error} onRetry={() => void relations.refetch()} />
       ) : (
