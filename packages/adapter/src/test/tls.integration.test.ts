@@ -25,7 +25,8 @@ describe.each(targets)('TLS to a server that cannot prove who it is ($dialect)',
     const url = new URL(env ?? fallback)
     const config: ConnectionConfig = {
       dialect,
-      host: url.hostname,
+      // By name: a MySQL server given by address is refused before its certificate is seen.
+      host: url.hostname === '127.0.0.1' ? 'localhost' : url.hostname,
       port: Number(url.port),
       user: decodeURIComponent(url.username),
       password: decodeURIComponent(url.password),
@@ -34,7 +35,10 @@ describe.each(targets)('TLS to a server that cannot prove who it is ($dialect)',
     }
     const adapter = createAdapter(config)
     try {
-      await expect(adapter.ping()).rejects.toMatchObject({ code: 'DB_TLS_FAILED' })
+      await expect(adapter.ping()).rejects.toMatchObject({
+        code: 'DB_TLS_FAILED',
+        detail: expect.not.stringContaining('IP address'),
+      })
     } finally {
       await adapter.close()
     }

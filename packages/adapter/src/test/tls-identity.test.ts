@@ -11,7 +11,7 @@ import { probe } from './tls-probe.ts'
 
 /**
  * Whom the drivers believe. The certificate is checked partly inside mysql2 and the runtime (for an IP address, mysql2
- * passes no server name), so an update of either could loosen it without a line changing here. A stand-in server
+ * passes no server name, which is why the adapter refuses one), so an update of either could loosen it without a line changing here. A stand-in server
  * offers TLS with a certificate and turns down whatever login follows: a client that sends one has believed it.
  *
  * Vitest runs on Node and the product on Bun, whose TLS is another implementation: each case runs on both.
@@ -129,8 +129,9 @@ const cases = (['mysql', 'postgres'] as const).flatMap((dialect) => runtimes.map
 describe.each(cases)('the server a certificate is believed for ($dialect on $runtime)', ({ dialect, run }) => {
   it.each([
     ['localhost', 'name', 'ca', true],
-    ['127.0.0.1', 'address', 'ca', true],
-    // The case that depends on the driver: reached by address, a certificate for "localhost" proves nothing.
+    // PostgreSQL only: with mysql2 the check for an address depends on the runtime, so none is made and none passes.
+    ['127.0.0.1', 'address', 'ca', dialect === 'postgres'],
+    // Reached by address, a certificate for "localhost" proves nothing (Node 22 and 24 took it, through mysql2).
     ['127.0.0.1', 'name', 'ca', false],
     ['localhost', 'address', 'ca', false],
     ['localhost', 'name', 'other', false],

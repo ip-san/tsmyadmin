@@ -1,4 +1,4 @@
-<!-- translated-from: docs/deployment.md sha256:ff981cd100525733d010464de4f50faa382e28cb6428b8f6a4d70aaec22405a4 -->
+<!-- translated-from: docs/deployment.md sha256:af8667be1cab594b6341fa40c1af56688902ddd1e84a73c78d10b8f2b2f8fcb9 -->
 
 # Deployment guide
 
@@ -178,7 +178,8 @@ TSMYADMIN_DB_TLS_HOSTS=db.internal:3306
 TSMYADMIN_DB_TLS_CA=/etc/tsmyadmin/db-ca.pem
 ```
 
-- **Verification cannot be skipped**: the certificate must come from a trusted CA and name the host (or IP address) connected to. When that cannot be established, or the server has no TLS, the connection is refused with `DB_TLS_FAILED` rather than falling back to plain text. The cause is in the log, as `reason` on `login.failed`
+- **Verification cannot be skipped**: the certificate must come from a trusted CA and name the host connected to. When that cannot be established, or the server has no TLS, the connection is refused with `DB_TLS_FAILED` rather than falling back to plain text. The cause is in the log, as `reason` on `login.failed`
+- **Name MySQL / MariaDB servers by host name**: for an IP address the driver cannot reliably match the name in the certificate, so the login is refused with `DB_TLS_FAILED`. PostgreSQL can be reached by IP address when the certificate names that address
 - **Managed databases** (RDS and others) often use a CA of their own: pass the CA file the service publishes as `TSMYADMIN_DB_TLS_CA`
 - **The certificate MySQL generates for itself will not do**, because it names no host. Create one that does and configure the server with it
 - **MySQL 8 and later without TLS**: in production, signing in to anything but a loopback address is refused with `DB_TLS_REQUIRED` (with the default authentication, `caching_sha2_password`). Setting up TLS is the proper answer. Where the path cannot be intercepted, such as a Docker network on the same host or a VPN, `TSMYADMIN_MYSQL_KEY_RETRIEVAL=1` allows it (and warns at startup as `config.mysql_key_retrieval`). While the server remembers a password no public key is needed, so a login may succeed without the setting; once it forgets, after a database restart for example, the login is refused

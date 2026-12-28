@@ -16,6 +16,11 @@ describe('mysqlTransport', () => {
     })
   })
 
+  it.each(['10.0.0.5', '::1'])('refuses %s before connecting: the driver cannot check a certificate for it', (host) => {
+    expect(() => mysqlTransport({ ...my, host, tls: {} })).toThrow(expect.objectContaining({ code: 'DB_TLS_FAILED' }))
+    expect(mysqlTransport({ ...my, host })).not.toHaveProperty('ssl')
+  })
+
   it('asks for the public key without TLS only when told to, and never with it', () => {
     expect(mysqlTransport(my)).toEqual({ allowPublicKeyRetrieval: false })
     expect(mysqlTransport({ ...my, allowPublicKeyRetrieval: true })).toEqual({ allowPublicKeyRetrieval: true })

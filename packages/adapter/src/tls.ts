@@ -1,3 +1,4 @@
+import { isIP } from 'node:net'
 import tls from 'node:tls'
 import { AdapterError, type ConnectionConfig } from './types.ts'
 
@@ -9,6 +10,15 @@ import { AdapterError, type ConnectionConfig } from './types.ts'
  */
 export function mysqlTransport(config: ConnectionConfig) {
   if (config.tls) {
+    // mysql2 gives the runtime no name to check for an IP address, and takes no check of ours. Node 22 and 24 then
+    // compare the certificate with "localhost" and would send the password to whoever holds one for that name.
+    if (isIP(config.host) !== 0) {
+      throw new AdapterError(
+        'DB_TLS_FAILED',
+        'No trusted TLS connection to the database server could be made',
+        'A MySQL server must be reached by host name, not IP address, for its certificate to be checked'
+      )
+    }
     const { ca } = config.tls
     return { ssl: { rejectUnauthorized: true, verifyIdentity: true, ...(ca ? { ca } : {}) } }
   }
