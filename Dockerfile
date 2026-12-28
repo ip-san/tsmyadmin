@@ -1,5 +1,5 @@
 # Single-image deployment: Hono API serves the built SPA from apps/web/dist.
-FROM oven/bun:1.4 AS build
+FROM oven/bun:1.5 AS build
 WORKDIR /app
 COPY package.json bun.lock ./
 COPY apps/api/package.json apps/api/
@@ -10,7 +10,7 @@ RUN bun install --frozen-lockfile
 COPY . .
 RUN bun run build
 
-FROM oven/bun:1.4-slim AS runtime
+FROM oven/bun:1.5-slim AS runtime
 ARG VERSION=0.1.0
 ARG GIT_SHA=unknown
 ARG BUILD_DATE=unknown

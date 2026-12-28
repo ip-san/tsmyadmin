@@ -1,4 +1,4 @@
-<!-- translated-from: README.md sha256:35cfd378534f64cc99ea2c973b01769522c4174ff7024ee20e8dbeb9c58737b0 -->
+<!-- translated-from: README.md sha256:7c7b3532c3518d1c84ebe436f4f15e6eb4d9536cd2b851a3ca426eaf06db4a68 -->
 
 # tsmyadmin
 
@@ -76,7 +76,7 @@ A single container, with the API serving the SPA. You must list the `host:port` 
 
 ## Developing this repository
 
-You need **Bun 1.4 or newer** (CI uses 1.4.0), **Docker** (Compose v2; `db:up` uses `docker compose up --wait`) and **Node** (the check scripts such as `bun run check` run on Node). No `.env` is required. Sessions are in memory and the allowed hosts are `127.0.0.1,localhost` by default (the variables are listed in `.env.example` and [docs/en/deployment.md](docs/en/deployment.md)).
+You need **Bun 1.4 or newer** (CI uses 1.5.0), **Docker** (Compose v2; `db:up` uses `docker compose up --wait`) and **Node** (the check scripts such as `bun run check` run on Node). No `.env` is required. Sessions are in memory and the allowed hosts are `127.0.0.1,localhost` by default (the variables are listed in `.env.example` and [docs/en/deployment.md](docs/en/deployment.md)).
 
 ```bash
 bun install
