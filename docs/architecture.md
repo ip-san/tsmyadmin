@@ -114,7 +114,7 @@ classDiagram
 
 - **契約の同一性は conformance テストが保証します。** `packages/adapter/src/test/conformance.ts` は 1 つのスイートを MySQL と PostgreSQL の両方に対して実行します（スイートは、グループごとの `test/conformance/*.ts` に分かれており、`conformance.ts` が元の順番で呼びます。あとのテストは前のテストが残したものを使うので、順番は変えません）。`ADAPTER_METHOD_NAMES` に載ったメソッドすべてに `describe('<method>')` があることは `test/spec-consistency.test.ts` が検査するので、載せた時点で自動的に両方言のテストになります。
 - **SQL の組み立て**: 識別子は `quoteIdent` / `quoteTable`、値は `Params` のプレースホルダ。文字列補間が許されるファイルは `scripts/check-sql-safety.mjs` の許可リストが唯一の正です。
-- **字句解析は 1 か所**: `sql/split.ts` が公開するのは `splitStatements` / `stripComments` / `stripLeadingComments` / `setAssignments`（MySQL の `SET` 文から代入を取り出す。インポートの autocommit 判定が使う）の 4 つで、文の分割・先頭コメント除去・監査ログのマスクはすべてこれを通ります。リテラル・コメント・方言差（`#` は MySQL のみ、PostgreSQL はブロックコメントが入れ子、`E'…'` のエスケープ、`$tag$`）を知っているのは内部の `scanToken` だけです。なお読み取り文の判定（`base.ts` の `stripLiterals`）と監査ログのパスワード照合は、速度優先で別の正規表現を使っています。詳しくは下の「字句解析と文の分割」を参照。
+- **字句解析は 1 か所**: `sql/split.ts` が公開するのは `splitStatements`（1 文ずつ読む `statementSteps` も同じ走査）/ `stripComments` / `stripLeadingComments` / `setAssignments`（MySQL の `SET` 文から代入を取り出す。インポートの autocommit 判定が使う）の 4 つで、文の分割・先頭コメント除去・監査ログのマスクはすべてこれを通ります。リテラル・コメント・方言差（`#` は MySQL のみ、PostgreSQL はブロックコメントが入れ子、`E'…'` のエスケープ、`$tag$`）を知っているのは内部の `scanToken` だけです。なお読み取り文の判定（`base.ts` の `stripLiterals`）と監査ログのパスワード照合は、速度優先で別の正規表現を使っています。詳しくは下の「字句解析と文の分割」を参照。
 
 ### 字句解析と文の分割
 
@@ -131,7 +131,7 @@ classDiagram
 | `SET sql_mode` | MySQL の `NO_BACKSLASH_ESCAPES` を追跡し、以降のリテラル解釈を切り替える（`@saved` 変数・`REPLACE`・`CONCAT` 経由も） |
 | 途中で終わるファイル | `state.unterminated` で「コメントや文字列の途中で終わった」ことを返す |
 
-**なぜ 1 度しか走査しないか** — 64 MB のダンプを複数回トークン化するとイベントループが数百 ms 単位で止まり、他の利用者のリクエストが待たされます。インポートは分割済みの結果を `ExecuteOptions.statements` でアダプターに渡します。
+**大きなスクリプトは配列にしない** — 64 MB のダンプの走査は約 1 秒かかり、文の配列はダンプの数倍のメモリを使います。インポートとスナップショットは `statementSteps` で 1 文ずつ読み、合間にほかのリクエストへ順番を譲ります（`apps/api/src/lib/pace.ts`）。
 
 ### 値のワイヤー形式
 
@@ -284,22 +284,22 @@ flowchart TD
 
 ダンプの出力は続く段で仕上げます（`lib/export-package.ts`）: ファイル名のテンプレート → 文字コード（書き出した文字を読み戻して比べ、表せない文字は `?` にせずエクスポートを止める）→ gzip / ZIP（どちらもストリームのまま。ZIP は `lib/zip.ts`）。行の範囲は `iterateRows` だけを差し替えたアダプター（`withRowRange`）で、どの形式にも同じ効き方をします。形式ごとの本体は `export.ts`（SQL・CSV・JSON・XML・YAML）、`export-documents.ts`（Markdown・LaTeX・Texy!・MediaWiki・HTML）、`export-office.ts`（ODS・ODT・DOCX）です。
 
-インポートは 1 回だけ字句解析し、ラッパー文を前後に足して 1 スクリプトとして実行します。
+SQL のインポートは、文を数えてから、もう一度読みながら 1 文ずつ実行します。ラッパー文を前後に足し、1 スクリプトとして扱います。
 
 ```mermaid
 flowchart LR
   file["アップロード"] --> dec["decodeUpload<br/>UTF-8 検証"]
-  dec --> split["splitStatements<br/>1 回だけ分割"]
+  dec --> split["statementSteps<br/>1 回目: 数えて終わり方を見る"]
   split --> wrap["wrapScript<br/>FK 無効化 / BEGIN / 終端子 / COMMIT"]
-  wrap --> exec["executeSql<br/>分割済みの文を渡す"]
+  wrap --> exec["executeSql<br/>2 回目: 読みながら実行"]
   exec --> prog["onResult → 進捗 NDJSON"]
-  exec --> sum["summariseRun<br/>文単位で集計"]
+  exec --> sum["RunSummary<br/>来た順に集計"]
   sum --> warn["runWarnings<br/>CANCELLED / ROLLED_BACK…"]
 ```
 
 アップロードは `import-run.ts` の `prepareImport` が先に開きます（gzip・ZIP を展開し、文字コードを UTF-8 に直す。展開後の大きさに上限）。その先は SQL が `importSql`、そのほか（CSV・ODS・XML・MediaWiki の表）が `importRows` で、後者は形式ごとの読み手が `RowsSource`（見出し + 行）に揃えるので、テーブルの作成（値から型を推定）・重複キーの扱い・行の飛ばし方は 1 か所です。サーバー全体のインポートは同じ経路を、データベースを持たない名前空間（`serverNamespace`）で走らせます。
 
-**なぜ 1 回だけ分割するか** — 64 MB のダンプを複数回トークン化するとイベントループが数百 ms 単位で止まり、他の利用者のリクエストが待たされるためです（`ExecuteOptions.statements` で分割結果をアダプターに渡します）。
+**なぜ 2 回読むか** — 進捗の全体数と、閉じていないコメントや空のファイルの拒否は、実行の前に要ります。読み直しは 64 MB で約 1 秒ですが、文も結果も溜めずに済みます（`ExecuteOptions.statements` に読みながら渡し、`keepResults: false` で結果を返させません）。行の取り込みも同じ考えで、使うたびにファイルを読み直します。
 
 ## 7. 画面側
 

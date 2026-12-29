@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { countStatements, setAssignments, splitStatements, stripComments, stripLeadingComments } from './split.ts'
+import { scriptEnd } from '../test/script-end.ts'
+import { setAssignments, splitStatements, stripComments, stripLeadingComments } from './split.ts'
 
 /**
  * The details of how the splitter reads a script, one at a time: what ends a literal or a comment, what is code and
@@ -7,11 +8,6 @@ import { countStatements, setAssignments, splitStatements, stripComments, stripL
  * pin the edges a mutation run found no test noticed (a quote that ends one position early, a comment that stays open).
  */
 const sqls = (input: string, dialect: 'mysql' | 'postgres') => splitStatements(input, dialect).map((s) => s.sql)
-const stateOf = (input: string, dialect: 'mysql' | 'postgres') => {
-  const state: { delimiter?: string; unterminated?: boolean } = {}
-  splitStatements(input, dialect, state)
-  return state
-}
 
 /** Whether a backslash is a plain character after `prefix`: the script after it splits at `'a\'` only then. */
 const noBackslashAfter = (prefix: string) => {
@@ -119,8 +115,8 @@ describe('where a literal ends', () => {
 
   it('reports a literal that is never closed, and takes the rest of the text into it', () => {
     expect(sqls("SELECT 'open; SELECT 2", 'mysql')).toEqual(["SELECT 'open; SELECT 2"])
-    expect(stateOf("SELECT 'open; SELECT 2", 'mysql').unterminated).toBe(true)
-    expect(stateOf("SELECT 'closed'; SELECT 2", 'mysql').unterminated).toBe(false)
+    expect(scriptEnd("SELECT 'open; SELECT 2", 'mysql').unterminated).toBe(true)
+    expect(scriptEnd("SELECT 'closed'; SELECT 2", 'mysql').unterminated).toBe(false)
   })
 })
 
@@ -148,7 +144,7 @@ describe('PostgreSQL dollar quotes', () => {
   })
 
   it('reports one that is never closed', () => {
-    expect(stateOf('SELECT $a$ open; SELECT 2', 'postgres').unterminated).toBe(true)
+    expect(scriptEnd('SELECT $a$ open; SELECT 2', 'postgres').unterminated).toBe(true)
     expect(sqls('SELECT $a$ open; SELECT 2', 'postgres')).toHaveLength(1)
   })
 })
@@ -159,14 +155,14 @@ describe('where a comment ends', () => {
     // Nested: the second `/*` opens a comment inside the first, so one `*/` closes only the inner one and the rest of
     // the text is still comment (nothing to run). On MySQL the first `*/` ends it.
     expect(sqls('/* a /* b */ SELECT 1; SELECT 2', 'postgres')).toEqual([])
-    expect(stateOf('/* a /* b */ SELECT 1; SELECT 2', 'postgres').unterminated).toBe(true)
+    expect(scriptEnd('/* a /* b */ SELECT 1; SELECT 2', 'postgres').unterminated).toBe(true)
     expect(sqls('/* a /* b */ SELECT 1; SELECT 2', 'mysql')).toEqual(['/* a /* b */ SELECT 1', 'SELECT 2'])
     expect(sqls('/* a /* b */ c */ SELECT 1; SELECT 2', 'postgres')).toEqual(['/* a /* b */ c */ SELECT 1', 'SELECT 2'])
   })
 
   it('reports a block comment that is never closed', () => {
-    expect(stateOf('SELECT 1 /* open', 'mysql').unterminated).toBe(true)
-    expect(stateOf('SELECT 1 /* closed */', 'mysql').unterminated).toBe(false)
+    expect(scriptEnd('SELECT 1 /* open', 'mysql').unterminated).toBe(true)
+    expect(scriptEnd('SELECT 1 /* closed */', 'mysql').unterminated).toBe(false)
   })
 
   it('ends a line comment at its line break, or at the end of the text', () => {
@@ -367,9 +363,9 @@ describe('what sits between statements', () => {
   })
 
   it('reports the delimiter in force when the text ends, and the default one after DELIMITER ;', () => {
-    expect(stateOf('DELIMITER //\nSELECT 1//', 'mysql').delimiter).toBe('//')
-    expect(stateOf('DELIMITER //\nSELECT 1//\nDELIMITER ;\n', 'mysql').delimiter).toBe(';')
-    expect(stateOf('SELECT 1;', 'mysql').delimiter).toBe(';')
+    expect(scriptEnd('DELIMITER //\nSELECT 1//', 'mysql').delimiter).toBe('//')
+    expect(scriptEnd('DELIMITER //\nSELECT 1//\nDELIMITER ;\n', 'mysql').delimiter).toBe(';')
+    expect(scriptEnd('SELECT 1;', 'mysql').delimiter).toBe(';')
   })
 })
 
@@ -396,9 +392,9 @@ describe('COPY … FROM stdin', () => {
 
   it('reports a block that never ends, and keeps what there is', () => {
     const script = 'COPY t FROM stdin;\n1\n2'
-    expect(stateOf(script, 'postgres').unterminated).toBe(true)
+    expect(scriptEnd(script, 'postgres').unterminated).toBe(true)
     expect(sqls(script, 'postgres')).toEqual(['COPY t FROM stdin\n1\n2'])
-    expect(stateOf('COPY t FROM stdin;\n1\n\\.\n', 'postgres').unterminated).toBe(false)
+    expect(scriptEnd('COPY t FROM stdin;\n1\n\\.\n', 'postgres').unterminated).toBe(false)
   })
 
   it('does not take text that only looks like one for a COPY block, or a MySQL script for one', () => {
@@ -444,10 +440,12 @@ describe('line numbers, and counting', () => {
     ])
   })
 
-  it('counts the statements without keeping them, the same as splitting', () => {
-    const script = "SELECT 1;\nCOPY t FROM stdin;\n1\n\\.\n-- c\nSELECT 'x;y';"
-    expect(countStatements(script, 'postgres')).toBe(splitStatements(script, 'postgres').length)
-    expect(countStatements('', 'mysql')).toBe(0)
+  it('says how many lines a script has, whatever its last ones hold', () => {
+    const lines = (sql: string) => scriptEnd(sql, 'postgres').lines
+    expect(lines('')).toBe(1)
+    expect(lines('SELECT 1;\n\n-- c\n')).toBe(4)
+    expect(lines("SELECT 'a\nb';\nCOPY t FROM stdin;\n1\n\\.\n")).toBe(6)
+    expect(scriptEnd('DELIMITER //\nSELECT 1//\n', 'mysql').lines).toBe(3)
   })
 })
 
@@ -478,16 +476,16 @@ describe('text that is only a literal that is never closed', () => {
       ['$a$ open', 'postgres'],
     ] as const) {
       expect(sqls(text, dialect), text).toEqual([text])
-      expect(stateOf(text, dialect).unterminated, text).toBe(true)
+      expect(scriptEnd(text, dialect).unterminated, text).toBe(true)
     }
     expect(stripLeadingComments("'open", 'mysql')).toBe("'open")
   })
 
   it('is reported as closed once it is, whichever kind it is', () => {
-    expect(stateOf('SELECT $$ x $$', 'postgres').unterminated).toBe(false)
-    expect(stateOf('SELECT "x"', 'postgres').unterminated).toBe(false)
-    expect(stateOf('SELECT 1 -- a comment', 'mysql').unterminated).toBe(false)
-    expect(stateOf('SELECT 1 # a comment', 'mysql').unterminated).toBe(false)
+    expect(scriptEnd('SELECT $$ x $$', 'postgres').unterminated).toBe(false)
+    expect(scriptEnd('SELECT "x"', 'postgres').unterminated).toBe(false)
+    expect(scriptEnd('SELECT 1 -- a comment', 'mysql').unterminated).toBe(false)
+    expect(scriptEnd('SELECT 1 # a comment', 'mysql').unterminated).toBe(false)
   })
 })
 
@@ -506,7 +504,7 @@ describe('the edges of the client commands and of SET', () => {
   it('takes the end of a COPY block at the end of the text as its end', () => {
     const script = 'COPY t FROM stdin;\n1\n\\.'
     expect(sqls(script, 'postgres')).toEqual(['COPY t FROM stdin\n1\n\\.'])
-    expect(stateOf(script, 'postgres').unterminated).toBe(false)
+    expect(scriptEnd(script, 'postgres').unterminated).toBe(false)
   })
 
   it('takes a psql meta-command at the end of the text, without its trailing blanks or carriage return', () => {

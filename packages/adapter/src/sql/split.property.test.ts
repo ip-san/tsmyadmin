@@ -1,8 +1,9 @@
 import type { Dialect } from '@tsmyadmin/shared'
 import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
+import { scriptEnd } from '../test/script-end.ts'
 import { lexicalRules } from './lexical-rules.ts'
-import { countStatements, splitStatements, stripComments } from './split.ts'
+import { splitStatements, stripComments } from './split.ts'
 
 /**
  * Properties of the splitter, for both servers: scripts are built from tokens the server reads one way only (code,
@@ -185,11 +186,14 @@ describe('splitStatements (properties)', () => {
     it(`gives back the statements a script was made of, with the line each starts on (${dialect})`, () => {
       fc.assert(
         fc.property(script(dialect), ({ text, statements, starts }) => {
-          const state: { delimiter?: string; unterminated?: boolean } = {}
-          const out = splitStatements(text, dialect, state)
+          const out = splitStatements(text, dialect)
           expect(out.map((s) => s.sql)).toEqual(statements)
           expect(out.map((s) => s.line)).toEqual(starts.map((at) => linesBefore(text, at)))
-          expect(state).toEqual({ delimiter: ';', unterminated: false })
+          expect(scriptEnd(text, dialect)).toEqual({
+            delimiter: ';',
+            unterminated: false,
+            lines: text.split('\n').length,
+          })
         }),
         params
       )
@@ -202,10 +206,9 @@ describe('splitStatements (properties)', () => {
           const closer = open === '/*' ? '*/' : open === "E'" ? "'" : open
           fc.pre(!rest.includes(closer) && !(open === "E'" && rest.includes('\\')))
           const tail = `SELECT ${open}${rest}; SELECT 2;`
-          const state: { unterminated?: boolean } = {}
-          const out = splitStatements(text + tail, dialect, state)
+          const out = splitStatements(text + tail, dialect)
           expect(out.map((s) => s.sql)).toEqual([...statements, tail.trim()])
-          expect(state.unterminated).toBe(true)
+          expect(scriptEnd(text + tail, dialect).unterminated).toBe(true)
         }),
         params
       )
@@ -223,7 +226,7 @@ describe('splitStatements (properties)', () => {
       )
     })
 
-    it(`never throws, and counts what it splits (${dialect})`, () => {
+    it(`never throws, and counts the lines (${dialect})`, () => {
       const anyText = fc.oneof(
         fc.string({ unit: 'binary', maxLength: 60 }),
         fc
@@ -234,8 +237,8 @@ describe('splitStatements (properties)', () => {
       )
       fc.assert(
         fc.property(anyText, (text) => {
-          const out = splitStatements(text, dialect, {})
-          expect(countStatements(text, dialect)).toBe(out.length)
+          const out = splitStatements(text, dialect)
+          expect(scriptEnd(text, dialect).lines).toBe(text.split('\n').length)
           // No blank statement (a COPY block keeps its data as it is, trailing whitespace included).
           for (const s of out) expect(s.sql.trim()).not.toBe('')
           expect(out.every((s, k) => k === 0 || s.line >= (out[k - 1] as { line: number }).line)).toBe(true)

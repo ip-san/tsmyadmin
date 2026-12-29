@@ -264,45 +264,46 @@ function trackSqlMode(statement: string, current: boolean, saved: Map<string, bo
  * `DELIMITER xx` command (a line on its own; `DELIMITER ;` restores the default) so stored routines can be pasted as-is.
  * Chunks that contain only comments/whitespace are dropped.
  */
-export function splitStatements(
-  input: string,
-  dialect: Dialect,
-  /**
-   * Receives the statement delimiter in force when the input ends (`;` unless a DELIMITER line changed it) and
-   * whether the input ended inside a literal, comment or COPY block (whatever follows would be swallowed).
-   */
-  state?: { delimiter?: string; unterminated?: boolean }
-): Statement[] {
-  const splitter = new Splitter(input, dialect, true).run()
-  if (state) {
-    state.delimiter = splitter.delimiter
-    state.unterminated = splitter.unterminated
-  }
-  return splitter.statements
+export function splitStatements(input: string, dialect: Dialect): Statement[] {
+  const statements: Statement[] = []
+  for (const st of statementSteps(input, dialect)) if (st) statements.push(st)
+  return statements
+}
+
+/** What is known of a script once all of it was read. */
+export interface ScriptEnd {
+  /** The statement delimiter in force where the input ends (`;` unless a DELIMITER line changed it). */
+  delimiter: string
+  /** The input ends inside a literal, comment or COPY block: whatever follows would be swallowed. */
+  unterminated: boolean
+  /** How many lines the input has. */
+  lines: number
 }
 
 /**
- * How many statements `splitStatements` would return, without keeping them. A dump of 64 MB has well over a million,
- * and it is the array of them, not the count, that costs the memory (several times the size of the dump).
+ * The statements `splitStatements` returns, one by one as they are read, for a script too large to hold them all: a
+ * dump of 64 MB has well over a million, and the array of them weighs several times the dump. A `null` is a point
+ * where the reader may be paused, with no statement to hand over yet.
  */
-export function countStatements(input: string, dialect: Dialect): number {
-  return new Splitter(input, dialect, false).run().count
+export function* statementSteps(input: string, dialect: Dialect): Generator<Statement | null, ScriptEnd> {
+  const splitter = new Splitter(input, dialect)
+  yield* splitter.steps()
+  return splitter.end
 }
 
 /** What is before the cursor on its line is blank: where a client command may start. */
 const LINE_START = /(?:^|\n)[ \t]*$/
 
-/**
- * The scan behind both: one pass over the script, with the cursor (`i`) always between two tokens. `keepAll` false
- * holds only the last statement (a COPY block's data is added to it).
- */
+/** How many tokens the splitter reads before it lets its reader pause. */
+const STEP = 1000
+
+/** The scan behind both: one pass over the script, with the cursor (`i`) always between two tokens. */
 class Splitter {
-  readonly statements: Statement[] = []
-  count = 0
   /** The statement delimiter in force (a DELIMITER line changes it). */
-  delimiter = ';'
-  /** The input ended inside a literal, comment or COPY block. */
-  unterminated = false
+  private delimiter = ';'
+  private unterminated = false
+  /** The statement just read, until it is handed over: a COPY block's only once its data was added to it. */
+  private ready: Statement | null = null
 
   private readonly rules: ReturnType<typeof lexicalRules>
   private i = 0
@@ -326,28 +327,31 @@ class Splitter {
 
   constructor(
     private readonly input: string,
-    private readonly dialect: Dialect,
-    private readonly keepAll: boolean
+    private readonly dialect: Dialect
   ) {
     this.rules = lexicalRules(dialect)
   }
 
-  run(): this {
+  *steps(): Generator<Statement | null, void> {
     const { input } = this
+    let tokens = 0
     while (this.i < input.length) {
+      if (++tokens % STEP === 0) yield null
       const ch = input[this.i] as string
       if (this.copyData) this.readCopyData()
       else if (!this.readMetaCommand(ch) && !this.skipLeadingBlank(ch) && !this.readDelimiterCommand(ch))
         this.readCode(ch)
+      if (this.ready && !this.copyData) {
+        yield this.ready
+        this.ready = null
+      }
     }
     this.flush(input.length)
-    return this
+    if (this.ready) yield this.ready
   }
 
-  private emit(statement: Statement): void {
-    this.count++
-    if (!this.keepAll) this.statements.length = 0
-    this.statements.push(statement)
+  get end(): ScriptEnd {
+    return { delimiter: this.delimiter, unterminated: this.unterminated, lines: this.line }
   }
 
   /** Ends the statement being read at `end`; one of only comments and blanks is dropped. */
@@ -357,7 +361,7 @@ class Splitter {
       // pg_dump / mysqldump put a comment block above every statement: errors point at the code below it.
       const body = stripLeadingComments(sql, this.dialect)
       const lead = sql.slice(0, sql.length - body.length)
-      this.emit({ sql, line: this.startLine + lead.split('\n').length - 1 })
+      this.ready = { sql, line: this.startLine + lead.split('\n').length - 1 }
       if (this.rules.tracksSqlMode) this.noBackslash = trackSqlMode(sql, this.noBackslash, this.savedModes)
       if (this.rules.copyFromStdin && COPY_FROM_STDIN.test(body)) this.copyData = true
     }
@@ -385,9 +389,9 @@ class Splitter {
     const m = /(?:^|\n)\\\.[ \t]*(?:\r?\n|$)/.exec(input.slice(from))
     const stop = m ? from + m.index + m[0].length : input.length
     if (!m) this.unterminated = true
-    const last = this.statements[this.statements.length - 1]
+    const { ready } = this
     // The terminator line itself is kept (`\.`), minus its line ending, so the executor can find the block's end.
-    if (last) last.sql = `${last.sql}\n${withoutLineEnd(input.slice(from, stop))}`
+    if (ready) ready.sql = `${ready.sql}\n${withoutLineEnd(input.slice(from, stop))}`
     this.skipTo(stop)
     this.startHere()
   }
@@ -404,7 +408,7 @@ class Splitter {
     const stop = end < 0 ? this.input.length : end
     const command = this.input.slice(this.i, stop).trim()
     // pg_dump ≥ 17.6 brackets the file in \restrict / \unrestrict, which only psql understands: no-ops here.
-    if (!/^\\(?:un)?restrict\b/.test(command)) this.emit({ sql: command, line: this.line })
+    if (!/^\\(?:un)?restrict\b/.test(command)) this.ready = { sql: command, line: this.line }
     this.skipTo(stop)
     this.startHere()
     return true

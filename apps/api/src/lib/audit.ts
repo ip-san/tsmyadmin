@@ -2,6 +2,7 @@ import {
   ADAPTER_METHOD_NAMES,
   AdapterError,
   type DatabaseAdapter,
+  type ExecuteOptions,
   splitStatements,
   stripComments,
 } from '@tsmyadmin/adapter'
@@ -179,6 +180,19 @@ function scrub(fields: Record<string, unknown>, secrets: string[]): Record<strin
   return out
 }
 
+/** The results of a run that returns none (`keepResults: false`), counted as they pass; null for any other run. */
+function tallyResults(args: unknown[]) {
+  const options = args[2] as ExecuteOptions | undefined
+  if (options?.keepResults !== false) return null
+  const counts = { statements: 0, errors: 0 }
+  const onResult: ExecuteOptions['onResult'] = (r, index) => {
+    counts.statements++
+    if (r.kind === 'error') counts.errors++
+    return options.onResult?.(r, index)
+  }
+  return { args: [args[0], args[1], { ...options, onResult }], counts }
+}
+
 /**
  * Wraps an adapter so every mutating call is written to the audit log with the session's identity, the request id,
  * the outcome and a value-free summary. Read-only methods pass through untouched.
@@ -204,10 +218,14 @@ export function withAudit(adapter: DatabaseAdapter, who: SessionInfo, logger: Lo
           ...scrub(summarise(method, args, who.dialect), ctx?.redact ?? []),
         }
         try {
-          const result = await (value as (...a: unknown[]) => Promise<unknown>).apply(target, args)
+          const tally = method === 'executeSql' ? tallyResults(args) : null
+          const result = await (value as (...a: unknown[]) => Promise<unknown>).apply(target, tally?.args ?? args)
           const outcome =
             method === 'executeSql' && Array.isArray(result)
-              ? { statements: result.length, errors: result.filter((r) => r?.kind === 'error').length }
+              ? (tally?.counts ?? {
+                  statements: result.length,
+                  errors: result.filter((r) => r?.kind === 'error').length,
+                })
               : method === 'insertRows' && result && typeof result === 'object' && 'affectedRows' in result
                 ? { rows: (result as { affectedRows: number }).affectedRows }
                 : {}

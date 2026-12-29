@@ -1,4 +1,4 @@
-<!-- translated-from: docs/architecture.md sha256:f4c67359a8f684f158846015ade07c836c180ffaeea08996ca15dd48e7bf4309 -->
+<!-- translated-from: docs/architecture.md sha256:af95f774543f7ae80e9cc809d30a104b1dc8419d8ed31de1df117e57a1ad5ae1 -->
 
 # Architecture
 
@@ -116,7 +116,7 @@ classDiagram
 
 - **The conformance suite is what guarantees the contract is the same.** `packages/adapter/src/test/conformance.ts` runs one suite against both MySQL and PostgreSQL (the suite is split into a file per group in `test/conformance/*.ts`, which `conformance.ts` calls in the original order; a later test uses what an earlier one left, so the order stays). `test/spec-consistency.test.ts` checks that every method listed in `ADAPTER_METHOD_NAMES` has a `describe('<method>')`, so listing a method makes it tested on both dialects automatically.
 - **Building SQL**: identifiers go through `quoteIdent` / `quoteTable`, values through `Params` placeholders. The allowlist in `scripts/check-sql-safety.mjs` is the authority on which files may interpolate strings at all.
-- **Lexing happens in one place**: `sql/split.ts` exports four things — `splitStatements`, `stripComments`, `stripLeadingComments` and `setAssignments` (which pulls the assignments out of a MySQL `SET`, used to decide autocommit during an import) — and splitting statements, stripping leading comments and masking the audit log all go through them. Only the internal `scanToken` knows about literals, comments and the dialect differences (`#` is MySQL only; PostgreSQL nests block comments, has `E'…'` escapes and `$tag$`). Deciding whether a statement reads (`stripLiterals` in `base.ts`) and matching passwords for the audit log use separate regular expressions, for speed. See *Lexing and splitting statements* below.
+- **Lexing happens in one place**: `sql/split.ts` exports four things — `splitStatements` (`statementSteps`, one statement at a time, is the same scan), `stripComments`, `stripLeadingComments` and `setAssignments` (which pulls the assignments out of a MySQL `SET`, used to decide autocommit during an import) — and splitting statements, stripping leading comments and masking the audit log all go through them. Only the internal `scanToken` knows about literals, comments and the dialect differences (`#` is MySQL only; PostgreSQL nests block comments, has `E'…'` escapes and `$tag$`). Deciding whether a statement reads (`stripLiterals` in `base.ts`) and matching passwords for the audit log use separate regular expressions, for speed. See *Lexing and splitting statements* below.
 
 ### Lexing and splitting statements
 
@@ -133,7 +133,7 @@ classDiagram
 | `SET sql_mode` | MySQL's `NO_BACKSLASH_ESCAPES` is tracked and switches how later literals are read (including through a `@saved` variable, `REPLACE` and `CONCAT`) |
 | A file that stops mid-way | `state.unterminated` reports that it ended inside a comment or a string |
 
-**Why it scans only once** — tokenising a 64 MB dump several times stalls the event loop for hundreds of milliseconds at a time, which makes other users wait. An import hands the already-split result to the adapter through `ExecuteOptions.statements`.
+**A large script never becomes an array** — scanning a 64 MB dump takes about a second, and the array of its statements weighs several times the dump. Imports and snapshots read one statement at a time with `statementSteps` and let other requests run in between (`apps/api/src/lib/pace.ts`).
 
 ### How values go over the wire
 
@@ -286,22 +286,22 @@ flowchart TD
 
 The dump is finished by later stages (`lib/export-package.ts`): the file name template → the character set (what was written is decoded again and compared, so a character the set cannot hold stops the export instead of turning into `?`) → gzip / ZIP (both stay streams; the ZIP writer is `lib/zip.ts`). A row range is an adapter with only `iterateRows` replaced (`withRowRange`), so every format takes it the same way. The body of each format lives in `export.ts` (SQL, CSV, JSON, XML, YAML), `export-documents.ts` (Markdown, LaTeX, Texy!, MediaWiki, HTML) and `export-office.ts` (ODS, ODT, DOCX).
 
-Importing lexes once, adds wrapper statements around the script and runs the whole thing as one.
+A SQL import counts the statements, then reads the file again and runs them one by one. Wrapper statements go around the file, and the whole is treated as one script.
 
 ```mermaid
 flowchart LR
   file["Upload"] --> dec["decodeUpload<br/>validate UTF-8"]
-  dec --> split["splitStatements<br/>split once"]
+  dec --> split["statementSteps<br/>first pass: count, see how it ends"]
   split --> wrap["wrapScript<br/>disable FKs / BEGIN / terminator / COMMIT"]
-  wrap --> exec["executeSql<br/>hand it the split statements"]
+  wrap --> exec["executeSql<br/>second pass: run while reading"]
   exec --> prog["onResult → progress NDJSON"]
-  exec --> sum["summariseRun<br/>tally per statement"]
+  exec --> sum["RunSummary<br/>tally as results come"]
   sum --> warn["runWarnings<br/>CANCELLED / ROLLED_BACK…"]
 ```
 
 An upload is opened first by `prepareImport` in `import-run.ts` (gzip and ZIP unpacked, the character set turned into UTF-8, the unpacked size capped). After that SQL goes to `importSql` and the rest (CSV, ODS, XML and MediaWiki tables) to `importRows`; a reader per format turns the file into a `RowsSource` (a heading plus rows), so creating the table (types inferred from the values), the duplicate-key choice and skipping rows are each in one place. The server-level import runs the same path in a namespace that has no database (`serverNamespace`).
 
-**Why it splits only once** — tokenising a 64 MB dump several times stalls the event loop for hundreds of milliseconds at a time, which makes other users wait (`ExecuteOptions.statements` hands the split result to the adapter).
+**Why it reads twice** — the total for the progress bar, and refusing an empty file or one that ends inside a comment, are needed before anything runs. The second read costs about a second for 64 MB, but neither the statements nor the results are held (`ExecuteOptions.statements` takes them as they are read, and `keepResults: false` returns no results). Loading rows works the same way: each use reads the file again.
 
 ## 7. The web app
 

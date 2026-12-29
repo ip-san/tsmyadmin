@@ -104,7 +104,7 @@ export function snapshotRoutes(
         }
       )
       // A restore runs the whole dump through the same script runner an import uses, so it takes one of the places for
-      // imports (IMPORT_MAX_CONCURRENT): its statements are split into an array several times the size of the dump.
+      // imports (IMPORT_MAX_CONCURRENT): it holds a connection for as long as the dump takes to run.
       .post(
         `${path}/:id/restore`,
         importSlot(cfg.importLimit, logger),

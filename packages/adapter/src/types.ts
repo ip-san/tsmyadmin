@@ -91,8 +91,13 @@ export interface ExecuteOptions {
   onTransactionOpen?: (open: boolean) => void
   /** Time each statement's stages where the server can (MySQL / MariaDB); ignored elsewhere. */
   profile?: boolean
-  /** The script already split (a caller that had to split it anyway); `script` is then only the audited text. */
-  statements?: Statement[]
+  /**
+   * The script already split (a caller that had to split it anyway), possibly as it is being read; `script` is then
+   * only the audited text.
+   */
+  statements?: Iterable<Statement> | AsyncIterable<Statement>
+  /** False: results go to `onResult` only and none are returned (a script of a million statements has as many). */
+  keepResults?: boolean
 }
 
 export type AdapterErrorCode = Extract<
