@@ -1,5 +1,5 @@
 import type { Cell, ColumnTransform } from '@tsmyadmin/shared'
-import { isBinaryCell } from '@tsmyadmin/shared'
+import { isBinaryCell, isCutBinaryCell } from '@tsmyadmin/shared'
 import { locale } from '@/config/locale-screens.ts'
 
 /** Bytes of a value shown as hex before it is cut (a cell is a glance, not a dump). */
@@ -103,6 +103,20 @@ export function inputValue(t: ColumnTransform | undefined, text: string): string
   return n === null ? text : String(n)
 }
 
+/** The bytes of a value as hex, or null for one the page holds only part of. */
+function hexText(cell: Exclude<Cell, null>): string | null {
+  // The hex of a cut value would read as the whole of it: the plain cell says how much there is.
+  if (isCutBinaryCell(cell)) return null
+  if (isBinaryCell(cell)) {
+    try {
+      return hex(Uint8Array.from(atob(cell.$bin), (c) => c.charCodeAt(0)))
+    } catch {
+      return null
+    }
+  }
+  return typeof cell === 'object' ? null : hex(new TextEncoder().encode(String(cell)))
+}
+
 /**
  * A cell as the text its column's display transformation makes of it, or null when the transformation does not apply
  * to this value (a NULL, or a value of the wrong shape): the caller then shows the plain value. Image, link and JSON
@@ -110,16 +124,7 @@ export function inputValue(t: ColumnTransform | undefined, text: string): string
  */
 export function displayText(t: ColumnTransform, cell: Cell): string | null {
   if (cell === null) return null
-  if (t.kind === 'hex') {
-    if (isBinaryCell(cell)) {
-      try {
-        return hex(Uint8Array.from(atob(cell.$bin), (c) => c.charCodeAt(0)))
-      } catch {
-        return null
-      }
-    }
-    return typeof cell === 'object' ? null : hex(new TextEncoder().encode(String(cell)))
-  }
+  if (t.kind === 'hex') return hexText(cell)
   if (typeof cell === 'object') return null
   const text = String(cell)
   switch (t.kind) {

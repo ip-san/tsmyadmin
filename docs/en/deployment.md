@@ -1,4 +1,4 @@
-<!-- translated-from: docs/deployment.md sha256:ef468ec6e54645325b24cb57004bdcfbb8136e8111acd03af3dca1b1153f99e5 -->
+<!-- translated-from: docs/deployment.md sha256:db3bfd1f4d4b257319d748bd507f9b1d37f5032e1cc737b7fdf3bdfaee49e586 -->
 
 # Deployment guide
 
@@ -265,7 +265,7 @@ WantedBy=multi-user.target
 | Import file | 64 MB | `IMPORT_MAX_BYTES` |
 | Export | Streamed: 500 rows are read and sent at a time (even a MySQL table with neither a primary key nor a unique key is read as a row stream from a single SELECT) | `apps/api/src/lib/export.ts`, `iterateRows` |
 | Keeping a long response alive | While running SQL or an import, a blank line (the NDJSON heartbeat) is sent every 15 seconds. An HTTP connection may idle for 255 seconds (Bun's limit); exports send no heartbeat, so a query that takes longer than that to produce its first row — sorting a huge table — is cut off. Set the idle timeout of your reverse proxy or load balancer (nginx `proxy_read_timeout`, an ALB idle timeout of 60 seconds by default …) to at least 255 seconds, and turn response buffering off (nginx `proxy_buffering off`) | `idleTimeout`, `HEARTBEAT_MS` |
-| Binary values on screen | The first 64 KB | `MAX_BINARY_BYTES` |
+| Binary values on screen | The first 64 KB (with the size of the whole value) | `MAX_BINARY_BYTES` |
 | Binary values in one SQL console result | 8 MB in all. The rows from the one that goes past it are left out, and the page says how many are shown and why | `CONSOLE` (`sql/cells.ts`) |
 | Long text on screen | The first 65,536 characters (shown as truncated, with the total character count; such a cell cannot be edited from the screen — update it with SQL. An export contains the whole value). Once one result shows about 8 million characters, a long value after that keeps its first 1,024 | `MAX_TEXT_CHARS`, `RESULT_TEXT_CHARS` |
 | Database connection pool | At most 4 connections per login session (on PostgreSQL, one pool per database connected to). All sessions together use at most `TSMYADMIN_DB_MAX_ACTIVE` at once on one server, and the rest wait their turn. A connection is closed after 60 seconds idle (before a middlebox would silently drop it), and the whole pool is discarded when the session expires (`SESSION_TTL_MINUTES`). A request that arrives within a few milliseconds of the database server cutting a connection (an administrator's `KILL`, a restart) may, on PostgreSQL, be answered once with "connection lost" (502); the next request works. It is not retried automatically, because a write could then run twice (tested in `conformance/connection-loss.ts`). The formula below sizes the database's own `max_connections` | adapter (`idleTimeout`) |

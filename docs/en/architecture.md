@@ -1,4 +1,4 @@
-<!-- translated-from: docs/architecture.md sha256:af95f774543f7ae80e9cc809d30a104b1dc8419d8ed31de1df117e57a1ad5ae1 -->
+<!-- translated-from: docs/architecture.md sha256:43482631d47601b3ca873e5980117bd3d0df5ea73eda733c140111ce8003454a -->
 
 # Architecture
 
@@ -147,11 +147,12 @@ flowchart LR
   conv --> str["string<br/>BIGINT / DECIMAL / date-time / JSON"]
   conv --> bin["{ $bin } base64<br/>BLOB / bytea / BIT"]
   conv --> trunc["{ $text, length }<br/>text past the display limit"]
-  nul & num & str & bin & trunc --> ui["Screen / SQL result"]
+  conv --> cutbin["{ $bin, size }<br/>binary past the display limit"]
+  nul & num & str & bin & trunc & cutbin --> ui["Screen / SQL result"]
   conv -. "UNCAPPED (no limit on text or binary)" .-> dump["Export"]
 ```
 
-`{ $text }` is **for display only** and cannot be written back (the `InputCell` type does not accept it, and `toDbValue` refuses it). **Why it is made unwritable** — if a truncated value had an editable type, a user could UPDATE with a value whose tail had silently been cut off. The text limit applies only to the display path (browsing rows and running SQL), which is the only place that passes `DISPLAY`. Reading the catalog (view definitions, routine bodies, `SHOW CREATE`) is unlimited by default, and an export is `UNCAPPED` — no limit on text or binary.
+`{ $text }`, and `{ $bin, size }` with its `size` (the bytes of the whole value), are **for display only** and cannot be written back (the `InputCell` type does not accept it, and `toDbValue` refuses it). **Why it is made unwritable** — if a truncated value had an editable type, a user could UPDATE with a value whose tail had silently been cut off. The text limit applies only to the display path (browsing rows and running SQL), which is the only place that passes `DISPLAY`. Reading the catalog (view definitions, routine bodies, `SHOW CREATE`) is unlimited by default, and an export is `UNCAPPED` — no limit on text or binary.
 
 Deciding the row key also lives in `base.ts` (`resolveRowKey`): primary key, then a NOT NULL unique index, then `ctid` on PostgreSQL or every column on MySQL. Views, sequences and the parent tables of partitioning or inheritance come out as `none` (not editable) — `ctid` is unique only within one physical relation and repeats across the children of a parent.
 

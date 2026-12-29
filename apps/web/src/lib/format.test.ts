@@ -8,6 +8,10 @@ describe('describeCell', () => {
     expect(describeCell(null)).toEqual({ kind: 'null' })
     expect(describeCell({ $bin: '3q2+7w==' })).toEqual({ kind: 'binary', bytes: 4 })
     expect(describeCell({ $bin: 'AQI=' })).toEqual({ kind: 'binary', bytes: 2 })
+    // Cut by the server: the size is the whole value's, not what the page holds.
+    expect(describeCell({ $bin: 'AQI=', size: 70_000 })).toEqual({ kind: 'binary', bytes: 70_000, shown: 2 })
+    expect(cellToText({ $bin: 'AQI=', size: 70_000 })).toBe('[バイナリ 70,000 バイト（先頭 2 バイトのみ読み込み）]')
+    expect(cellToEditable({ $bin: 'AQI=', size: 70_000 })).toBe('')
     expect(describeCell('')).toEqual({ kind: 'text', text: '', empty: true })
     expect(describeCell(42)).toEqual({ kind: 'text', text: '42', empty: false })
     expect(describeCell(true)).toEqual({ kind: 'text', text: 'true', empty: false })

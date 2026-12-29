@@ -1,6 +1,6 @@
 import type { DatabaseAdapter } from '@tsmyadmin/adapter'
 import type { Cell, Namespace } from '@tsmyadmin/shared'
-import { EXPORT_BATCH_SIZE, isBinaryCell, isTruncatedCell } from '@tsmyadmin/shared'
+import { EXPORT_BATCH_SIZE, isBinaryCell, isCutCell } from '@tsmyadmin/shared'
 
 /**
  * Exports meant to be read by people (LaTeX, Texy!, MediaWiki, HTML, and the spreadsheet / document files in
@@ -14,7 +14,7 @@ const ITER_OPTS = { batchSize: EXPORT_BATCH_SIZE }
 export function cellText(cell: Cell): string | null {
   if (cell === null) return null
   if (isBinaryCell(cell)) return `(binary, ${Buffer.from(cell.$bin, 'base64').length} bytes)`
-  if (isTruncatedCell(cell)) throw new Error('truncated text cannot be written to an export')
+  if (isCutCell(cell)) throw new Error('a cut value cannot be written to an export')
   return typeof cell === 'string' ? cell : String(cell)
 }
 

@@ -1,5 +1,4 @@
 import type { Cell, Dialect } from '@tsmyadmin/shared'
-import { isBinaryCell, isTruncatedCell, MAX_BINARY_BYTES } from '@tsmyadmin/shared'
 
 type Point = [number, number]
 
@@ -50,18 +49,6 @@ export function parseShape(encoding: Encoding, cell: Cell): Shape | null {
   } catch {
     return null
   }
-}
-
-/**
- * A value the page holds only the start of: text cut to the display limit, or binary that reached the browse limit
- * (a longer value is cut without a marker, so a value of exactly that many bytes counts as cut too). Its whole
- * value is one download away, so such a value is not "unreadable".
- */
-export function isCutCell(cell: Cell): boolean {
-  if (isTruncatedCell(cell)) return true
-  if (!isBinaryCell(cell)) return false
-  const padding = cell.$bin.endsWith('==') ? 2 : cell.$bin.endsWith('=') ? 1 : 0
-  return (cell.$bin.length * 3) / 4 - padding >= MAX_BINARY_BYTES
 }
 
 /** A whole value fetched on its own: the bytes MySQL keeps (SRID first, then WKB), or the text of the others. */

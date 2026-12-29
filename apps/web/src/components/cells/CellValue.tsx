@@ -2,7 +2,7 @@ import type { Cell } from '@tsmyadmin/shared'
 import { isBinaryCell } from '@tsmyadmin/shared'
 import { useState } from 'react'
 import { locale } from '@/config/locale-screens.ts'
-import { describeCell } from '@/lib/format.ts'
+import { binaryText, describeCell } from '@/lib/format.ts'
 import { useCellDisplay } from './cell-display.ts'
 
 const MAX_PREVIEW = 200
@@ -31,7 +31,7 @@ export function CellValue({ cell }: { cell: Cell }) {
   if (d.kind === 'null') return <span className="italic text-ink-sub">{locale.common.null}</span>
   if (d.kind === 'binary') {
     if (!display.binaryAsHex || !isBinaryCell(cell))
-      return <span className="text-xs text-ink-sub">{locale.common.binary(d.bytes)}</span>
+      return <span className="text-xs text-ink-sub">{binaryText(d)}</span>
     return (
       <span className="break-all font-mono text-xs">
         {hexPreview(cell.$bin)}

@@ -1,6 +1,6 @@
 import type { DatabaseAdapter } from '@tsmyadmin/adapter'
 import type { Cell, Namespace } from '@tsmyadmin/shared'
-import { EXPORT_BATCH_SIZE, isBinaryCell, isTruncatedCell } from '@tsmyadmin/shared'
+import { EXPORT_BATCH_SIZE, isBinaryCell, isCutCell } from '@tsmyadmin/shared'
 import { DATA_ONLY, type DocOptions, structureRows, tableSections } from './export-documents.ts'
 
 /**
@@ -12,7 +12,7 @@ const ITER_OPTS = { batchSize: EXPORT_BATCH_SIZE }
 
 /** The text of a value, refusing a cut one: a file must never look complete while holding a shortened value. */
 function text(cell: Exclude<Cell, null>): string {
-  if (isTruncatedCell(cell)) throw new Error('truncated text cannot be written to an export')
+  if (isCutCell(cell)) throw new Error('a cut value cannot be written to an export')
   return typeof cell === 'string' ? cell : String(cell)
 }
 
