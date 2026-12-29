@@ -1,12 +1,15 @@
 import type { DatabaseAdapter } from '@tsmyadmin/adapter'
 import {
+  AdapterError,
+  type ScriptEnd,
   type Statement,
   setAssignments,
-  splitStatements,
+  statementSteps,
   stripLeadingComments,
   versionCommentBody,
 } from '@tsmyadmin/adapter'
 import type {
+  Dialect,
   ImportError,
   ImportReason,
   ImportResult,
@@ -15,6 +18,7 @@ import type {
   StatementResult,
 } from '@tsmyadmin/shared'
 import { capabilities } from '@tsmyadmin/shared'
+import { paced, pacedResult } from './pace.ts'
 
 const MAX_ERRORS = 20
 const SQL_IMPORT_TIMEOUT_MS = 10 * 60 * 1000
@@ -83,6 +87,8 @@ export interface ImportSqlOptions {
   skip?: number
   /** Registered with the adapter so a client that goes away can interrupt the run. */
   queryId: string
+  /** Says that the client went away, also before the adapter knows of the run. */
+  signal?: AbortSignal
   onProgress?: (done: number, total: number) => void | Promise<void>
 }
 
@@ -104,12 +110,16 @@ export async function importSql(
       }
     )
   }
-  const script = wrapScript(text, adapter.dialect, options)
+  const script = await wrapScript(text, adapter.dialect, options)
+  // Nothing could cancel the run while its statements were counted: it is known to the adapter only from here on.
+  if (options.signal?.aborted) throw new AdapterError('QUERY_FAILED', 'The import was stopped')
   const { prefix, total } = script
+  const run = new RunSummary(script, adapter.dialect)
   // Whether a transaction is still open when the script ends is the server's to answer, not a regex's.
   let openTransaction = false
-  const results = await adapter.executeSql(ns, script.text, {
-    statements: script.statements,
+  await adapter.executeSql(ns, script.text, {
+    statements: script.statements(),
+    keepResults: false,
     onTransactionOpen: (open) => {
       openTransaction = open
     },
@@ -129,50 +139,68 @@ export async function importSql(
           message: r.message,
         })
       }
+      run.add(r, r.statement ?? index)
       // Statements, not result sets: a CALL returning several sets is still one statement done.
       const done = Math.max(0, (r.statement ?? index) + 1 - prefix.length)
       if (done % PROGRESS_EVERY === 0 || done === total) await options.onProgress?.(Math.min(done, total), total)
     },
   })
-  const run = summariseRun(results, script)
-  const warnings = runWarnings(run, adapter.dialect, options, openTransaction)
   return {
     format: 'sql',
     total,
-    statements: run.ran.size,
-    succeeded: run.ran.size - run.failed.size,
-    failed: run.failed.size + (run.commit?.kind === 'error' ? 1 : 0),
-    errors: run.errors,
-    warnings,
+    statements: run.ran,
+    succeeded: run.ran - run.failed,
+    failed: run.failed + (run.commit?.kind === 'error' ? 1 : 0),
+    errors: run.allErrors(),
+    warnings: runWarnings(run, options, openTransaction),
     durationMs: Math.round(performance.now() - started),
   }
 }
 
-/** The uploaded file wrapped in the option statements, split once, with the wrapper's place in the script. */
+/** The uploaded file wrapped in the option statements, with the wrapper's place in the script. */
 interface WrappedScript {
   text: string
-  statements: Statement[]
+  /** Every statement in order, read from the file as they are asked for. */
+  statements: () => AsyncIterable<Statement>
   /** Option statements that run before the file (FK checks off, BEGIN). */
   prefix: string[]
   /** The option each of them belongs to, for the message when the server refuses one. */
   prefixOptions: string[]
   /** The file's own statement count. */
   total: number
-  /** Index of the wrapper COMMIT among `statements`, or -1 without one. */
+  /** Index of the wrapper COMMIT among the statements, or -1 without one. */
   commitIndex: number
 }
 
-function wrapScript(text: string, dialect: 'mysql' | 'postgres', options: ImportSqlOptions): WrappedScript {
-  const splitState: { delimiter?: string; unterminated?: boolean } = {}
-  // The first `skip` statements are read and left out: to go on where an earlier run stopped. The session set-up
-  // among them (USE, SET) still runs: the statements that follow depend on it (the database, the character set).
-  const every = splitStatements(text, dialect, splitState)
-  const skip = options.skip ?? 0
-  const own = [
-    ...every.slice(0, skip).filter((st) => /^(USE|SET)\b/i.test(stripLeadingComments(st.sql, dialect).trimStart())),
-    ...every.slice(skip),
-  ]
-  const total = own.length
+/**
+ * The file's own statements. The first `skip` are read and left out: to go on where an earlier run stopped. The
+ * session set-up among them (USE, SET) still runs: the statements that follow depend on it (the database, the
+ * character set).
+ */
+function* ownStatements(text: string, dialect: Dialect, skip: number): Generator<Statement | null, ScriptEnd> {
+  const steps = statementSteps(text, dialect)
+  let read = 0
+  for (let step = steps.next(); ; step = steps.next()) {
+    if (step.done) return step.value
+    const st = step.value
+    const kept = st && (read++ >= skip || /^(USE|SET)\b/i.test(stripLeadingComments(st.sql, dialect).trimStart()))
+    yield kept ? st : null
+  }
+}
+
+/** The file read once from end to end before any of it runs: how many statements it has, and how it ends. */
+function* survey(statements: Generator<Statement | null, ScriptEnd>): Generator<null, ScriptEnd & { total: number }> {
+  let total = 0
+  for (let step = statements.next(); ; step = statements.next()) {
+    if (step.done) return { ...step.value, total }
+    if (step.value) total++
+    yield null
+  }
+}
+
+async function wrapScript(text: string, dialect: Dialect, options: ImportSqlOptions): Promise<WrappedScript> {
+  const own = () => ownStatements(text, dialect, options.skip ?? 0)
+  const { total, lines, delimiter: lastDelimiter, unterminated } = await pacedResult(survey(own()))
   if (total === 0) throw new ImportValidationError('NO_STATEMENTS', 'No SQL statements were found in the file')
   // Wrapping statements are the adapter builders' business (see SqlExporter); a plain pre/postamble is enough here.
   const caps = capabilities(dialect)
@@ -200,24 +228,23 @@ function wrapScript(text: string, dialect: 'mysql' | 'postgres', options: Import
   // A file whose last statement has no terminator must not merge it with the COMMIT: the delimiter in force at
   // the end is appended (the splitter drops the empty chunk it leaves otherwise). A MySQL file that ends under its
   // own DELIMITER gets the default restored afterwards, so the wrapper's COMMIT is read as usual.
-  const delimiter = caps.scriptDelimiter ? (splitState.delimiter ?? ';') : ';'
+  const delimiter = caps.scriptDelimiter ? lastDelimiter : ';'
   const terminator = delimiter === ';' ? '\n;' : `\n${delimiter}\nDELIMITER ;`
   const script = [...prefix.map((s) => `${s};`), `${text}${terminator}`, ...suffix.map((s) => `\n${s};`)].join('\n')
   // A file that ends inside an unterminated comment or literal would swallow the terminator and the wrapper's
   // COMMIT: the whole run would silently roll back at the end, so it is refused.
-  if (suffix.length > 0 && splitState.unterminated)
+  if (suffix.length > 0 && unterminated)
     throw new ImportValidationError(
       'UNTERMINATED_END',
       'The file ends inside an unterminated comment or string literal: nothing could be committed'
     )
-  // The file was split once above; the wrapper statements are added around it (their lines match `script`) so the
-  // adapter does not tokenise a 64 MB upload a second time.
-  const commitLine = script.split('\n').length
-  const statements: Statement[] = [
-    ...prefix.map((sql, k) => ({ sql, line: k + 1 })),
-    ...own.map((st) => ({ sql: st.sql, line: st.line + prefix.length })),
-    ...suffix.map((sql) => ({ sql, line: commitLine })),
-  ]
+  // The wrapper statements are added around the file's own; their lines match `script`.
+  const commitLine = prefix.length + lines + terminator.split('\n').length
+  async function* statements(): AsyncGenerator<Statement> {
+    for (const [k, sql] of prefix.entries()) yield { sql, line: k + 1 }
+    for await (const st of paced(own())) yield { sql: st.sql, line: st.line + prefix.length }
+    for (const sql of suffix) yield { sql, line: commitLine + 1 }
+  }
   return {
     text: script,
     statements,
@@ -228,76 +255,90 @@ function wrapScript(text: string, dialect: 'mysql' | 'postgres', options: Import
   }
 }
 
-/** The file's results, told apart from the wrapper's, counted in statements. */
-interface RunSummary {
-  /** The file's own results with their statement index (0-based within the file), in order. */
-  own: { r: StatementResult; index: number }[]
-  /** Statement indices that produced a result / an error. */
-  ran: Set<number>
-  failed: Set<number>
-  /** The first MAX_ERRORS errors, plus a failing wrapper COMMIT. */
-  errors: ImportError[]
+/**
+ * The file's results, told apart from the wrapper's and counted in statements as they come: a dump has hundreds of
+ * thousands, and none is kept but the first errors.
+ */
+class RunSummary {
+  /** How many of the file's statements produced a result / an error. */
+  ran = 0
+  failed = 0
+  /** The file's last result. */
+  last: StatementResult | undefined
   commit: StatementResult | undefined
-  total: number
-}
+  changedDatabase = false
+  readonly total: number
+  private readonly errors: ImportError[] = []
+  private readonly commits: MidwayCommit
+  private lastRan = -1
+  private lastFailed = -1
 
-function summariseRun(results: StatementResult[], script: WrappedScript): RunSummary {
-  const { prefix, total, commitIndex } = script
-  // Every result carries its statement's index (the several result sets of a CALL share one), which tells the
-  // wrapper statements apart and keeps the counts in statements; results without it (test doubles) are taken one
-  // per statement, in order. One pass: a dump of hundreds of thousands of single-row INSERTs must not cost a
-  // quadratic post-processing, nor an error entry per failed statement when only the first MAX_ERRORS are shown.
-  const own: RunSummary['own'] = []
-  const ran = new Set<number>()
-  const failed = new Set<number>()
-  const errors: ImportError[] = []
-  let commit: StatementResult | undefined
-  for (const [i, r] of results.entries()) {
-    const index = r.statement ?? i
-    if (index === commitIndex) {
-      commit = r
-      continue
+  constructor(
+    private readonly script: WrappedScript,
+    private readonly dialect: Dialect
+  ) {
+    this.total = script.total
+    this.commits = new MidwayCommit(dialect)
+  }
+
+  /** `statement` is the index in the script (the several result sets of a CALL share one, and come together). */
+  add(r: StatementResult, statement: number): void {
+    const { prefix, commitIndex } = this.script
+    if (statement === commitIndex) {
+      this.commit = r
+      return
     }
-    if (index < prefix.length) continue
-    const ownIndex = index - prefix.length
-    own.push({ r, index: ownIndex })
-    ran.add(ownIndex)
-    if (r.kind === 'error') {
-      failed.add(ownIndex)
-      if (errors.length < MAX_ERRORS)
-        errors.push({
-          sql: r.sql.slice(0, 500),
-          message: r.message,
-          index: ownIndex,
-          ...(r.code ? { code: r.code } : {}),
-          ...(r.line ? { line: r.line - prefix.length } : {}),
-        })
+    if (statement < prefix.length) return
+    const index = statement - prefix.length
+    this.last = r
+    if (index !== this.lastRan) this.ran++
+    this.lastRan = index
+    if (r.kind === 'error') this.addError(r, index)
+    else {
+      const sql = code(r.sql, this.dialect)
+      this.changedDatabase ||= CHANGES_DATABASE.test(sql)
+      this.commits.add(sql)
     }
   }
-  // A COMMIT refused by the server (a deferred constraint failing at commit) is the run's error: listed as such.
-  if (commit?.kind === 'error')
-    errors.push({ sql: 'COMMIT', message: commit.message, index: total, ...(commit.code ? { code: commit.code } : {}) })
-  return { own, ran, failed, errors, commit, total }
+
+  private addError(r: StatementResult & { kind: 'error' }, index: number): void {
+    if (index !== this.lastFailed) this.failed++
+    this.lastFailed = index
+    if (this.errors.length >= MAX_ERRORS) return
+    this.errors.push({
+      sql: r.sql.slice(0, 500),
+      message: r.message,
+      index,
+      ...(r.code ? { code: r.code } : {}),
+      ...(r.line ? { line: r.line - this.script.prefix.length } : {}),
+    })
+  }
+
+  /** The first MAX_ERRORS errors, plus a COMMIT the server refused (a deferred constraint failing at commit). */
+  allErrors(): ImportError[] {
+    const { commit } = this
+    if (commit?.kind !== 'error') return this.errors
+    const refused = { sql: 'COMMIT', message: commit.message, index: this.total }
+    return [...this.errors, { ...refused, ...(commit.code ? { code: commit.code } : {}) }]
+  }
+
+  get committedMidway(): boolean {
+    return this.commits.committed
+  }
 }
 
 /** What the user must know beyond the counts: a database switch, a cancel, what a rollback undid. */
-function runWarnings(
-  run: RunSummary,
-  dialect: 'mysql' | 'postgres',
-  options: ImportSqlOptions,
-  openTransaction: boolean
-): ImportWarning[] {
+function runWarnings(run: RunSummary, options: ImportSqlOptions, openTransaction: boolean): ImportWarning[] {
   const warnings: ImportWarning[] = []
-  const ran = run.own.filter((o) => o.r.kind !== 'error').map((o) => code(o.r.sql, dialect))
-  if (ran.some((sql) => CHANGES_DATABASE.test(sql))) warnings.push('CHANGED_DATABASE')
+  if (run.changedDatabase) warnings.push('CHANGED_DATABASE')
   // Fewer statements than the file holds without an error stopping the run, or a run whose last statement was
   // interrupted by the server: the run was cancelled (the interrupted statement stays in the error list).
-  const last = run.own[run.own.length - 1]?.r
+  const { last } = run
   const interrupted = last?.kind === 'error' && CANCEL_CODES.has(last.nativeCode ?? '')
   const stopsOnError = options.stopOnError || options.singleTransaction
-  if (interrupted || (run.ran.size < run.total && (last?.kind !== 'error' || !stopsOnError))) warnings.push('CANCELLED')
-  if (options.singleTransaction && (run.errors.length > 0 || run.commit?.kind !== 'affected'))
-    warnings.push(committedMidway(ran, dialect) ? 'PARTIALLY_ROLLED_BACK' : 'ALL_ROLLED_BACK')
+  if (interrupted || (run.ran < run.total && (last?.kind !== 'error' || !stopsOnError))) warnings.push('CANCELLED')
+  if (options.singleTransaction && (run.failed > 0 || run.commit?.kind !== 'affected'))
+    warnings.push(run.committedMidway ? 'PARTIALLY_ROLLED_BACK' : 'ALL_ROLLED_BACK')
   else if (openTransaction) warnings.push('ROLLED_BACK')
   return warnings
 }
@@ -308,26 +349,27 @@ function runWarnings(
  * unknown, and unknown counts as a commit — the safe direction). A nested BEGIN on PostgreSQL is only a warning
  * and commits nothing.
  */
-function committedMidway(ran: string[], dialect: 'mysql' | 'postgres'): boolean {
-  let committed = false
-  let autocommitOff = false
-  for (const sql of ran) {
-    const settings = setAssignments(sql)
-      .filter((a) => a.name === 'autocommit')
-      .map((a) => a.value)
-    if (settings.length > 0) {
-      for (const value of settings) {
-        const off = /^(?:0|OFF|FALSE)$/i.test(value)
-        const on = /^(?:1|ON|TRUE)$/i.test(value)
-        if (!off && (autocommitOff || !on)) committed = true
-        autocommitOff = off
-      }
-    } else if (
+class MidwayCommit {
+  committed = false
+  private autocommitOff = false
+
+  constructor(private readonly dialect: Dialect) {}
+
+  /** A statement that ran, without its leading comments. */
+  add(sql: string): void {
+    const settings = setAssignments(sql).filter((a) => a.name === 'autocommit')
+    for (const { value } of settings) {
+      const off = /^(?:0|OFF|FALSE)$/i.test(value)
+      const on = /^(?:1|ON|TRUE)$/i.test(value)
+      if (!off && (this.autocommitOff || !on)) this.committed = true
+      this.autocommitOff = off
+    }
+    if (settings.length > 0) return
+    if (
       CLOSES_TRANSACTION.test(sql) ||
       // Where DDL is not transactional it commits as it goes, and so do the statements that open a transaction.
-      (!capabilities(dialect).transactionalDdl && (OPENS_TRANSACTION.test(sql) || IMPLICIT_COMMIT.test(sql)))
+      (!capabilities(this.dialect).transactionalDdl && (OPENS_TRANSACTION.test(sql) || IMPLICIT_COMMIT.test(sql)))
     )
-      committed = true
+      this.committed = true
   }
-  return committed
 }

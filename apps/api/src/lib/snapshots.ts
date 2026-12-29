@@ -1,5 +1,5 @@
 import type { DatabaseAdapter } from '@tsmyadmin/adapter'
-import { countStatements } from '@tsmyadmin/adapter'
+import { statementSteps } from '@tsmyadmin/adapter'
 import type {
   ConnectRequest,
   Namespace,
@@ -13,6 +13,7 @@ import { capabilities, ExportQuerySchema } from '@tsmyadmin/shared'
 import { startSweep } from '../session/store.ts'
 import { buildExport, DUMP_COMPLETE_MARKER } from './export.ts'
 import { importSql } from './import.ts'
+import { paced } from './pace.ts'
 import { recordingDefinitions } from './snapshot-diff.ts'
 
 /** What one database keeps, what one dump may weigh, and what all of them together may hold in memory. */
@@ -249,7 +250,8 @@ export async function takeSnapshot(
     if (!sql.includes(DUMP_COMPLETE_MARKER))
       throw new SnapshotError('INCOMPLETE', 'The dump did not finish: nothing was saved')
     // Counted, not split: the array of a big dump's statements weighs several times the dump itself.
-    const statements = countStatements(sql, adapter.dialect)
+    let statements = 0
+    for await (const _ of paced(statementSteps(sql, adapter.dialect))) statements++
     // Given back just before it is stored, with nothing awaited between: held and reserved never count it twice.
     release()
     const names = new Set(all.map((t) => t.name))
