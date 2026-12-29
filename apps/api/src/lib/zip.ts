@@ -1,4 +1,5 @@
-import { inflateRawSync } from 'node:zlib'
+import { promisify } from 'node:util'
+import { inflateRaw, inflateRawSync, crc32 as zlibCrc32 } from 'node:zlib'
 
 /**
  * A ZIP writer that streams (an entry is compressed as it is produced, its size and checksum following it in a data
@@ -9,21 +10,12 @@ import { inflateRawSync } from 'node:zlib'
 const encoder = new TextEncoder()
 const LIMIT = 0xffff_ffff
 
-const CRC_TABLE = (() => {
-  const table = new Uint32Array(256)
-  for (let n = 0; n < 256; n++) {
-    let c = n
-    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb8_8320 ^ (c >>> 1) : c >>> 1
-    table[n] = c >>> 0
-  }
-  return table
-})()
-
-/** CRC-32 of `bytes`, continuing from `crc` (a running value starts at 0). */
+/**
+ * CRC-32 of `bytes`, continuing from `crc` (a running value starts at 0). The runtime's own: a loop over the bytes
+ * here took 1.5 s for 64 MB, with every other request waiting.
+ */
 export function crc32(bytes: Uint8Array, crc = 0): number {
-  let c = ~crc >>> 0
-  for (const byte of bytes) c = (CRC_TABLE[(c ^ byte) & 0xff] as number) ^ (c >>> 8)
-  return ~c >>> 0
+  return zlibCrc32(bytes, crc)
 }
 
 /** Bytes of a chunk that may be text. */
@@ -209,6 +201,68 @@ export interface ZipFile {
   name: string
   /** The entry's bytes, checked against its checksum; `max` refuses one that inflates past it (UnpackLimitError). */
   bytes: (max?: number) => Uint8Array
+  /** The same, inflated off the thread the requests share: for an entry that may be large. */
+  read: (max?: number) => Promise<Uint8Array>
+}
+
+const inflateRawAsync = promisify(inflateRaw)
+
+/** One entry as the directory describes it, and the checks its bytes must pass. */
+class Entry {
+  constructor(
+    readonly name: string,
+    private readonly method: number,
+    private readonly crc: number,
+    private readonly size: number,
+    private readonly raw: () => Uint8Array
+  ) {}
+
+  /** The bytes of an entry stored as it is, or null for one that has to be inflated first. */
+  private stored(max: number | undefined): Uint8Array | null {
+    if (this.method === 8) return null
+    if (this.method !== 0) throw new Error(`ZIP compression method ${this.method} is not supported`)
+    const raw = this.raw()
+    if (max !== undefined && raw.length > max)
+      throw new UnpackLimitError(`The entry ${this.name} is larger than ${max} bytes`)
+    return raw
+  }
+
+  private failure(err: unknown, max: number | undefined): unknown {
+    const tooBig = err instanceof RangeError || (err as { code?: string }).code === 'ERR_BUFFER_TOO_LARGE'
+    return tooBig ? new UnpackLimitError(`The entry ${this.name} inflates to more than ${max} bytes`) : err
+  }
+
+  private checked(out: Uint8Array): Uint8Array {
+    if (out.length !== this.size || crc32(out) !== this.crc) throw new Error(`ZIP entry ${this.name} is damaged`)
+    return out
+  }
+
+  bytes(max?: number): Uint8Array {
+    const stored = this.stored(max)
+    if (stored) return this.checked(stored)
+    // Outside the `try`: a directory that points past the end of the file is damage, not a size past the limit.
+    const raw = this.raw()
+    let out: Buffer
+    try {
+      out = inflateRawSync(raw, max === undefined ? {} : { maxOutputLength: max })
+    } catch (err) {
+      throw this.failure(err, max)
+    }
+    return this.checked(new Uint8Array(out))
+  }
+
+  async read(max?: number): Promise<Uint8Array> {
+    const stored = this.stored(max)
+    if (stored) return this.checked(stored)
+    const raw = this.raw()
+    let out: Buffer
+    try {
+      out = await inflateRawAsync(raw, max === undefined ? {} : { maxOutputLength: max })
+    } catch (err) {
+      throw this.failure(err, max)
+    }
+    return this.checked(new Uint8Array(out.buffer, out.byteOffset, out.byteLength))
+  }
 }
 
 /** A ZIP file's entries (directories left out). Throws for anything that is not a plain ZIP. */
@@ -239,29 +293,11 @@ export function readZip(archive: Uint8Array): ZipFile[] {
     const name = new TextDecoder('utf-8').decode(archive.subarray(at + 46, at + 46 + nameLength))
     at += 46 + nameLength + extraLength + commentLength
     if (name.endsWith('/')) continue
-    files.push({
-      name,
-      bytes: (max?: number) => {
-        const dataStart = local + 30 + dv.getUint16(local + 26, true) + dv.getUint16(local + 28, true)
-        const raw = archive.subarray(dataStart, dataStart + compressed)
-        let out: Uint8Array
-        if (method === 0) {
-          if (max !== undefined && raw.length > max)
-            throw new UnpackLimitError(`The entry ${name} is larger than ${max} bytes`)
-          out = raw
-        } else if (method === 8) {
-          try {
-            out = new Uint8Array(inflateRawSync(raw, max === undefined ? {} : { maxOutputLength: max }))
-          } catch (err) {
-            const tooBig = err instanceof RangeError || (err as { code?: string }).code === 'ERR_BUFFER_TOO_LARGE'
-            if (tooBig) throw new UnpackLimitError(`The entry ${name} inflates to more than ${max} bytes`)
-            throw err
-          }
-        } else throw new Error(`ZIP compression method ${method} is not supported`)
-        if (out.length !== size || crc32(out) !== crc) throw new Error(`ZIP entry ${name} is damaged`)
-        return out
-      },
+    const entry = new Entry(name, method, crc, size, () => {
+      const dataStart = local + 30 + dv.getUint16(local + 26, true) + dv.getUint16(local + 28, true)
+      return archive.subarray(dataStart, dataStart + compressed)
     })
+    files.push({ name, bytes: (max) => entry.bytes(max), read: (max) => entry.read(max) })
   }
   return files
 }

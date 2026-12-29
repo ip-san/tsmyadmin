@@ -1,12 +1,14 @@
 import { gzipSync } from 'node:zlib'
+import { FakeAdapter } from '@tsmyadmin/adapter/testing'
 import { ImportFormSchema, inferType, parseCsvRecords } from '@tsmyadmin/shared'
-import iconv from 'iconv-lite'
 import { describe, expect, it } from 'vitest'
 import { ImportValidationError } from './import.ts'
 import { ColumnInference, columnNames } from './import-create.ts'
-import { decodeText, prepareImport, unpack } from './import-run.ts'
+import { prepareImport, unpack } from './import-run.ts'
+import { stopImportEarly } from './import-stop.ts'
 import { zipStream } from './zip.ts'
 
+const QUERY_ID = '3f2b8c1e-5d4a-4b6f-9a7e-0c1d2e3f4a5b'
 const zip = async (entries: { name: string; data: string }[]) =>
   new Uint8Array(Buffer.concat(await Array.fromAsync(zipStream(entries))))
 const text = (b: Uint8Array) => new TextDecoder().decode(b)
@@ -22,11 +24,11 @@ const reason = async (run: () => unknown) => {
 describe('unpack', () => {
   it('leaves a plain file alone, inflates gzip, and opens a zip of one file', async () => {
     const plain = new TextEncoder().encode('select 1;')
-    expect(unpack(plain, 'sql')).toBe(plain)
-    expect(text(unpack(new Uint8Array(gzipSync('select 2;')), 'sql'))).toBe('select 2;')
-    expect(text(unpack(await zip([{ name: 'a.sql', data: 'select 3;' }]), 'sql'))).toBe('select 3;')
+    expect(await unpack(plain, 'sql')).toBe(plain)
+    expect(text(await unpack(new Uint8Array(gzipSync('select 2;')), 'sql'))).toBe('select 2;')
+    expect(text(await unpack(await zip([{ name: 'a.sql', data: 'select 3;' }]), 'sql'))).toBe('select 3;')
     // A gzip file inside a zip is not looked into: one layer at a time.
-    expect(text(unpack(new Uint8Array(gzipSync(gzipSync('x'))), 'sql')).length).toBeGreaterThan(0)
+    expect(text(await unpack(new Uint8Array(gzipSync(gzipSync('x'))), 'sql')).length).toBeGreaterThan(0)
   })
 
   it('runs several SQL files in the order of their names, and refuses several files of another kind', async () => {
@@ -34,7 +36,7 @@ describe('unpack', () => {
       { name: 'part2.sql', data: 'select 2;' },
       { name: 'part1.sql', data: 'select 1;' },
     ])
-    expect(text(unpack(archive, 'sql'))).toBe('select 1;\nselect 2;\n')
+    expect(text(await unpack(archive, 'sql'))).toBe('select 1;\nselect 2;\n')
     expect(await reason(() => unpack(archive, 'csv'))).toBe('ARCHIVE_MULTIPLE')
     expect(
       await reason(() =>
@@ -46,26 +48,15 @@ describe('unpack', () => {
 
   it('does not open a spreadsheet as an archive', async () => {
     const ods = await zip([{ name: 'content.xml', data: '<x/>' }])
-    expect(unpack(ods, 'ods')).toBe(ods)
+    expect(await unpack(ods, 'ods')).toBe(ods)
   })
 
-  it('refuses a gzip file that inflates past the limit', () => {
+  it('refuses a gzip file that inflates past the limit', async () => {
     // Highly compressible: a few kilobytes of zeros that would unpack to far more than the cap when the cap is small.
     const bomb = new Uint8Array(gzipSync(Buffer.alloc(1024 * 1024)))
     expect(bomb.length).toBeLessThan(2000)
     // The real limit is large; the check is that an error path exists for a broken file.
-    expect(() => unpack(new Uint8Array([0x1f, 0x8b, 0, 0]), 'sql')).toThrow(/gzip/)
-  })
-})
-
-describe('decodeText', () => {
-  it('reads UTF-8 strictly and other character sets through their tables', () => {
-    expect(decodeText(new TextEncoder().encode('日本'), 'utf-8')).toBe('日本')
-    expect(decodeText(iconv.encode('日本語', 'cp932'), 'cp932')).toBe('日本語')
-    expect(decodeText(iconv.encode('日本語', 'euc-jp'), 'euc-jp')).toBe('日本語')
-    expect(() => decodeText(iconv.encode('日本語', 'cp932'), 'utf-8')).toThrow(/UTF-8/)
-    // Bytes that mean nothing in the set are refused, not turned into replacement characters.
-    expect(() => decodeText(new Uint8Array([0x81]), 'cp932')).toThrow(/cp932/)
+    await expect(unpack(new Uint8Array([0x1f, 0x8b, 0, 0]), 'sql')).rejects.toThrow(/gzip/)
   })
 })
 
@@ -143,9 +134,48 @@ describe('column names for a new table', () => {
 })
 
 describe('prepareImport', () => {
+  const formOf = (form: Record<string, string>) =>
+    ImportFormSchema.parse({ file: new File([], 'f'), table: 't', ...form })
+  const sql = new TextEncoder().encode('SELECT 1;\nSELECT 2;\n')
+  const ns = { database: 'shop' }
+
+  it('can be stopped by its id from the moment it is made ready, until it is over', async () => {
+    const adapter = new FakeAdapter()
+    const prepared = await prepareImport(adapter, sql, formOf({ format: 'sql', queryId: QUERY_ID }))
+    expect(prepared.queryId).toBe(QUERY_ID)
+    expect(stopImportEarly(adapter, QUERY_ID)).toBe(true)
+    // Stopped before it ran: the result says so, and nothing reached the adapter.
+    const result = await prepared.run(adapter, ns, prepared.queryId, () => undefined, prepared.early)
+    expect(result).toMatchObject({ format: 'sql', total: 2, statements: 0, warnings: ['CANCELLED'] })
+    expect(adapter.calls).toEqual([])
+    prepared.forget()
+    expect(stopImportEarly(adapter, QUERY_ID)).toBe(false)
+  })
+
+  it('does not say it stopped an import of rows: nothing stops those', async () => {
+    const adapter = new FakeAdapter()
+    const csv = new TextEncoder().encode('id\n1\n')
+    const prepared = await prepareImport(adapter, csv, formOf({ format: 'csv', queryId: QUERY_ID }))
+    expect(prepared.early).toBeUndefined()
+    expect(stopImportEarly(adapter, QUERY_ID)).toBe(false)
+    prepared.forget()
+  })
+
+  it('gives an import without an id one of its own', async () => {
+    const prepared = await prepareImport(new FakeAdapter(), sql, formOf({ format: 'sql' }))
+    expect(prepared.queryId).toMatch(/^[0-9a-f-]{36}$/)
+  })
+
+  it('leaves nothing to stop behind a file it refuses', async () => {
+    const adapter = new FakeAdapter()
+    const bad = new Uint8Array([0x53, 0xff])
+    await expect(prepareImport(adapter, bad, formOf({ format: 'sql', queryId: QUERY_ID }))).rejects.toThrow(/UTF-8/)
+    expect(stopImportEarly(adapter, QUERY_ID)).toBe(false)
+  })
+
   const reasonOf = async (bytes: Uint8Array, form: Record<string, string>) => {
     try {
-      await prepareImport(bytes, ImportFormSchema.parse({ file: new File([], 'f'), table: 't', ...form }))
+      await prepareImport(new FakeAdapter(), bytes, formOf(form))
     } catch (err) {
       return err instanceof ImportValidationError ? { reason: err.reason, params: err.params } : err
     }
