@@ -1,4 +1,4 @@
-import { type FileTable, odsTables, type SourceRow, wikiTables, xmlTables } from '../lib/import-rows.ts'
+import { type FileTable, odsContent, odsTables, type SourceRow, wikiTables, xmlTables } from '../lib/import-rows.ts'
 
 /** The tables a reader finds, with their rows read at once (the readers themselves hold none). */
 const held =
@@ -14,6 +14,8 @@ const held =
     }))
   }
 
-export const readOds = held(odsTables)
+const heldOds = held(odsTables)
+export const readOds = async (bytes: Uint8Array, options?: Parameters<typeof odsTables>[1]) =>
+  heldOds(await odsContent(bytes), options)
 export const readXmlTables = held(xmlTables)
 export const readWikiTables = held(wikiTables)

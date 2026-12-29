@@ -1,4 +1,6 @@
 import type { RowCell } from '@tsmyadmin/shared'
+import { utf8Steps } from './decode.ts'
+import { pacedResult } from './pace.ts'
 import { MAX_UNPACKED, readZip, UnpackLimitError } from './zip.ts'
 
 /**
@@ -142,12 +144,12 @@ const ODS_VALUE_ATTRIBUTE: Readonly<Record<string, string>> = {
   string: 'office:string-value',
 }
 
-/** The XML of an OpenDocument spreadsheet's cells. */
-function odsContent(bytes: Uint8Array): string {
+/** The XML of an OpenDocument spreadsheet's cells, opened without holding the other requests up. */
+export async function odsContent(bytes: Uint8Array): Promise<string> {
   try {
     const file = readZip(bytes).find((f) => f.name === 'content.xml')
     if (!file) throw new Error('content.xml is missing')
-    return new TextDecoder().decode(file.bytes(MAX_UNPACKED))
+    return await pacedResult(utf8Steps(await file.read(MAX_UNPACKED), false))
   } catch (err) {
     if (err instanceof UnpackLimitError) throw err
     throw new RowsParseError('PARSE', err instanceof Error ? err.message : String(err), {
@@ -337,8 +339,7 @@ class OdsReader {
 }
 
 /** The sheets of an OpenDocument spreadsheet, each as rows of text (a value's own text, dates and numbers included). */
-export function* odsTables(bytes: Uint8Array, options: ReadOptions = {}): Generator<null, FileTable[]> {
-  const content = odsContent(bytes)
+export function* odsTables(content: string, options: ReadOptions = {}): Generator<null, FileTable[]> {
   const survey = new OdsReader(options)
   for (const _ of survey.read(content)) yield null
   return survey.sheets.map((name, i) => ({

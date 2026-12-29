@@ -73,6 +73,35 @@ describe('limits', () => {
     expect(() => readZip(new Uint8Array(stored))[0]?.bytes(1000)).toThrow(UnpackLimitError)
   })
 
+  it('reads an entry off the shared thread with the same checks: its bytes, the limit, damage, the method', async () => {
+    const big = await collect(zipStream([{ name: 'a.txt', data: 'x'.repeat(100_000) }]))
+    const [file] = readZip(new Uint8Array(big))
+    expect(Buffer.from((await file?.read(200_000)) ?? []).toString()).toBe('x'.repeat(100_000))
+    expect(await file?.read()).toEqual(file?.bytes())
+    await expect(file?.read(1000)).rejects.toThrow(UnpackLimitError)
+    await expect(file?.read(1000)).rejects.toThrow('The entry a.txt inflates to more than 1000 bytes')
+    await expect(file?.read(99_999)).rejects.toThrow(UnpackLimitError)
+    expect(await file?.read(100_000)).toHaveLength(100_000)
+
+    const stored = new Uint8Array(await collect(zipStream([{ name: 's.txt', data: 'payload', store: true }])))
+    expect(Buffer.from((await readZip(stored)[0]?.read(7)) ?? []).toString()).toBe('payload')
+    await expect(readZip(stored)[0]?.read(6)).rejects.toThrow('The entry s.txt is larger than 6 bytes')
+    stored[Buffer.from(stored).indexOf('payload')] = 0x58
+    await expect(readZip(stored)[0]?.read()).rejects.toThrow('ZIP entry s.txt is damaged')
+
+    // Deflated bytes that are not a deflate stream: damage, not a size past the limit.
+    const broken = new Uint8Array(big)
+    broken.fill(0xff, 40, 60)
+    const failure = await readZip(broken)[0]
+      ?.read(200_000)
+      .then(
+        () => null,
+        (err: unknown) => err
+      )
+    expect(failure).toBeInstanceOf(Error)
+    expect(failure).not.toBeInstanceOf(UnpackLimitError)
+  })
+
   it('lets go of the input when the reader of a compressed stream stops early', async () => {
     let closed = false
     async function* endless() {

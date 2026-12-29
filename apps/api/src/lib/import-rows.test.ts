@@ -40,7 +40,7 @@ describe('ODS', () => {
     const bytes = new Uint8Array(
       Buffer.concat(await Array.fromAsync(officeBody('ods', adapter(), ns, ['users', 'empty'])))
     )
-    const sheets = readOds(bytes)
+    const sheets = await readOds(bytes)
     expect(sheets.map((s) => s.name)).toEqual(['users', 'empty'])
     expect(sheets[0]?.rows.map((r) => r.cells)).toEqual([
       ['id', 'name'],
@@ -52,8 +52,8 @@ describe('ODS', () => {
     expect(sheets[1]?.rows.map((r) => r.cells)).toEqual([['id']])
   })
 
-  it('is refused when it is not a spreadsheet', () => {
-    expect(() => readOds(new TextEncoder().encode('not a zip'))).toThrow(RowsParseError)
+  it('is refused when it is not a spreadsheet', async () => {
+    await expect(readOds(new TextEncoder().encode('not a zip'))).rejects.toThrow(RowsParseError)
   })
 })
 
@@ -168,9 +168,13 @@ describe('reading choices', () => {
       '<table:table-cell office:value-type="date" office:date-value="2024-01-02"><text:p>Jan 2, 2024</text:p></table:table-cell>' +
       '</table:table-row>'
     const file = await sheet(row)
-    expect(readOds(file)[0]?.rows[0]?.cells).toEqual(['0.25', '5', '2024-01-02'])
-    expect(readOds(file, { odsText: { percentage: true } })[0]?.rows[0]?.cells).toEqual(['25%', '5', '2024-01-02'])
-    expect(readOds(file, { odsText: { currency: true, date: true } })[0]?.rows[0]?.cells).toEqual([
+    expect((await readOds(file))[0]?.rows[0]?.cells).toEqual(['0.25', '5', '2024-01-02'])
+    expect((await readOds(file, { odsText: { percentage: true } }))[0]?.rows[0]?.cells).toEqual([
+      '25%',
+      '5',
+      '2024-01-02',
+    ])
+    expect((await readOds(file, { odsText: { currency: true, date: true } }))[0]?.rows[0]?.cells).toEqual([
       '0.25',
       '$5.00',
       'Jan 2, 2024',
@@ -182,8 +186,8 @@ describe('reading choices', () => {
       '<table:table-row><table:table-cell office:value-type="string"><text:p>a</text:p></table:table-cell></table:table-row>'
     const empty = '<table:table-row><table:table-cell/></table:table-row>'
     const file = await sheet(`${full}${empty}${full}${empty}${empty}`)
-    expect(readOds(file)[0]?.rows.map((r) => r.cells)).toEqual([['a'], ['a']])
-    expect(readOds(file, { skipBlank: false })[0]?.rows.map((r) => r.cells)).toEqual([['a'], [], ['a']])
+    expect((await readOds(file))[0]?.rows.map((r) => r.cells)).toEqual([['a'], ['a']])
+    expect((await readOds(file, { skipBlank: false }))[0]?.rows.map((r) => r.cells)).toEqual([['a'], [], ['a']])
   })
 
   it('reads XML and wiki rows with no values only when asked', () => {

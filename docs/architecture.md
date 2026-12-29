@@ -298,9 +298,9 @@ flowchart LR
   sum --> warn["runWarnings<br/>CANCELLED / ROLLED_BACK…"]
 ```
 
-アップロードは `import-run.ts` の `prepareImport` が先に開きます（gzip・ZIP を展開し、文字コードを UTF-8 に直す。展開後の大きさに上限）。その先は SQL が `importSql`、そのほか（CSV・ODS・XML・MediaWiki の表）が `importRows` で、後者は形式ごとの読み手が `RowsSource`（見出し + 行）に揃えるので、テーブルの作成（値から型を推定）・重複キーの扱い・行の飛ばし方は 1 か所です。サーバー全体のインポートは同じ経路を、データベースを持たない名前空間（`serverNamespace`）で走らせます。
+アップロードは `import-run.ts` の `prepareImport` が先に開きます（gzip・ZIP を展開し、文字コードを UTF-8 に直す。展開後の大きさに上限）。展開は別のスレッドで行い（`zlib` の非同期版）、文字コードの変換は 1 MB ずつ進めて合間に順番を譲ります（`decode.ts`。区切りは改行の直後に置く：iconv-lite は、文字の途中で区切ると Big5 の文字を落とす）。その先は SQL が `importSql`、そのほか（CSV・ODS・XML・MediaWiki の表）が `importRows` で、後者は形式ごとの読み手が `RowsSource`（見出し + 行）に揃えるので、テーブルの作成（値から型を推定）・重複キーの扱い・行の飛ばし方は 1 か所です。サーバー全体のインポートは同じ経路を、データベースを持たない名前空間（`serverNamespace`）で走らせます。
 
-**なぜ 2 回読むか** — 進捗の全体数と、閉じていないコメントや空のファイルの拒否は、実行の前に要ります。読み直しは 64 MB で約 1 秒ですが、文も結果も溜めずに済みます（`ExecuteOptions.statements` に読みながら渡し、`keepResults: false` で結果を返させません）。行の取り込みも同じ考えで、使うたびにファイルを読み直します。1 回目の読み（文を数えている間）は、アダプターがまだ実行を知らないので `cancelQuery` では止まりません。その間の「中止」は `import-stop.ts` の `EarlyStop` が受け、文を 1 つも渡さずに終わります（`/sql/cancel` は、先にこちらを見てからアダプターに尋ねます）。
+**なぜ 2 回読むか** — 進捗の全体数と、閉じていないコメントや空のファイルの拒否は、実行の前に要ります。読み直しは 64 MB で約 1 秒ですが、文も結果も溜めずに済みます（`ExecuteOptions.statements` に読みながら渡し、`keepResults: false` で結果を返させません）。行の取り込みも同じ考えで、使うたびにファイルを読み直します。1 回目の読み（文を数えている間）は、アダプターがまだ実行を知らないので `cancelQuery` では止まりません。その間と、その前の展開・変換の間の「中止」は `import-stop.ts` の `EarlyStop` が受け、文を 1 つも渡さずに終わります（`/sql/cancel` は、先にこちらを見てからアダプターに尋ねます）。
 
 ## 7. 画面側
 

@@ -114,7 +114,7 @@ const row = (...cells: string[]) => `<table:table-row>${cells.join('')}</table:t
 const sheet = (name: string | null, ...rows: string[]) =>
   `<table:table${name === null ? '' : ` table:name="${name}"`}>${rows.join('')}</table:table>`
 const cellsOf = async (body: string, options?: Parameters<typeof readOds>[1]) =>
-  readOds(await ods(body), options).map((s) => s.rows.map((r) => r.cells))
+  (await readOds(await ods(body), options)).map((s) => s.rows.map((r) => r.cells))
 
 describe('readOds', () => {
   it('reads each kind of value from the attribute that holds it', async () => {
@@ -246,7 +246,7 @@ describe('readOds', () => {
   })
 
   it('numbers the lines from 1 and counts a repeated row for each of its copies', async () => {
-    const sheets = readOds(
+    const sheets = await readOds(
       await ods(
         sheet(
           'S',
@@ -268,7 +268,7 @@ describe('readOds', () => {
   })
 
   it('makes every copy of a repeated row, however many', async () => {
-    const sheets = readOds(await ods(sheet('S', repeatedRow('100001', '1'), row(number('2')))))
+    const sheets = await readOds(await ods(sheet('S', repeatedRow('100001', '1'), row(number('2')))))
     const rows = sheets[0]?.rows ?? []
     expect(rows).toHaveLength(100_002)
     expect(rows[100_000]).toEqual({ line: 100_001, cells: ['1'] })
@@ -308,16 +308,18 @@ describe('readOds', () => {
     const bytes = await ods(
       sheet('S', row(number('1')), blank(3), row(number('2')), blank(4), row(number('3')), blank(9))
     )
-    expect(readOds(bytes, { skipBlank: false, maxCells: 13 })[0]?.rows).toHaveLength(10)
-    expect(() => readOds(bytes, { skipBlank: false, maxCells: 12 })).toThrow('The file holds more than 12 cells')
+    expect((await readOds(bytes, { skipBlank: false, maxCells: 13 }))[0]?.rows).toHaveLength(10)
+    await expect(readOds(bytes, { skipBlank: false, maxCells: 12 })).rejects.toThrow(
+      'The file holds more than 12 cells'
+    )
   })
 
   it('does not count the padding of a sheet, nor blank rows it leaves out', async () => {
     const pad = '<table:table-row table:number-rows-repeated="4000000000"/>'
     const padded = await ods(sheet('S', row(number('1')), pad))
-    expect(readOds(padded, { skipBlank: false })[0]?.rows).toEqual([{ line: 1, cells: ['1'] }])
+    expect((await readOds(padded, { skipBlank: false }))[0]?.rows).toEqual([{ line: 1, cells: ['1'] }])
     const gap = await ods(sheet('S', row(number('1')), pad, row(number('2'))))
-    expect(readOds(gap)[0]?.rows.map((r) => r.line)).toEqual([1, 4_000_000_002])
+    expect((await readOds(gap))[0]?.rows.map((r) => r.line)).toEqual([1, 4_000_000_002])
   })
 
   it('takes a value past the most cells of a row for none', async () => {
@@ -338,27 +340,27 @@ describe('readOds', () => {
     const spaces = (runs: number) =>
       sheet('S', row(cell('office:value-type="string"', `<text:p>${run.repeat(runs)}</text:p>`)))
     const tooMany = await ods(spaces(Math.floor(MAX_UNPACKED / 1000) + 1))
-    expect(() => readOds(tooMany)).toThrow(UnpackLimitError)
-    expect(readOds(await ods(spaces(2)))[0]?.rows[0]?.cells[0]).toHaveLength(2000)
+    await expect(readOds(tooMany)).rejects.toThrow(UnpackLimitError)
+    expect((await readOds(await ods(spaces(2))))[0]?.rows[0]?.cells[0]).toHaveLength(2000)
   })
 
   it('refuses copies of a long value that come to more than a file may unpack to', async () => {
     const value = 'x'.repeat(100_000)
     const copies = MAX_UNPACKED / value.length
     const over = String(Math.floor(copies) + 1)
-    expect(readOds(await ods(sheet('S', repeatedRow(String(Math.floor(copies)), value))))[0]?.rows).toHaveLength(
-      Math.floor(copies)
-    )
+    expect(
+      (await readOds(await ods(sheet('S', repeatedRow(String(Math.floor(copies)), value)))))[0]?.rows
+    ).toHaveLength(Math.floor(copies))
     const rows = await ods(sheet('S', repeatedRow(over, value)))
-    expect(() => readOds(rows)).toThrow(UnpackLimitError)
+    await expect(readOds(rows)).rejects.toThrow(UnpackLimitError)
     const cells = await ods(
       sheet('S', row(cell(`office:value-type="float" office:value="${value}" table:number-columns-repeated="${over}"`)))
     )
-    expect(() => readOds(cells)).toThrow(UnpackLimitError)
+    await expect(readOds(cells)).rejects.toThrow(UnpackLimitError)
   })
 
   it('takes a negative count of rows for one', async () => {
-    const sheets = readOds(await ods(sheet('S', repeatedRow('-3', '1'), row(number('2')))))
+    const sheets = await readOds(await ods(sheet('S', repeatedRow('-3', '1'), row(number('2')))))
     expect(sheets[0]?.rows.map((r) => r.line)).toEqual([1, 2])
   })
 
@@ -388,7 +390,7 @@ describe('readOds', () => {
       row(cell('office:value-type="float" office:value="2"')),
       `<table:table-row table:number-rows-repeated="1000"><table:table-cell table:number-columns-repeated="9"/></table:table-row>`
     )
-    const sheets = readOds(await ods(body), { skipBlank: false })
+    const sheets = await readOds(await ods(body), { skipBlank: false })
     expect(sheets[0]?.rows).toEqual([
       { line: 1, cells: [] },
       { line: 2, cells: ['1'] },
@@ -396,8 +398,8 @@ describe('readOds', () => {
       { line: 4, cells: [] },
       { line: 5, cells: ['2'] },
     ])
-    expect(readOds(await ods(body), { skipBlank: true })[0]?.rows.map((r) => r.line)).toEqual([2, 5])
-    expect(readOds(await ods(body))[0]?.rows.map((r) => r.line)).toEqual([2, 5])
+    expect((await readOds(await ods(body), { skipBlank: true }))[0]?.rows.map((r) => r.line)).toEqual([2, 5])
+    expect((await readOds(await ods(body)))[0]?.rows.map((r) => r.line)).toEqual([2, 5])
   })
 
   it('reads a covered cell like a cell', async () => {
@@ -414,7 +416,7 @@ describe('readOds', () => {
   })
 
   it('names the sheets, and a sheet without a name by its place; lines start over in each', async () => {
-    const sheets = readOds(
+    const sheets = await readOds(
       await ods(
         sheet('First', row(cell('office:value-type="float" office:value="1"'))) +
           sheet(null, row(cell('office:value-type="float" office:value="2"'))) +
@@ -426,8 +428,8 @@ describe('readOds', () => {
   })
 
   it('answers an empty list for a document without tables, and ignores rows outside one', async () => {
-    expect(readOds(await ods(''))).toEqual([])
-    expect(readOds(await ods(row(cell('office:value-type="float" office:value="1"'))))).toEqual([])
+    expect(await readOds(await ods(''))).toEqual([])
+    expect(await readOds(await ods(row(cell('office:value-type="float" office:value="1"'))))).toEqual([])
   })
 
   it('refuses a zip without content.xml, naming what is missing', async () => {
