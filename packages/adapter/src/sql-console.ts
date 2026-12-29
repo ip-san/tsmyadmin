@@ -11,7 +11,7 @@ import type { Dialect, Namespace, ProfileStage, StatementResult } from '@tsmyadm
 import type { Canceller, Conn, RawResult } from './driver.ts'
 import { CONSOLE } from './sql/cells.ts'
 import { WRAP_PREFIX, wrapReadOnly } from './sql/read-wrap.ts'
-import { copyBlock, splitStatements, stripLeadingComments, stripLiterals } from './sql/split.ts'
+import { copyBlock, type Statement, splitStatements, stripLeadingComments, stripLiterals } from './sql/split.ts'
 import { AdapterError, type ExecuteOptions } from './types.ts'
 
 /** psql meta-command line (`\connect`, `\copy`, `\.`) that reached the server-side splitter. */
@@ -98,6 +98,45 @@ export interface ConsoleHost {
   toAdapterError(err: unknown): AdapterError
 }
 
+/** Which statement of the script a result is of. */
+type ResultSource = Pick<StatementResult, 'sql' | 'line' | 'statement'>
+
+/** One result of a statement as the console shows it, its rows cut at `maxRows`. */
+function statementResult(
+  r: RawResult,
+  source: ResultSource & { durationMs: number },
+  maxRows: number,
+  profile: ProfileStage[] | null
+): StatementResult {
+  const extras = {
+    ...(r.notices && r.notices.length > 0 ? { notices: r.notices } : {}),
+    ...(profile && profile.length > 0 ? { profile } : {}),
+  }
+  if (!r.hasRows) return { kind: 'affected', ...source, affectedRows: r.affectedRows, ...extras }
+  const over = r.rows.length > maxRows
+  return {
+    kind: 'rows',
+    ...source,
+    ...extras,
+    result: {
+      columns: r.columns,
+      rows: over ? r.rows.slice(0, maxRows) : r.rows,
+      truncated: over || r.cutShort === true,
+    },
+  }
+}
+
+function errorResult(e: AdapterError, source: ResultSource): StatementResult {
+  return {
+    kind: 'error',
+    ...source,
+    message: e.detail ?? e.message,
+    code: e.code,
+    ...(e.nativeCode ? { nativeCode: e.nativeCode } : {}),
+    ...(e.position ? { position: e.position } : {}),
+  }
+}
+
 export class ScriptRunner {
   constructor(private readonly host: ConsoleHost) {}
 
@@ -134,127 +173,9 @@ export class ScriptRunner {
         ns,
         async (conn) => {
           try {
-            // User SQL may SET the session timeout / namespace itself; never trust the cached values afterwards.
-            this.host.forgetSessionState(conn)
-            let capped = await this.host.capResultRows(conn, opts.maxRows)
-            const profiling = opts.profile ? await this.host.startProfiling(conn) : false
-            // Published only now: a cancel must interrupt the user's first statement, not the session setup.
-            if (opts.queryId) resolveBackend(await this.backendId(conn))
-            for (const [statement, st] of statements.entries()) {
-              if (entry.cancelled) {
-                entry.interrupted = true
-                break
-              }
-              const started = performance.now()
-              try {
-                entry.inFlight = true
-                let list: RawResult[]
-                const code = stripLiterals(st.sql, this.host.dialect)
-                const copy =
-                  this.host.dialect === 'postgres' ? copyBlock(stripLeadingComments(st.sql, 'postgres')) : null
-                try {
-                  if (META_COMMAND.test(st.sql)) {
-                    throw new AdapterError(
-                      'UNSUPPORTED',
-                      `psql meta-command is not supported: ${st.sql.split(/\s/)[0]}`,
-                      `psql meta-command is not supported: ${st.sql.split(/\s/)[0]}`
-                    )
-                  }
-                  if (copy) {
-                    if (!conn.copyFrom) throw new AdapterError('UNSUPPORTED', 'COPY FROM stdin is not supported')
-                    const affectedRows = await conn.copyFrom(copy.statement, copy.data)
-                    list = [{ hasRows: false, affectedRows, columns: [], rows: [] }]
-                  } else {
-                    list = await this.runStatement(
-                      conn,
-                      st.sql,
-                      capped && !HAS_LIMIT.test(code) ? null : opts.maxRows,
-                      () => entry.cancelled
-                    )
-                  }
-                } finally {
-                  entry.inFlight = false
-                }
-                // Read before anything else runs: the profile is of the most recent statement.
-                const stages = profiling ? await this.host.readProfile(conn).catch(() => null) : null
-                const profile = stages && stages.length > 0 ? { profile: stages } : {}
-                // A script that changed the cap itself (SET SESSION sql_select_limit …) gets it re-applied.
-                if (capped && TOUCHES_CAP.test(code)) capped = await this.host.capResultRows(conn, opts.maxRows)
-                const durationMs = Math.round(performance.now() - started)
-                for (const r of list) {
-                  if (r.hasRows) {
-                    const truncated = r.rows.length > opts.maxRows || r.cutShort === true
-                    await emit({
-                      kind: 'rows',
-                      sql: st.sql,
-                      line: st.line,
-                      statement,
-                      durationMs,
-                      ...(r.notices && r.notices.length > 0 ? { notices: r.notices } : {}),
-                      ...profile,
-                      result: {
-                        columns: r.columns,
-                        rows: r.rows.length > opts.maxRows ? r.rows.slice(0, opts.maxRows) : r.rows,
-                        truncated,
-                      },
-                    })
-                  } else {
-                    await emit({
-                      kind: 'affected',
-                      sql: st.sql,
-                      line: st.line,
-                      statement,
-                      durationMs,
-                      affectedRows: r.affectedRows,
-                      ...(r.notices && r.notices.length > 0 ? { notices: r.notices } : {}),
-                      ...profile,
-                    })
-                  }
-                }
-              } catch (err) {
-                const e = err instanceof AdapterError ? err : this.host.toAdapterError(err)
-                await emit({
-                  kind: 'error',
-                  sql: st.sql,
-                  line: st.line,
-                  statement,
-                  message: e.detail ?? e.message,
-                  code: e.code,
-                  ...(e.nativeCode ? { nativeCode: e.nativeCode } : {}),
-                  ...(e.position ? { position: e.position } : {}),
-                })
-                if (entry.cancelled) entry.interrupted = true
-                if (opts.stopOnError) break
-              }
-            }
+            await this.runScript(conn, statements, opts, entry, resolveBackend, emit)
           } finally {
-            // Each execution is autocommitted: a transaction the script left open (or aborted) must not leak
-            // into the next borrower of this pooled connection — nor may any session state the script set
-            // (autocommit, sql_mode, SET ROLE, user variables, ...), hence the full session reset afterwards.
-            // In a finally so an onResult/backendId failure cannot return a dirty connection to the pool.
-            // After a cancel the connection is closed rather than reused: a KILL QUERY / pg_cancel_backend
-            // signal still in transit would otherwise interrupt whatever the next borrower runs on it.
-            // Asked before the ROLLBACK, including after a cancel: KILL QUERY / pg_cancel_backend end the
-            // statement, not the transaction, so an interrupted script leaves work behind just like any other.
-            // The caller's callback may throw; the connection is cleaned up all the same, and the error goes on.
-            try {
-              if (opts.onTransactionOpen) {
-                // A probe that cannot run says nothing rather than something wrong.
-                const open = await conn.inTransaction?.().catch(() => false)
-                opts.onTransactionOpen(open === true)
-              }
-            } finally {
-              if (entry.cancelled) conn.discard()
-              else {
-                await conn.query('ROLLBACK').catch(() => undefined)
-                await conn.reset()
-                // Asked again after those round trips: a cancel that arrived during them has sent (or is about to
-                // send) its signal to this backend, and the connection must not go back to the pool with it.
-                // Nothing here waits on I/O before the release, and a cancel opens its own connection before it
-                // looks again, so one that arrives from now on finds the run over and sends nothing.
-                if (entry.cancelled) conn.discard()
-              }
-            }
+            await this.cleanUp(conn, entry, opts)
           }
         },
         opts.timeoutMs
@@ -268,6 +189,94 @@ export class ScriptRunner {
       resolveSettled()
     }
     return results
+  }
+
+  /** The statements in order, each one's results or error passed to `emit`. */
+  private async runScript(
+    conn: Conn,
+    statements: readonly Statement[],
+    opts: ExecuteOptions,
+    entry: RunningEntry,
+    publish: (backend: string) => void,
+    emit: (r: StatementResult) => Promise<void>
+  ): Promise<void> {
+    // User SQL may SET the session timeout / namespace itself; never trust the cached values afterwards.
+    this.host.forgetSessionState(conn)
+    let capped = await this.host.capResultRows(conn, opts.maxRows)
+    const profiling = opts.profile ? await this.host.startProfiling(conn) : false
+    // Published only now: a cancel must interrupt the user's first statement, not the session setup.
+    if (opts.queryId) publish(await this.backendId(conn))
+    for (const [statement, st] of statements.entries()) {
+      if (entry.cancelled) {
+        entry.interrupted = true
+        break
+      }
+      const started = performance.now()
+      const source = { sql: st.sql, line: st.line, statement }
+      try {
+        const code = stripLiterals(st.sql, this.host.dialect)
+        const wrapMaxRows = capped && !HAS_LIMIT.test(code) ? null : opts.maxRows
+        const list = await this.send(conn, st.sql, wrapMaxRows, entry)
+        // Read before anything else runs: the profile is of the most recent statement.
+        const profile = profiling ? await this.host.readProfile(conn).catch(() => null) : null
+        // A script that changed the cap itself (SET SESSION sql_select_limit …) gets it re-applied.
+        if (capped && TOUCHES_CAP.test(code)) capped = await this.host.capResultRows(conn, opts.maxRows)
+        const durationMs = Math.round(performance.now() - started)
+        for (const r of list) await emit(statementResult(r, { ...source, durationMs }, opts.maxRows, profile))
+      } catch (err) {
+        await emit(errorResult(err instanceof AdapterError ? err : this.host.toAdapterError(err), source))
+        if (entry.cancelled) entry.interrupted = true
+        if (opts.stopOnError) break
+      }
+    }
+  }
+
+  /** Sends one statement of a script (a COPY block with its data), marked in flight for as long as it is on the wire. */
+  private async send(conn: Conn, sql: string, wrapMaxRows: number | null, entry: RunningEntry): Promise<RawResult[]> {
+    if (META_COMMAND.test(sql)) {
+      const message = `psql meta-command is not supported: ${sql.split(/\s/)[0]}`
+      throw new AdapterError('UNSUPPORTED', message, message)
+    }
+    const copy = this.host.dialect === 'postgres' ? copyBlock(stripLeadingComments(sql, 'postgres')) : null
+    entry.inFlight = true
+    try {
+      if (!copy) return await this.runStatement(conn, sql, wrapMaxRows, () => entry.cancelled)
+      if (!conn.copyFrom) throw new AdapterError('UNSUPPORTED', 'COPY FROM stdin is not supported')
+      const affectedRows = await conn.copyFrom(copy.statement, copy.data)
+      return [{ hasRows: false, affectedRows, columns: [], rows: [] }]
+    } finally {
+      entry.inFlight = false
+    }
+  }
+
+  /**
+   * Makes the connection fit for its next borrower, however the script ended (a failing onResult or backendId
+   * included). Each execution is autocommitted: neither a transaction the script left open (or aborted) nor any
+   * session state it set (autocommit, sql_mode, SET ROLE, user variables, ...) may leak, hence the ROLLBACK and the
+   * full session reset. After a cancel the connection is closed instead: a KILL QUERY / pg_cancel_backend signal
+   * still in transit would otherwise interrupt whatever the next borrower runs on it.
+   */
+  private async cleanUp(conn: Conn, entry: RunningEntry, opts: ExecuteOptions): Promise<void> {
+    // The caller's callback may throw; the connection is cleaned up all the same, and the error goes on.
+    try {
+      if (opts.onTransactionOpen) {
+        // Asked before the ROLLBACK, including after a cancel: KILL QUERY / pg_cancel_backend end the statement, not
+        // the transaction, so an interrupted script leaves work behind just like any other.
+        // A probe that cannot run says nothing rather than something wrong.
+        const open = await conn.inTransaction?.().catch(() => false)
+        opts.onTransactionOpen(open === true)
+      }
+    } finally {
+      if (!entry.cancelled) {
+        await conn.query('ROLLBACK').catch(() => undefined)
+        await conn.reset()
+      }
+      // Asked (again) after those round trips: a cancel that arrived during them has sent (or is about to send) its
+      // signal to this backend, and the connection must not go back to the pool with it. Nothing here waits on I/O
+      // before the release, and a cancel opens its own connection before it looks again, so one that arrives from now
+      // on finds the run over and sends nothing.
+      if (entry.cancelled) conn.discard()
+    }
   }
 
   /**

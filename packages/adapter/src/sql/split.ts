@@ -273,7 +273,12 @@ export function splitStatements(
    */
   state?: { delimiter?: string; unterminated?: boolean }
 ): Statement[] {
-  return scan(input, dialect, state, true).statements
+  const splitter = new Splitter(input, dialect, true).run()
+  if (state) {
+    state.delimiter = splitter.delimiter
+    state.unterminated = splitter.unterminated
+  }
+  return splitter.statements
 }
 
 /**
@@ -281,156 +286,186 @@ export function splitStatements(
  * and it is the array of them, not the count, that costs the memory (several times the size of the dump).
  */
 export function countStatements(input: string, dialect: Dialect): number {
-  return scan(input, dialect, undefined, false).count
+  return new Splitter(input, dialect, false).run().count
 }
 
-/** The scan behind both: `keepAll` false holds only the last statement (a COPY block's data is added to it). */
-function scan(
-  input: string,
-  dialect: Dialect,
-  state: { delimiter?: string; unterminated?: boolean } | undefined,
-  keepAll: boolean
-): { statements: Statement[]; count: number } {
-  const rules = lexicalRules(dialect)
-  let unterminated = false
-  const out: Statement[] = []
-  let count = 0
-  const emit = (statement: Statement) => {
-    count++
-    if (!keepAll) out.length = 0
-    out.push(statement)
-  }
-  const n = input.length
-  let i = 0
-  let start = 0
-  let line = 1
-  let startLine = 1
-  let hasCode = false
-  let delimiter = ';'
+/** What is before the cursor on its line is blank: where a client command may start. */
+const LINE_START = /(?:^|\n)[ \t]*$/
+
+/**
+ * The scan behind both: one pass over the script, with the cursor (`i`) always between two tokens. `keepAll` false
+ * holds only the last statement (a COPY block's data is added to it).
+ */
+class Splitter {
+  readonly statements: Statement[] = []
+  count = 0
+  /** The statement delimiter in force (a DELIMITER line changes it). */
+  delimiter = ';'
+  /** The input ended inside a literal, comment or COPY block. */
+  unterminated = false
+
+  private readonly rules: ReturnType<typeof lexicalRules>
+  private i = 0
+  private line = 1
+  /** Where the statement being read starts, and its line. */
+  private start = 0
+  private startLine = 1
+  /** Whether it holds anything but comments and blanks so far. */
+  private hasCode = false
   // PostgreSQL SQL-standard function bodies: `BEGIN ATOMIC ... END` holds statements separated by `;`.
   // CASE ... END inside such a body must not close it.
-  let atomicDepth = 0
-  let caseDepth = 0
+  private atomicDepth = 0
+  private caseDepth = 0
   // MySQL: a `SET sql_mode = '…NO_BACKSLASH_ESCAPES…'` statement changes how later string literals are read
   // (a dump wraps programs created under that mode in exactly such statements).
-  let noBackslash = false
-  // `SET @saved = @@sql_mode` … `SET sql_mode = @saved`: the value a user variable holds, when known.
-  const savedModes = new Map<string, boolean>()
-
+  private noBackslash = false
+  /** `SET @saved = @@sql_mode` … `SET sql_mode = @saved`: the value a user variable holds, when known. */
+  private readonly savedModes = new Map<string, boolean>()
   /** After a `COPY … FROM stdin;` the data lines up to the `\.` terminator belong to that statement. */
-  let copyData = false
-  const flush = (end: number) => {
-    const sql = input.slice(start, end).trim()
-    if (hasCode && sql.length > 0) {
-      // pg_dump / mysqldump put a comment block above every statement: errors point at the code below it.
-      const body = stripLeadingComments(sql, dialect)
-      const lead = sql.slice(0, sql.length - body.length)
-      emit({ sql, line: startLine + lead.split('\n').length - 1 })
-      if (rules.tracksSqlMode) noBackslash = trackSqlMode(sql, noBackslash, savedModes)
-      if (rules.copyFromStdin && COPY_FROM_STDIN.test(body)) copyData = true
-    }
-    hasCode = false
-  }
-  const countLines = (from: number, to: number) => {
-    for (let k = from; k < to; k++) if (input[k] === '\n') line++
-  }
-  const skipTo = (stop: number) => {
-    countLines(i, stop)
-    i = stop
+  private copyData = false
+
+  constructor(
+    private readonly input: string,
+    private readonly dialect: Dialect,
+    private readonly keepAll: boolean
+  ) {
+    this.rules = lexicalRules(dialect)
   }
 
-  while (i < n) {
-    const ch = input[i] as string
-    if (copyData) {
-      // The block ends at a line holding only `\.`; the data (tabs, backslashes, quotes) is not SQL.
-      copyData = false
-      // The data starts on the next line (CRLF files included: a leading `\r` would be a phantom empty row).
-      const from = input.startsWith('\r\n', i) ? i + 2 : input[i] === '\n' ? i + 1 : i
-      const m = /(?:^|\n)\\\.[ \t]*(?:\r?\n|$)/.exec(input.slice(from))
-      const stop = m ? from + m.index + m[0].length : n
-      if (!m) unterminated = true
-      const last = out[out.length - 1]
-      // The terminator line itself is kept (`\.`), minus its line ending, so the executor can find the block's end.
-      if (last) last.sql = `${last.sql}\n${withoutLineEnd(input.slice(from, stop))}`
-      skipTo(stop)
-      start = i
-      startLine = line
-      continue
+  run(): this {
+    const { input } = this
+    while (this.i < input.length) {
+      const ch = input[this.i] as string
+      if (this.copyData) this.readCopyData()
+      else if (!this.readMetaCommand(ch) && !this.skipLeadingBlank(ch) && !this.readDelimiterCommand(ch))
+        this.readCode(ch)
     }
-    // psql meta-commands (`\restrict`, `\connect`, `\.`) are a line each, only between statements.
-    if (rules.psqlMetaCommands && ch === '\\' && !hasCode && /(?:^|\n)[ \t]*$/.test(input.slice(start, i))) {
-      const end = input.indexOf('\n', i)
-      const stop = end < 0 ? n : end
-      const command = input.slice(i, stop).trim()
-      // pg_dump ≥ 17.6 brackets the file in \restrict / \unrestrict, which only psql understands: no-ops here.
-      if (!/^\\(?:un)?restrict\b/.test(command)) emit({ sql: command, line })
-      skipTo(stop)
-      start = i
-      startLine = line
-      continue
+    this.flush(input.length)
+    return this
+  }
+
+  private emit(statement: Statement): void {
+    this.count++
+    if (!this.keepAll) this.statements.length = 0
+    this.statements.push(statement)
+  }
+
+  /** Ends the statement being read at `end`; one of only comments and blanks is dropped. */
+  private flush(end: number): void {
+    const sql = this.input.slice(this.start, end).trim()
+    if (this.hasCode && sql.length > 0) {
+      // pg_dump / mysqldump put a comment block above every statement: errors point at the code below it.
+      const body = stripLeadingComments(sql, this.dialect)
+      const lead = sql.slice(0, sql.length - body.length)
+      this.emit({ sql, line: this.startLine + lead.split('\n').length - 1 })
+      if (this.rules.tracksSqlMode) this.noBackslash = trackSqlMode(sql, this.noBackslash, this.savedModes)
+      if (this.rules.copyFromStdin && COPY_FROM_STDIN.test(body)) this.copyData = true
     }
-    if (i === start && /\s/.test(ch)) {
-      if (ch === '\n') line++
-      i++
-      start = i
-      startLine = line
-      continue
-    }
-    // DELIMITER is a client command: it must start a line and no code of the current statement may precede it
-    // (leading comments are fine — mysqldump routine dumps begin with them).
-    if (
-      !hasCode &&
-      rules.delimiterCommand &&
-      (ch === 'D' || ch === 'd') &&
-      /(?:^|\n)[ \t]*$/.test(input.slice(start, i))
-    ) {
-      const m = DELIMITER_LINE.exec(input.slice(i))
-      if (m) {
-        delimiter = m[1] as string
-        skipTo(i + m[0].length)
-        start = i
-        startLine = line
-        continue
-      }
-    }
-    const token = scanToken(input, i, dialect, noBackslash)
-    if (token?.kind === 'word') {
-      if (rules.beginAtomic) {
-        const upper = input.slice(i, token.end).toUpperCase()
-        if (upper === 'BEGIN' && /^\s+ATOMIC\b/i.test(input.slice(token.end))) atomicDepth++
-        else if (atomicDepth > 0 && upper === 'CASE') caseDepth++
-        else if (atomicDepth > 0 && upper === 'END') {
-          if (caseDepth > 0) caseDepth--
-          else atomicDepth--
-        }
-      }
-      hasCode = true
-      skipTo(token.end)
-      continue
-    }
+    this.hasCode = false
+  }
+
+  /** Moves the cursor to `stop`, counting the lines it passes. */
+  private skipTo(stop: number): void {
+    for (let k = this.i; k < stop; k++) if (this.input[k] === '\n') this.line++
+    this.i = stop
+  }
+
+  /** The next statement starts at the cursor. */
+  private startHere(): void {
+    this.start = this.i
+    this.startLine = this.line
+  }
+
+  /** The data of a COPY block: up to a line holding only `\.`; what is in it (tabs, backslashes, quotes) is not SQL. */
+  private readCopyData(): void {
+    const { input, i } = this
+    this.copyData = false
+    // The data starts on the next line (CRLF files included: a leading `\r` would be a phantom empty row).
+    const from = input.startsWith('\r\n', i) ? i + 2 : input[i] === '\n' ? i + 1 : i
+    const m = /(?:^|\n)\\\.[ \t]*(?:\r?\n|$)/.exec(input.slice(from))
+    const stop = m ? from + m.index + m[0].length : input.length
+    if (!m) this.unterminated = true
+    const last = this.statements[this.statements.length - 1]
+    // The terminator line itself is kept (`\.`), minus its line ending, so the executor can find the block's end.
+    if (last) last.sql = `${last.sql}\n${withoutLineEnd(input.slice(from, stop))}`
+    this.skipTo(stop)
+    this.startHere()
+  }
+
+  /** Only blanks precede the cursor on its line, and no code of the current statement precedes it. */
+  private atCommandStart(): boolean {
+    return !this.hasCode && LINE_START.test(this.input.slice(this.start, this.i))
+  }
+
+  /** psql meta-commands (`\restrict`, `\connect`, `\.`) are a line each, only between statements. */
+  private readMetaCommand(ch: string): boolean {
+    if (ch !== '\\' || !this.rules.psqlMetaCommands || !this.atCommandStart()) return false
+    const end = this.input.indexOf('\n', this.i)
+    const stop = end < 0 ? this.input.length : end
+    const command = this.input.slice(this.i, stop).trim()
+    // pg_dump ≥ 17.6 brackets the file in \restrict / \unrestrict, which only psql understands: no-ops here.
+    if (!/^\\(?:un)?restrict\b/.test(command)) this.emit({ sql: command, line: this.line })
+    this.skipTo(stop)
+    this.startHere()
+    return true
+  }
+
+  private skipLeadingBlank(ch: string): boolean {
+    if (this.i !== this.start || !/\s/.test(ch)) return false
+    this.skipTo(this.i + 1)
+    this.startHere()
+    return true
+  }
+
+  /**
+   * DELIMITER is a client command: it must start a line and no code of the current statement may precede it
+   * (leading comments are fine — mysqldump routine dumps begin with them).
+   */
+  private readDelimiterCommand(ch: string): boolean {
+    if ((ch !== 'D' && ch !== 'd') || !this.rules.delimiterCommand || !this.atCommandStart()) return false
+    const m = DELIMITER_LINE.exec(this.input.slice(this.i))
+    if (!m) return false
+    this.delimiter = m[1] as string
+    this.skipTo(this.i + m[0].length)
+    this.startHere()
+    return true
+  }
+
+  /** One token of a statement, the delimiter that ends it, or one other character. */
+  private readCode(ch: string): void {
+    const token = scanToken(this.input, this.i, this.dialect, this.noBackslash)
     if (token) {
+      if (token.kind === 'word' && this.rules.beginAtomic) this.trackAtomicBody(token.end)
       // MySQL executes "/*!40014 ... */" version comments (mysqldump's whole preamble is written that way), so
       // such a chunk is real code and must not be dropped as comment-only; so is any literal.
-      if (token.kind === 'literal' || token.kind === 'version-comment') hasCode = true
-      if (!token.closed) unterminated = true
-      skipTo(token.end)
-      continue
+      if (token.kind !== 'comment' && token.kind !== 'line-comment') this.hasCode = true
+      if (!token.closed) this.unterminated = true
+      this.skipTo(token.end)
+    } else if (this.atDelimiter(ch)) {
+      this.flush(this.i)
+      this.i += this.delimiter.length
+      this.startHere()
+    } else {
+      if (ch === '\n') this.line++
+      else if (!/\s/.test(ch)) this.hasCode = true
+      this.i++
     }
-    if (atomicDepth === 0 && (delimiter.length === 1 ? ch === delimiter : input.startsWith(delimiter, i))) {
-      flush(i)
-      i += delimiter.length
-      start = i
-      startLine = line
-      continue
+  }
+
+  private atDelimiter(ch: string): boolean {
+    if (this.atomicDepth > 0) return false
+    return this.delimiter.length === 1 ? ch === this.delimiter : this.input.startsWith(this.delimiter, this.i)
+  }
+
+  /** Follows the word that ends at `end` into and out of a `BEGIN ATOMIC … END` body. */
+  private trackAtomicBody(end: number): void {
+    const word = this.input.slice(this.i, end).toUpperCase()
+    if (word === 'BEGIN' && /^\s+ATOMIC\b/i.test(this.input.slice(end))) this.atomicDepth++
+    else if (this.atomicDepth === 0) return
+    else if (word === 'CASE') this.caseDepth++
+    else if (word === 'END') {
+      if (this.caseDepth > 0) this.caseDepth--
+      else this.atomicDepth--
     }
-    if (ch === '\n') line++
-    else if (!/\s/.test(ch)) hasCode = true
-    i++
   }
-  flush(n)
-  if (state) {
-    state.delimiter = delimiter
-    state.unterminated = unterminated
-  }
-  return { statements: out, count }
 }

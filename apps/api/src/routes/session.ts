@@ -151,6 +151,62 @@ function loginFailure(
   return errorResponse(c, err, deps.logger)
 }
 
+/** Whether the address may be logged in to: on the list, or a container found running. */
+async function hostAllowed(
+  { host, port }: Pick<LoginTarget, 'host' | 'port'>,
+  deps: Pick<SessionRouteDeps, 'allowedHosts' | 'discovered'>
+): Promise<boolean> {
+  if (isHostAllowed(host, port, deps.allowedHosts)) return true
+  return deps.discovered !== undefined && isHostAllowed(host, port, (await deps.discovered()).map(presetEntry))
+}
+
+function tooManyAttempts(c: Context, retryAfterSec: number, message = 'Too many login attempts; try again later') {
+  c.header('Retry-After', String(retryAfterSec))
+  return c.json(apiError('RATE_LIMITED', message), 429)
+}
+
+/** Why the account's second factor does not let the login through, with the factor; null when it does (or has none). */
+async function unprovenFactor(
+  cfg: SessionConfig,
+  deps: SecondFactorDeps,
+  config: Session['config'],
+  proof: Pick<LoginRequest, 'code' | 'passkey'>
+) {
+  const factor = await cfg.store.secondFactor?.get(config)
+  if (!factor) return null
+  const checked = await checkLoginFactor(cfg, deps, config, factor, proof)
+  return checked === 'ok' ? null : { factor, checked }
+}
+
+/** Logs and answers a login whose password was right and whose second factor was not. */
+async function secondFactorRefusal(
+  c: Context,
+  deps: Pick<SessionRouteDeps, 'logger' | 'secondFactor'>,
+  config: Session['config'],
+  { factor, checked }: NonNullable<Awaited<ReturnType<typeof unprovenFactor>>>,
+  audit: Record<string, unknown>
+) {
+  if (typeof checked === 'object') {
+    // The account's wrong guesses, from every address together, reached the limit: not looked at.
+    deps.logger.log('warn', 'login.second_factor.locked', audit)
+    return tooManyAttempts(c, checked.locked, 'Too many code attempts; try again later')
+  }
+  if (checked !== 'missing') {
+    deps.logger.log('warn', 'login.second_factor.failed', audit)
+    return c.json(apiError('SECOND_FACTOR_INVALID', 'That code is not valid'), 401)
+  }
+  deps.logger.log('warn', 'login.second_factor.missing', audit)
+  // The password was right: the answer may now carry a passkey challenge for the next attempt.
+  const challenge = await loginChallenge(deps.secondFactor, config, factor)
+  return c.json(
+    {
+      ...apiError('SECOND_FACTOR_REQUIRED', 'This account needs a one-time code or a passkey'),
+      ...(challenge ? { passkey: challenge } : {}),
+    },
+    401
+  )
+}
+
 export function sessionRoutes(cfg: SessionConfig, deps: SessionRouteDeps) {
   // Constant for the life of the process: it depends on which store was configured, not on the session.
   const savedQueriesMode = cfg.store.savedQueries ? 'server' : 'browser'
@@ -190,19 +246,14 @@ export function sessionRoutes(cfg: SessionConfig, deps: SessionRouteDeps) {
         if (!slot.allowed) {
           deps.ipLimiter.refund(ip, slot.windowEnd)
           deps.logger.log('warn', 'login.rate_limited', audit)
-          c.header('Retry-After', String(slot.retryAfterSec))
-          return c.json(apiError('RATE_LIMITED', 'Too many login attempts; try again later'), 429)
+          return tooManyAttempts(c, slot.retryAfterSec)
         }
         let failed = false
         try {
           // Before the per-user counter, so a mistyped host does not spend the budget for the user's real logins;
           // counted on the IP instead, because probing the allowlist is exactly the kind of sweep that limiter is
           // for (the 403-vs-401 difference tells a caller which hosts exist).
-          const allowed =
-            isHostAllowed(body.host, body.port, deps.allowedHosts) ||
-            (deps.discovered !== undefined &&
-              isHostAllowed(body.host, body.port, (await deps.discovered()).map(presetEntry)))
-          if (!allowed) {
+          if (!(await hostAllowed(body, deps))) {
             failed = true
             deps.logger.log('warn', 'login.host_not_allowed', audit)
             return c.json(
@@ -216,8 +267,7 @@ export function sessionRoutes(cfg: SessionConfig, deps: SessionRouteDeps) {
           const limit = deps.loginLimiter.hit(rateKey)
           if (!limit.allowed) {
             deps.logger.log('warn', 'login.rate_limited', audit)
-            c.header('Retry-After', String(limit.retryAfterSec))
-            return c.json(apiError('RATE_LIMITED', 'Too many login attempts; try again later'), 429)
+            return tooManyAttempts(c, limit.retryAfterSec)
           }
 
           const config = { ...body, host: normaliseHost(body.host) }
@@ -235,31 +285,13 @@ export function sessionRoutes(cfg: SessionConfig, deps: SessionRouteDeps) {
           }
           // The password is right; now the second factor, if this account has one. A refusal leaves nothing
           // behind — the session and its connection go — so there is no half-authenticated state to expire.
-          const factor = enrolled ? ((await cfg.store.secondFactor?.get(session.config)) ?? null) : null
-          if (factor) {
-            const checked = await checkLoginFactor(cfg, deps.secondFactor, session.config, factor, { code, passkey })
-            if (checked !== 'ok') {
-              await cfg.store.delete(session.id)
-              failed = true
-              if (typeof checked === 'object') {
-                // The account's wrong guesses, from every address together, reached the limit: not looked at.
-                deps.logger.log('warn', 'login.second_factor.locked', audit)
-                c.header('Retry-After', String(checked.locked))
-                return c.json(apiError('RATE_LIMITED', 'Too many code attempts; try again later'), 429)
-              }
-              const missing = checked === 'missing'
-              deps.logger.log('warn', missing ? 'login.second_factor.missing' : 'login.second_factor.failed', audit)
-              if (!missing) return c.json(apiError('SECOND_FACTOR_INVALID', 'That code is not valid'), 401)
-              // The password was right: the answer may now carry a passkey challenge for the next attempt.
-              const challenge = await loginChallenge(deps.secondFactor, session.config, factor)
-              return c.json(
-                {
-                  ...apiError('SECOND_FACTOR_REQUIRED', 'This account needs a one-time code or a passkey'),
-                  ...(challenge ? { passkey: challenge } : {}),
-                },
-                401
-              )
-            }
+          const unproven = enrolled
+            ? await unprovenFactor(cfg, deps.secondFactor, session.config, { code, passkey })
+            : null
+          if (unproven) {
+            await cfg.store.delete(session.id)
+            failed = true
+            return await secondFactorRefusal(c, deps, session.config, unproven, audit)
           }
           if (enrolled) await cfg.store.enforceLimit(session.config, session.id)
           deps.loginLimiter.reset(rateKey)
