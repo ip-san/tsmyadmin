@@ -78,7 +78,7 @@ interface RowsToInsert {
   columns: string[]
   /** The first row, already taken from `rest`: whether there is one decides that a transaction is opened at all. */
   first: IteratorResult<InputCell[]>
-  rest: Iterator<InputCell[]>
+  rest: Iterator<InputCell[]> | AsyncIterator<InputCell[]>
   toAdapterError: (err: unknown) => AdapterError
 }
 
@@ -98,7 +98,7 @@ export async function insertRowsOn(
     const batch: Cell[][] = []
     while (!first.done && batch.length < chunk) {
       batch.push(first.value)
-      first = rest.next()
+      first = await rest.next()
     }
     const params = new Params(dialect)
     const values = batch

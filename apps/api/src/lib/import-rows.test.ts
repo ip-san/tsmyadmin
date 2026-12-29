@@ -1,10 +1,11 @@
 import { FakeAdapter, fakeTable } from '@tsmyadmin/adapter/testing'
 import { describe, expect, it } from 'vitest'
+import { readOds, readWikiTables, readXmlTables } from '../test/file-tables.ts'
 import { collect } from './export.ts'
 import { mediawikiBody } from './export-documents.ts'
 import { xmlBody } from './export-formats.ts'
 import { officeBody } from './export-office.ts'
-import { decodeEntities, pickSheet, RowsParseError, readOds, readWikiTables, readXmlTables } from './import-rows.ts'
+import { decodeEntities, pickSheet, RowsParseError } from './import-rows.ts'
 import { zipStream } from './zip.ts'
 
 const adapter = () =>

@@ -2,7 +2,8 @@ import { splitStatements } from '@tsmyadmin/adapter'
 import { FakeAdapter, fakeTable } from '@tsmyadmin/adapter/testing'
 import { ImportFormSchema, type StatementResult } from '@tsmyadmin/shared'
 import { describe, expect, it } from 'vitest'
-import { decodeUpload, type ImportSqlOptions, importCsv, importSql } from './import.ts'
+import { decodeUpload, type ImportSqlOptions, importSql } from './import.ts'
+import { importCsv } from './import-load.ts'
 
 const ns = { database: 'shop' }
 const adapter = () =>

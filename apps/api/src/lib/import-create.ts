@@ -1,5 +1,5 @@
 import type { ColumnSpec, Dialect } from '@tsmyadmin/shared'
-import { capabilities, inferType } from '@tsmyadmin/shared'
+import { capabilities, TypeInference } from '@tsmyadmin/shared'
 import type { RowCell } from './import-rows.ts'
 
 /** The start of a name that fits the server's limit (MySQL: 64 characters; PostgreSQL: 63 bytes), less room for a suffix. */
@@ -28,22 +28,35 @@ export function columnNames(header: readonly string[] | null, width: number, dia
   })
 }
 
-/** Column specs for a createTable operation: every column nullable (a file says nothing about keys). */
-export function inferColumns(
-  names: readonly string[],
-  rows: readonly (readonly RowCell[])[],
-  dialect: Dialect
-): ColumnSpec[] {
-  return names.map((name, i) => ({
-    name,
-    dataType: inferType(rows, i, dialect).dataType,
-    nullable: true,
-    default: null,
-    autoIncrement: false,
-    comment: null,
-    collation: null,
-    onUpdate: null,
-    check: null,
-    generated: null,
-  }))
+/** What the rows of a file say about the columns of a table made from it; the rows are read once and not kept. */
+export class ColumnInference {
+  private readonly types: TypeInference[] = []
+
+  add(cells: readonly RowCell[]): void {
+    for (const [i, cell] of cells.entries()) {
+      this.types[i] ??= new TypeInference()
+      this.types[i].add(cell)
+    }
+  }
+
+  /** The cells of the widest row. */
+  get width(): number {
+    return this.types.length
+  }
+
+  /** Column specs for a createTable operation: every column nullable (a file says nothing about keys). */
+  columns(names: readonly string[], dialect: Dialect): ColumnSpec[] {
+    return names.map((name, i) => ({
+      name,
+      dataType: (this.types[i] ?? new TypeInference()).type(dialect).dataType,
+      nullable: true,
+      default: null,
+      autoIncrement: false,
+      comment: null,
+      collation: null,
+      onUpdate: null,
+      check: null,
+      generated: null,
+    }))
+  }
 }

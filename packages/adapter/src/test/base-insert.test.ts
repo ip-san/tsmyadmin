@@ -61,6 +61,21 @@ describe('insertRows: the statement', () => {
     })
   })
 
+  it('takes rows that arrive one by one, and fails as they do', async () => {
+    const m = adapterFor('mysql')
+    async function* rows() {
+      yield [1]
+      yield [2]
+    }
+    await m.adapter.insertRows(ns, 't', ['a'], rows())
+    expect(m.asked[0]?.params).toEqual([1, 2])
+    async function* broken() {
+      yield [1]
+      throw new Error('unreadable')
+    }
+    await expect(m.adapter.insertRows(ns, 't', ['a'], broken())).rejects.toThrow('unreadable')
+  })
+
   it('writes a missing value as null', async () => {
     const m = adapterFor('mysql')
     await m.adapter.insertRows(ns, 't', ['a', 'b'], [[1]])

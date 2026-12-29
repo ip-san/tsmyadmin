@@ -76,6 +76,8 @@ export default {
     'apps/api/src/lib/export-package.ts',
     'apps/api/src/lib/import-rows.ts',
     'apps/api/src/lib/import.ts',
+    'apps/api/src/lib/import-load.ts',
+    'apps/api/src/lib/import-create.ts',
     'apps/api/src/lib/audit.ts',
     'apps/api/src/lib/totp.ts',
     'apps/api/src/lib/allowlist.ts',

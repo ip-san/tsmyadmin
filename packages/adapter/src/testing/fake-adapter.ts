@@ -558,10 +558,11 @@ export class FakeAdapter implements DatabaseAdapter {
     ns: Namespace,
     table: string,
     columns: string[],
-    rows: Iterable<InputCell[]>,
+    rows: Iterable<InputCell[]> | AsyncIterable<InputCell[]>,
     options: InsertRowsOptions = {}
   ): Promise<{ affectedRows: number }> {
-    const all = [...rows]
+    const all: InputCell[][] = []
+    for await (const row of rows) all.push(row)
     this.record('insertRows', ns, table, columns, all, options)
     const t = this.table(ns, table)
     for (const r of all) t.rows.push(Object.fromEntries(columns.map((c, i) => [c, r[i] ?? null])))

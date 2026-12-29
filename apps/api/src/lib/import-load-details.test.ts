@@ -3,7 +3,8 @@ import { FakeAdapter, fakeTable } from '@tsmyadmin/adapter/testing'
 import { ImportFormSchema, type StatementResult } from '@tsmyadmin/shared'
 import { describe, expect, it } from 'vitest'
 import { caught } from '../test/caught.ts'
-import { csvSource, type ImportValidationError, importRows, type RowsSource } from './import.ts'
+import type { ImportValidationError } from './import.ts'
+import { csvSource, importRows, type RowsSource } from './import-load.ts'
 
 /** Rows loaded from a CSV (or another rows source): the header, the columns, the values, the errors, the new table. */
 
@@ -24,34 +25,33 @@ const inserted = (a: FakeAdapter) => a.calls.filter((c) => c.method === 'insertR
 
 describe('csvSource', () => {
   const base = { delimiter: ',', enclosure: '"', escape: '"', nullMarker: '\\N' }
-  const read = (text: string, over: Partial<Parameters<typeof csvSource>[1]> = {}) => [
-    ...csvSource(text, { ...base, ...over }).records(),
-  ]
+  const read = (text: string, over: Partial<Parameters<typeof csvSource>[1]> = {}) =>
+    Array.fromAsync(csvSource(text, { ...base, ...over }).records())
 
-  it('reads records with their lines, the NULL marker only when written without quotes', () => {
-    expect(read('a,\\N,"\\N",""\n')).toEqual([{ line: 1, cells: ['a', null, '\\N', ''] }])
+  it('reads records with their lines, the NULL marker only when written without quotes', async () => {
+    expect(await read('a,\\N,"\\N",""\n')).toEqual([{ line: 1, cells: ['a', null, '\\N', ''] }])
     expect(csvSource('', base).header).toBeNull()
     expect(csvSource('', base).format).toBe('csv')
   })
 
-  it('reads either kind of line end by default', () => {
-    expect(read('a\r\nb\nc').map((r) => r.cells[0])).toEqual(['a', 'b', 'c'])
-    expect(read('a\r\nb', { lineEnd: 'auto' }).map((r) => r.cells[0])).toEqual(['a', 'b'])
+  it('reads either kind of line end by default', async () => {
+    expect((await read('a\r\nb\nc')).map((r) => r.cells[0])).toEqual(['a', 'b', 'c'])
+    expect((await read('a\r\nb', { lineEnd: 'auto' })).map((r) => r.cells[0])).toEqual(['a', 'b'])
   })
 
-  it('skips a blank line, but not a line that holds a field, a quoted empty one, or when asked to keep them', () => {
-    expect(read('a\n\nb\n').map((r) => r.line)).toEqual([1, 3])
-    expect(read(',x\n').map((r) => r.cells)).toEqual([['', 'x']])
-    expect(read(',\n').map((r) => r.cells)).toEqual([['', '']])
-    expect(read('""\n').map((r) => r.cells)).toEqual([['']])
-    expect(read('a\n\nb\n', { skipBlank: '0' }).map((r) => r.cells)).toEqual([['a'], [''], ['b']])
-    expect(read('a\n\nb\n', { skipBlank: '1' }).map((r) => r.cells)).toEqual([['a'], ['b']])
+  it('skips a blank line, but not a line that holds a field, a quoted empty one, or when asked to keep them', async () => {
+    expect((await read('a\n\nb\n')).map((r) => r.line)).toEqual([1, 3])
+    expect((await read(',x\n')).map((r) => r.cells)).toEqual([['', 'x']])
+    expect((await read(',\n')).map((r) => r.cells)).toEqual([['', '']])
+    expect((await read('""\n')).map((r) => r.cells)).toEqual([['']])
+    expect((await read('a\n\nb\n', { skipBlank: '0' })).map((r) => r.cells)).toEqual([['a'], [''], ['b']])
+    expect((await read('a\n\nb\n', { skipBlank: '1' })).map((r) => r.cells)).toEqual([['a'], ['b']])
   })
 
-  it('can be read again from the start', () => {
+  it('can be read again from the start', async () => {
     const s = csvSource('a\nb\n', base)
-    expect([...s.records()]).toHaveLength(2)
-    expect([...s.records()]).toHaveLength(2)
+    expect(await Array.fromAsync(s.records())).toHaveLength(2)
+    expect(await Array.fromAsync(s.records())).toHaveLength(2)
   })
 })
 
@@ -367,12 +367,28 @@ describe('importRows: the result', () => {
   })
 })
 
+describe('importRows: a file of many rows', () => {
+  const many = 200_000
+
+  it('names the line of a late row, though only the latest are remembered', async () => {
+    const late = new (class extends FakeAdapter {
+      override async insertRows(...args: Parameters<FakeAdapter['insertRows']>): Promise<{ affectedRows: number }> {
+        let count = 0
+        for await (const _ of args[3]) count++
+        throw new AdapterError('QUERY_FAILED', 'm', 'late', { rows: [count - 500, count - 1] })
+      }
+    })({ databases: { shop: { tables: { users: usersTable() } } } })
+    const e = await caughtOf(importRows(late, ns, form(), csvSource(`id\n\n${'1\n'.repeat(many)}`, { ...form() })))
+    expect(e.params).toEqual({ from: many + 2 - 499, to: many + 2, message: 'late' })
+  })
+})
+
 describe('importRows: the server refuses some rows', () => {
   const failing = (rows: [number, number] | undefined, detail?: string) =>
     new (class extends FakeAdapter {
       override async insertRows(...args: Parameters<FakeAdapter['insertRows']>): Promise<{ affectedRows: number }> {
         // The rows are read before the server answers: the importer knows the line of each it has handed over.
-        const handedOver = [...args[3]].length
+        const handedOver = (await Array.fromAsync(args[3])).length
         expect(handedOver).toBeGreaterThan(0)
         throw new AdapterError('QUERY_FAILED', 'whole message', detail, rows ? { rows } : {})
       }
@@ -463,6 +479,14 @@ describe('importRows: a table made for the file', () => {
   }
   const create = (over: Record<string, string> = {}) => form({ table: 'newt', createTable: '1', ...over })
   const sqlsOf = (a: FakeAdapter) => a.calls.filter((c) => c.method === 'executeSql').map((c) => c.args[1] as string)
+
+  it('makes a table from a file of many rows, its types by all of them', async () => {
+    const a = new Creating(['a'])
+    const text = `a\n${'1\n'.repeat(200_000)}x\n`
+    const r = rowsResult(await importRows(a, ns, create(), csvSource(text, { ...form() })))
+    expect(r.inserted).toBe(200_001)
+    expect(r.created).toEqual([{ name: 'a', dataType: 'VARCHAR(255)' }])
+  })
 
   it('creates the table from the header and the values, then loads the rows into it', async () => {
     const a = new Creating(['a', 'b'])

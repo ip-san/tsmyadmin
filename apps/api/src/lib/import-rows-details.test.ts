@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { caught } from '../test/caught.ts'
-import { decodeEntities, MAX_CELLS, pickSheet, RowsParseError, readOds } from './import-rows.ts'
+import { readOds } from '../test/file-tables.ts'
+import { decodeEntities, MAX_CELLS, pickSheet, RowsParseError } from './import-rows.ts'
 import { MAX_UNPACKED, UnpackLimitError, zipStream } from './zip.ts'
 
 /**
