@@ -11,7 +11,7 @@ COPY . .
 RUN bun run build
 
 FROM oven/bun:1.5-slim AS runtime
-ARG VERSION=0.1.0
+ARG VERSION=0.2.0
 ARG GIT_SHA=unknown
 ARG BUILD_DATE=unknown
 # Set explicitly: otherwise source / revision / created are inherited from the oven/bun base image.

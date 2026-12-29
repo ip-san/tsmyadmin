@@ -20,7 +20,10 @@ test.describe('visual regression', () => {
   test('login', async ({ page }) => {
     await page.goto('/login')
     await page.getByLabel('ホスト').waitFor()
-    await expect(page).toHaveScreenshot('login.png', { fullPage: false })
+    // The version changes with every release: masked, so a release does not need a new baseline.
+    const version = page.getByText(/^tsmyadmin v\d/)
+    await expect(version).toBeVisible()
+    await expect(page).toHaveScreenshot('login.png', { fullPage: false, mask: [version] })
   })
 
   /**

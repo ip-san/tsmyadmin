@@ -1,6 +1,6 @@
 {
   "name": "tsmyadmin",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Web-based MySQL / PostgreSQL admin tool with a phpMyAdmin-style layout — Hono API + React SPA, TypeScript",
   "license": "MIT",

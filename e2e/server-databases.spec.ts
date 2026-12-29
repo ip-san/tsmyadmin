@@ -6,9 +6,10 @@ for (const t of TARGETS) {
     test('creates a database with a collation, then drops two at once', async ({ page }) => {
       test.setTimeout(60_000)
       await login(page, t)
+      // `e2e_db_` is what the global teardown removes when a run is cut short.
       const suffix = Date.now().toString(36)
-      const first = `e2e_sd1_${suffix}`
-      const second = `e2e_sd2_${suffix}`
+      const first = `e2e_db_sd1_${suffix}`
+      const second = `e2e_db_sd2_${suffix}`
       const collation = t.dialect === 'mysql' ? 'utf8mb4_bin' : 'C'
       const dropQuietly = async (name: string) =>
         page.request.post(`/api/databases/${t.database}/sql`, {

@@ -1,4 +1,4 @@
-<!-- translated-from: docs/deployment.md sha256:6b92f7266e98fe3b6a48b8368cd3b6ac214472eca83f2b6a47a60574cb06828b -->
+<!-- translated-from: docs/deployment.md sha256:ef468ec6e54645325b24cb57004bdcfbb8136e8111acd03af3dca1b1153f99e5 -->
 
 # Deployment guide
 
@@ -296,7 +296,7 @@ On `SIGTERM` or `SIGINT` the process stops accepting new connections, waits up t
 
 No container image is published. Build the image from source as above; releases are tracked with Git tags (`v0.1.0` and so on) and `CHANGELOG.md`. `main` carries the changes for the next release (the `[Unreleased]` section).
 
-Upgrading is replacing the image and restarting. With `SESSION_STORE=sqlite` (the production default) and the volume kept, users' sessions continue. Changing `SESSION_SECRET` deletes every stored session at the next start (logged as `session_store.reset`; everyone signs in again — and a file created by 0.1.0 is cleared the same way when its rows cannot be decrypted). Saved query rows likewise become undecryptable and disappear from the list (the rows remain but are never read). There are no schema or configuration file migrations.
+Upgrading is replacing the image and restarting. Before you do, read the upgrade notes of that version in `CHANGELOG.md` (「更新するときの注意」, in Japanese). With `SESSION_STORE=sqlite` (the production default) and the volume kept, users' sessions continue (going from 0.1.0 to 0.2.0 is the exception: everyone is signed out once). Changing `SESSION_SECRET` deletes every stored session at the next start (logged as `session_store.reset`; everyone signs in again — and a file created by 0.1.0 is cleared the same way when its rows cannot be decrypted). Queries saved on the server and two-factor registrations are deleted with them, so two-factor authentication has to be registered again. There are no schema or configuration file migrations.
 
 ### Several replicas
 
