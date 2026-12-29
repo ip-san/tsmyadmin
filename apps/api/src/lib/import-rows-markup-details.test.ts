@@ -111,6 +111,12 @@ describe('readXmlTables', () => {
     expect(small?.rows[2]?.cells).toEqual([null, null, '1'])
   })
 
+  it('stops at the limit while it reads, however few cells the kept blank rows hold', () => {
+    const xml = `<table name="t">${'<row/>'.repeat(11)}</table>`
+    expect(() => readXmlTables(xml, { skipBlank: false, maxCells: 10 })).toThrow('The file holds more than 10 cells')
+    expect(readXmlTables(xml, { skipBlank: false, maxCells: 11 })[0]?.rows).toHaveLength(11)
+  })
+
   it('writes nothing for a table element without columns or rows', () => {
     expect(readXmlTables('<export><table name="t"></table></export>')).toEqual([])
     expect(readXmlTables('')).toEqual([])

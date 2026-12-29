@@ -331,6 +331,21 @@ describe('readOds', () => {
     expect(readOds(await ods(spaces(2)))[0]?.rows[0]?.cells[0]).toHaveLength(2000)
   })
 
+  it('refuses copies of a long value that come to more than a file may unpack to', async () => {
+    const value = 'x'.repeat(100_000)
+    const copies = MAX_UNPACKED / value.length
+    const over = String(Math.floor(copies) + 1)
+    expect(readOds(await ods(sheet('S', repeatedRow(String(Math.floor(copies)), value))))[0]?.rows).toHaveLength(
+      Math.floor(copies)
+    )
+    const rows = await ods(sheet('S', repeatedRow(over, value)))
+    expect(() => readOds(rows)).toThrow(UnpackLimitError)
+    const cells = await ods(
+      sheet('S', row(cell(`office:value-type="float" office:value="${value}" table:number-columns-repeated="${over}"`)))
+    )
+    expect(() => readOds(cells)).toThrow(UnpackLimitError)
+  })
+
   it('takes a negative count of rows for one', async () => {
     const sheets = readOds(await ods(sheet('S', repeatedRow('-3', '1'), row(number('2')))))
     expect(sheets[0]?.rows.map((r) => r.line)).toEqual([1, 2])

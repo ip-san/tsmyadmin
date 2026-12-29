@@ -37,14 +37,14 @@ const MAX_CELLS_PER_ROW = 5000
  */
 export const MAX_CELLS = 20_000_000
 
-/** Counts what the rows of one file come to, before they are made; refuses the file once it is more than `MAX_CELLS`. */
-function cellBudget(): (rows: number, width: number) => void {
+/** Counts what the rows of one file come to, before they are made; refuses the file once it is more than `max`. */
+function cellBudget(max = MAX_CELLS): (rows: number, width: number) => void {
   let used = 0
   return (rows, width) => {
     used += rows * (width + 1)
-    if (used > MAX_CELLS)
-      throw new RowsParseError('TOO_MANY_CELLS', `The file holds more than ${MAX_CELLS} cells`, {
-        max: String(MAX_CELLS),
+    if (used > max)
+      throw new RowsParseError('TOO_MANY_CELLS', `The file holds more than ${max} cells`, {
+        max: String(max),
       })
   }
 }
@@ -120,10 +120,17 @@ function addCells(row: RowCell[], value: RowCell, times: number): void {
   while (row.length < end) row.push(value)
 }
 
+/** Fills a row with NULL up to `width` cells. */
+function padRow(row: RowCell[], width: number): void {
+  while (row.length < width) row.push(null)
+}
+
 /** How a file's rows are read where a format leaves a choice. */
 export interface ReadOptions {
   /** A blank row is not a row of the file (default). Off: it is one with no values. */
   skipBlank?: boolean
+  /** ODS and XML: the most cells the rows may come to (`MAX_CELLS`). */
+  maxCells?: number
   /** ODS: read a percentage, currency amount or date as it is shown instead of as the number / date it holds. */
   odsText?: { percentage?: boolean; currency?: boolean; date?: boolean }
 }
@@ -191,9 +198,10 @@ export function readOds(bytes: Uint8Array, options: ReadOptions = {}): { name: s
   let paragraphs: string[] = []
   let inParagraph = false
   let current = ''
-  /** Written as a count in the file, so its unpacked size says nothing of them. */
+  // What the file writes as a count (runs of spaces, copies of a row or cell): its unpacked size says nothing of it.
   let spaces = 0
-  const spend = cellBudget()
+  let copied = 0
+  const spend = cellBudget(options.maxCells)
   const finishRow = () => {
     if (!sheet || !row) return
     const cells = row
@@ -208,6 +216,9 @@ export function readOds(bytes: Uint8Array, options: ReadOptions = {}): { name: s
         for (let line = from + 1; line <= rowNumber; line++) rows.push({ line, cells: [] })
       }
       spend(rowRepeat, cells.length)
+      // The copies share the text here; the statements that insert them do not.
+      copied += rowRepeat * cells.reduce<number>((n, v) => n + (typeof v === 'string' ? v.length : 0), 0)
+      if (copied > MAX_UNPACKED) throw new UnpackLimitError('The copies of a row unpack past the limit')
       for (let r = 1; r <= rowRepeat; r++) rows.push({ line: rowNumber + r, cells })
     }
     rowNumber += rowRepeat
@@ -307,7 +318,9 @@ export function readXmlTables(
   options: ReadOptions = {}
 ): { name: string; header: string[]; rows: SourceRow[] }[] {
   const skipBlank = options.skipBlank !== false
-  const tables = new Map<string, { header: Set<string>; rows: { line: number; cells: Map<string, RowCell> }[] }>()
+  /** By name: where each column is in a row, and the rows, each as long as its last column needs so far. */
+  const tables = new Map<string, { columns: Map<string, number>; rows: SourceRow[] }>()
+  const spend = cellBudget(options.maxCells)
   let table = ''
   let direct: Map<string, RowCell> | null = null
   let rowCells: Map<string, RowCell> | null = null
@@ -317,11 +330,19 @@ export function readXmlTables(
   let inStructure = false
   const emit = (cells: Map<string, RowCell>) => {
     if (cells.size === 0 && skipBlank) return
-    const t = tables.get(table) ?? { header: new Set<string>(), rows: [] }
+    const t = tables.get(table) ?? { columns: new Map<string, number>(), rows: [] }
     tables.set(table, t)
-    for (const name of cells.keys()) t.header.add(name)
+    const row: RowCell[] = []
+    for (const [name, value] of cells) {
+      const at = t.columns.get(name) ?? t.columns.size
+      t.columns.set(name, at)
+      padRow(row, at)
+      row[at] = value
+    }
+    // As the rows are read, not once they are all held.
+    spend(1, row.length)
     count++
-    t.rows.push({ line: count, cells })
+    t.rows.push({ line: count, cells: row })
   }
   for (const e of xmlEvents(xml)) {
     if (e.type === 'start') {
@@ -354,15 +375,11 @@ export function readXmlTables(
     }
   }
   // A row that lacks a column the table has elsewhere is NULL there: the header is complete only at the end.
-  const spend = cellBudget()
-  return [...tables.entries()].map(([name, t]) => {
-    const header = [...t.header]
-    spend(t.rows.length, header.length)
-    return {
-      name,
-      header,
-      rows: t.rows.map((r) => ({ line: r.line, cells: header.map((h) => r.cells.get(h) ?? null) })),
-    }
+  const spendWhole = cellBudget(options.maxCells)
+  for (const t of tables.values()) spendWhole(t.rows.length, t.columns.size)
+  return [...tables].map(([name, { columns, rows }]) => {
+    for (const row of rows) padRow(row.cells, columns.size)
+    return { name, header: [...columns.keys()], rows }
   })
 }
 
