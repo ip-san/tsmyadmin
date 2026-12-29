@@ -6,8 +6,8 @@
       "excess": 22
     },
     "apps/api/src/lib/audit.ts": {
-      "worst": 31,
-      "excess": 19
+      "worst": 22,
+      "excess": 10
     },
     "apps/api/src/lib/docker-discovery.ts": {
       "worst": 22,
