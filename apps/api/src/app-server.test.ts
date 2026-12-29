@@ -11,6 +11,7 @@ import {
   ReplicationInfoSchema,
   ServerCatalogSchema,
   ServerInfoSchema,
+  SqlCancelResponseSchema,
   type StatementResult,
 } from '@tsmyadmin/shared'
 import { describe, expect, it } from 'vitest'
@@ -311,6 +312,56 @@ describe('import', () => {
     })
     expect(bad.status).toBe(400)
     expect(ApiErrorSchema.parse(await bad.json())).toMatchObject({ code: 'VALIDATION', reason: 'INVALID_ENCODING' })
+  })
+
+  it('stops an import by its id while the file is still being read: nothing runs', async () => {
+    const h = harness()
+    stores.push(h.store)
+    await h.login()
+    const queryId = crypto.randomUUID()
+    const cancel = async () => {
+      const res = await h.req('/api/databases/shop/sql/cancel', { method: 'POST', body: JSON.stringify({ queryId }) })
+      return SqlCancelResponseSchema.parse(await res.json()).cancelled
+    }
+    // Before the upload there is nothing to stop.
+    expect(await cancel()).toBe(false)
+    // Enough statements that counting them takes a while: the adapter does not know of the run until then.
+    const statements = 300_000
+    const running = upload(h, { format: 'sql', queryId }, { name: 'big.sql', body: 'SELECT 1;\n'.repeat(statements) })
+    let done = false
+    const text = Promise.resolve(running)
+      .then((res) => res.text())
+      .finally(() => {
+        done = true
+      })
+    let cancelled = false
+    while (!cancelled && !done) {
+      cancelled = await cancel()
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    expect(cancelled).toBe(true)
+    const events = (await text)
+      .trim()
+      .split('\n')
+      .map((line) => ImportEventSchema.parse(JSON.parse(line)))
+    expect(events).toEqual([
+      {
+        type: 'result',
+        result: {
+          format: 'sql',
+          total: statements,
+          statements: 0,
+          succeeded: 0,
+          failed: 0,
+          errors: [],
+          warnings: ['CANCELLED'],
+          durationMs: expect.any(Number),
+        },
+      },
+    ])
+    expect(h.adapter.calls.some((c) => c.method === 'executeSql')).toBe(false)
+    // The import is over: its id stops nothing any more.
+    expect(await cancel()).toBe(false)
   })
 
   it('imports a CSV into a table and rejects bad headers with 400', async () => {

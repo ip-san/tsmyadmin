@@ -1,6 +1,5 @@
 import type { DatabaseAdapter } from '@tsmyadmin/adapter'
 import {
-  AdapterError,
   type ScriptEnd,
   type Statement,
   setAssignments,
@@ -18,6 +17,7 @@ import type {
   StatementResult,
 } from '@tsmyadmin/shared'
 import { capabilities } from '@tsmyadmin/shared'
+import type { EarlyStop } from './import-stop.ts'
 import { paced, pacedResult } from './pace.ts'
 
 const MAX_ERRORS = 20
@@ -87,8 +87,8 @@ export interface ImportSqlOptions {
   skip?: number
   /** Registered with the adapter so a client that goes away can interrupt the run. */
   queryId: string
-  /** Says that the client went away, also before the adapter knows of the run. */
-  signal?: AbortSignal
+  /** Stops the import while the adapter does not know of its run yet (the file is still being read). */
+  early?: EarlyStop
   onProgress?: (done: number, total: number) => void | Promise<void>
 }
 
@@ -111,8 +111,9 @@ export async function importSql(
     )
   }
   const script = await wrapScript(text, adapter.dialect, options)
-  // Nothing could cancel the run while its statements were counted: it is known to the adapter only from here on.
-  if (options.signal?.aborted) throw new AdapterError('QUERY_FAILED', 'The import was stopped')
+  // The adapter knows of the run only from here on: a stop that came while the statements were counted ends it
+  // here, with nothing run.
+  if (options.early && !options.early.handOver()) return stoppedBeforeRunning(script.total, started)
   const { prefix, total } = script
   const run = new RunSummary(script, adapter.dialect)
   // Whether a transaction is still open when the script ends is the server's to answer, not a regex's.
@@ -153,6 +154,20 @@ export async function importSql(
     failed: run.failed + (run.commit?.kind === 'error' ? 1 : 0),
     errors: run.allErrors(),
     warnings: runWarnings(run, options, openTransaction),
+    durationMs: Math.round(performance.now() - started),
+  }
+}
+
+/** The answer for an import stopped before its first statement: the count of the file, and nothing done. */
+function stoppedBeforeRunning(total: number, started: number): ImportResult {
+  return {
+    format: 'sql',
+    total,
+    statements: 0,
+    succeeded: 0,
+    failed: 0,
+    errors: [],
+    warnings: ['CANCELLED'],
     durationMs: Math.round(performance.now() - started),
   }
 }
