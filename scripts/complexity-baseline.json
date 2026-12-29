@@ -25,10 +25,6 @@
       "worst": 26,
       "excess": 29
     },
-    "apps/api/src/lib/export.ts": {
-      "worst": 77,
-      "excess": 84
-    },
     "apps/api/src/lib/identifiers.ts": {
       "worst": 42,
       "excess": 27

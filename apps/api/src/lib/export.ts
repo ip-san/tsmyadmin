@@ -59,47 +59,65 @@ async function* csvBody(
   }
 }
 
+/** How a JSON export is laid out: what goes between and around its parts. */
+interface JsonLayout {
+  open: string
+  /** Between two tables, and between two rows. */
+  between: string
+  tableIndent: string
+  colon: string
+  rowIndent: string
+  /** Before the first row of a table, and after its last. */
+  firstRow: string
+  lastRow: string
+  close: string
+}
+const JSON_PRETTY: JsonLayout = {
+  open: '{\n',
+  between: ',\n',
+  tableIndent: '  ',
+  colon: ': ',
+  rowIndent: '    ',
+  firstRow: '\n',
+  lastRow: '\n  ]',
+  close: '\n}\n',
+}
+/** One line, no spaces: the smallest file, for a program rather than a person. */
+const JSON_COMPACT: JsonLayout = {
+  open: '{',
+  between: ',',
+  tableIndent: '',
+  colon: ':',
+  rowIndent: '',
+  firstRow: '',
+  lastRow: ']',
+  close: '}\n',
+}
+
 async function* jsonBody(
   adapter: DatabaseAdapter,
   ns: Namespace,
   tables: string[],
   compact = false
 ): AsyncIterable<string> {
-  if (compact) {
-    // One line, no spaces: the smallest file, for a program rather than a person.
-    yield '{'
-    for (const [t, table] of tables.entries()) {
-      yield `${t > 0 ? ',' : ''}${JSON.stringify(table)}:[`
-      let first = true
-      for await (const b of adapter.iterateRows(ns, table, ITER_OPTS)) {
-        if (b.rows.length === 0) continue
-        const objects = b.rows.map((row) =>
-          JSON.stringify(Object.fromEntries(b.columns.map((c, i) => [c.name, row[i] ?? null])))
-        )
-        yield `${first ? '' : ','}${objects.join(',')}`
-        first = false
-      }
-      yield ']'
-    }
-    yield '}\n'
-    return
-  }
-  yield '{\n'
+  const layout = compact ? JSON_COMPACT : JSON_PRETTY
+  yield layout.open
   for (const [t, table] of tables.entries()) {
-    yield `${t > 0 ? ',\n' : ''}  ${JSON.stringify(table)}: [`
+    yield `${t > 0 ? layout.between : ''}${layout.tableIndent}${JSON.stringify(table)}${layout.colon}[`
     let first = true
     // One chunk per batch (like CSV) rather than per row: far fewer stream pulls for large tables.
     for await (const b of adapter.iterateRows(ns, table, ITER_OPTS)) {
       if (b.rows.length === 0) continue
       const lines = b.rows.map(
-        (row) => `    ${JSON.stringify(Object.fromEntries(b.columns.map((c, i) => [c.name, row[i] ?? null])))}`
+        (row) =>
+          `${layout.rowIndent}${JSON.stringify(Object.fromEntries(b.columns.map((c, i) => [c.name, row[i] ?? null])))}`
       )
-      yield `${first ? '\n' : ',\n'}${lines.join(',\n')}`
+      yield `${first ? layout.firstRow : layout.between}${lines.join(layout.between)}`
       first = false
     }
-    yield first ? ']' : '\n  ]'
+    yield first ? ']' : layout.lastRow
   }
-  yield '\n}\n'
+  yield layout.close
 }
 
 /** What drops a table before it is made, where the dump does so table by table; empty where it has a section for it. */
@@ -149,45 +167,45 @@ async function* tableRows(
   for (const stmt of adapter.exporter.afterData(ns, schema)) yield `${stmt}\n\n`
 }
 
-async function* sqlBody(
+/** What a dump opens with: who made it and of what, then the session it runs in. */
+function sqlHeader(adapter: DatabaseAdapter, ns: Namespace, q: ExportQuery): string {
+  const comments = q.comments === '1'
+  const caps = capabilities(adapter.dialect)
+  const schema = ns.schema ? ` / schema ${commentText(ns.schema)}` : ''
+  const banner = [
+    '-- tsmyadmin SQL dump',
+    `-- Dialect: ${adapter.dialect}`,
+    `-- Database: ${commentText(ns.database)}${schema}`,
+    `-- Generated: ${new Date().toISOString()}`,
+    '',
+  ]
+  return [
+    ...(comments ? banner : []),
+    // The database (or schema) the dump creates and works in.
+    ...(q.createDatabase === '1' ? createNamespaceStatements(adapter.dialect, ns) : []),
+    ...adapter.exporter.preamble(ns).filter((line) => comments || !line.startsWith('--')),
+    ...(q.utc === '1' ? [`${caps.dump.utc.set};`] : []),
+    ...(q.transaction === '1' ? [`${caps.beginTransaction};`] : []),
+    '',
+    '',
+  ].join('\n')
+}
+
+/** What a dump is of, read before any of it is written: the objects, and the order the late ones go in. */
+async function sqlObjects(
   adapter: DatabaseAdapter,
   ns: Namespace,
   tables: string[],
   q: ExportQuery,
   everything: boolean,
-  listing?: TableInfo[]
-): AsyncIterable<string> {
-  const comments = q.comments === '1'
-  const heading: Heading = comments ? section : () => ''
-  const inTransaction = q.transaction === '1'
-  const caps = capabilities(adapter.dialect)
-  const { dump } = caps
-  const utc = q.utc === '1'
-  yield [
-    ...(comments
-      ? [
-          '-- tsmyadmin SQL dump',
-          `-- Dialect: ${adapter.dialect}`,
-          `-- Database: ${commentText(ns.database)}${ns.schema ? ` / schema ${commentText(ns.schema)}` : ''}`,
-          `-- Generated: ${new Date().toISOString()}`,
-          '',
-        ]
-      : []),
-    // The database (or schema) the dump creates and works in.
-    ...(q.createDatabase === '1' ? createNamespaceStatements(adapter.dialect, ns) : []),
-    ...adapter.exporter.preamble(ns).filter((line) => comments || !line.startsWith('--')),
-    ...(utc ? [`${dump.utc.set};`] : []),
-    ...(inTransaction ? [`${caps.beginTransaction};`] : []),
-    '',
-    '',
-  ].join('\n')
-  const deferred: string[] = []
-  const structure = q.structure === '1'
-  const drops = structure && q.dropTable === '1'
+  listing: TableInfo[] | undefined,
+  heading: Heading
+) {
+  const { dump } = capabilities(adapter.dialect)
   const { infos, tableOrder } = resolveObjects(listing ?? (await adapter.listTables(ns)), tables)
   // Routines go before the tables: a DEFAULT, a CHECK or a functional index may call one (PostgreSQL parses
   // string bodies only when called, see check_function_bodies in the preamble).
-  const programs = structure && q.routines === '1'
+  const programs = q.structure === '1' && q.routines === '1'
   // PostgreSQL: the catalog says which routines are tied to a table or view (row-type signatures, SQL-standard
   // bodies) and must follow it; MySQL has no such catalog and needs none (routines cannot appear in DDL).
   const catalog = dump.dependencyCatalog && (programs || infos.size > 1) ? await adapter.listDependencies(ns) : null
@@ -210,68 +228,118 @@ async function* sqlBody(
     })
   }
   const ordered = orderObjects(late, catalog ?? (late.length > 1 ? await adapter.listDependencies(ns) : null))
+  return { infos, tableOrder, programs, routines, ordered, unreadableViews, viewTables }
+}
+
+/** The statements that make a table, but for its foreign keys where those wait for every table (`deferred`). */
+async function* tableStructure(
+  adapter: DatabaseAdapter,
+  ns: Namespace,
+  schema: TableSchema,
+  table: string,
+  asTable: boolean,
+  q: ExportQuery,
+  deferred: string[]
+): AsyncIterable<string> {
+  if (q.dropTable === '1') yield tableDrop(adapter, ns, schema, asTable)
+  const statements = asTable
+    ? [createTableFromColumns(adapter.dialect, table, schema.columns)]
+    : await adapter.showCreateTable(ns, table, schema)
+  for (const raw of statements) {
+    const stmt = q.ifNotExists === '1' ? ifNotExists(raw) : raw
+    // PostgreSQL has no FOREIGN_KEY_CHECKS: constraints are emitted after every table exists and is loaded.
+    if (capabilities(adapter.dialect).dump.deferForeignKeys && FK_STATEMENT.test(stmt)) deferred.push(stmt)
+    else yield `${stmt};\n\n`
+  }
+}
+
+/** One table (or a view written as one, `asTable`): its structure, then its rows. */
+async function* tableSection(
+  adapter: DatabaseAdapter,
+  ns: Namespace,
+  table: string,
+  asTable: boolean,
+  q: ExportQuery,
+  heading: Heading,
+  deferred: string[]
+): AsyncIterable<string> {
+  // Described only now (columns, keys, constraints), shared by the DDL reconstruction and the row scan.
+  const schema = await adapter.describeTable(ns, table)
+  yield heading(`Table: ${commentText(table)}`)
+  if (q.structure === '1') yield* tableStructure(adapter, ns, schema, table, asTable, q, deferred)
+  if (q.data === '1' && (schema.kind === 'table' || asTable)) yield* tableRows(adapter, ns, schema, q)
+}
+
+/** Statements under a heading; nothing where there are none. */
+function* statementSection(title: string, statements: string[], heading: Heading): Generator<string> {
+  if (statements.length === 0) return
+  yield heading(title)
+  for (const stmt of statements) yield `${stmt};\n\n`
+}
+
+/** Lines under a heading, closed by a blank one; nothing where there are none. */
+function* lineSection(title: string, lines: string[], heading: Heading): Generator<string> {
+  if (lines.length === 0) return
+  yield heading(title)
+  for (const line of lines) yield `${line}\n`
+  yield '\n'
+}
+
+/** What a dump closes with: the end of its transaction, the session put back, and the marker that it is whole. */
+function* sqlFooter(adapter: DatabaseAdapter, q: ExportQuery, objects: number): Generator<string> {
+  const { utc } = capabilities(adapter.dialect).dump
+  if (q.transaction === '1') yield 'COMMIT;\n\n'
+  const postamble = [...adapter.exporter.postamble(), ...(q.utc === '1' && utc.restore ? [`${utc.restore};`] : [])]
+  if (postamble.length > 0) yield `${postamble.join('\n')}\n\n`
+  // Terminal marker: a dump that lacks this line was cut short (the transfer is also aborted on errors).
+  yield `${DUMP_COMPLETE_MARKER} (${objects} object${objects === 1 ? '' : 's'})\n`
+}
+
+async function* sqlBody(
+  adapter: DatabaseAdapter,
+  ns: Namespace,
+  tables: string[],
+  q: ExportQuery,
+  everything: boolean,
+  listing?: TableInfo[]
+): AsyncIterable<string> {
+  const heading: Heading = q.comments === '1' ? section : () => ''
+  const { dump } = capabilities(adapter.dialect)
+  yield sqlHeader(adapter, ns, q)
+  const deferred: string[] = []
+  const structure = q.structure === '1'
+  const drops = structure && q.dropTable === '1'
+  const data = q.data === '1'
+  const objects = await sqlObjects(adapter, ns, tables, q, everything, listing, heading)
+  const { infos, ordered, viewTables } = objects
   // A view written as a table is dropped as one (the drop section names objects by their kind).
-  if (drops && dump.dropsInOneSection) yield dropSection(adapter, ns, infos, ordered, heading, inTransaction)
+  if (drops && dump.dropsInOneSection) yield dropSection(adapter, ns, infos, ordered, heading, q.transaction === '1')
   const sequences = await sequenceSections(adapter, ns, infos, {
     structure,
     drops: drops && !dump.dropsInOneSection,
-    data: q.data === '1',
+    data,
     heading,
     ifNotExists: q.ifNotExists === '1',
   })
   yield sequences.text
-  const { positions, ownership } = sequences
-  if (routines) yield routinesBody(adapter, routines, heading)
-  for (const table of [...tableOrder, ...viewTables]) {
+  if (objects.routines) yield routinesBody(adapter, objects.routines, heading)
+  for (const table of [...objects.tableOrder, ...viewTables]) {
     const asTable = viewTables.has(table)
-    if (infos.get(table)?.kind !== 'table' && !asTable) continue
-    // Described only now (columns, keys, constraints), shared by the DDL reconstruction and the row scan.
-    const schema = await adapter.describeTable(ns, table)
-    yield heading(`Table: ${commentText(table)}`)
-    if (structure) {
-      if (drops) yield tableDrop(adapter, ns, schema, asTable)
-      const statements = asTable
-        ? [createTableFromColumns(adapter.dialect, table, schema.columns)]
-        : await adapter.showCreateTable(ns, table, schema)
-      for (const raw of statements) {
-        const stmt = q.ifNotExists === '1' ? ifNotExists(raw) : raw
-        // PostgreSQL has no FOREIGN_KEY_CHECKS: constraints are emitted after every table exists and is loaded.
-        if (dump.deferForeignKeys && FK_STATEMENT.test(stmt)) deferred.push(stmt)
-        else yield `${stmt};\n\n`
-      }
-    }
-    if (q.data === '1' && (schema.kind === 'table' || asTable)) yield* tableRows(adapter, ns, schema, q)
+    if (infos.get(table)?.kind === 'table' || asTable)
+      yield* tableSection(adapter, ns, table, asTable, q, heading, deferred)
   }
-  if (deferred.length > 0) {
-    yield heading('Foreign keys')
-    for (const stmt of deferred) yield `${stmt};\n\n`
-  }
-  if (positions.length > 0) {
-    yield heading('Sequence values')
-    for (const stmt of positions) yield `${stmt};\n\n`
-  }
-  if (ownership.length > 0) {
-    yield heading('Sequence ownership')
-    for (const stmt of ownership) yield `${stmt};\n\n`
-  }
+  yield* statementSection('Foreign keys', deferred, heading)
+  yield* statementSection('Sequence values', sequences.positions, heading)
+  yield* statementSection('Sequence ownership', sequences.ownership, heading)
   for (const o of ordered) yield o.text
-  const refresh = q.data === '1' ? ordered.filter((o) => infos.get(o.name)?.kind === 'materialized_view') : []
-  if (refresh.length > 0) {
-    yield heading('Materialized view data')
-    for (const o of refresh) yield `REFRESH MATERIALIZED VIEW ${quoteTable(adapter.dialect, ns, o.name)};\n`
-    yield '\n'
-  }
-  if (unreadableViews.length > 0) {
-    yield heading('Views')
-    for (const v of unreadableViews) yield `-- skipped (definition not readable): view ${commentText(v)}\n`
-    yield '\n'
-  }
-  if (programs) yield* triggersAndEventsBody(adapter, ns, everything ? null : tables, q.stripDefiner === '1', heading)
-  if (inTransaction) yield 'COMMIT;\n\n'
-  const postamble = [...adapter.exporter.postamble(), ...(utc && dump.utc.restore ? [`${dump.utc.restore};`] : [])]
-  if (postamble.length > 0) yield `${postamble.join('\n')}\n\n`
-  // Terminal marker: a dump that lacks this line was cut short (the transfer is also aborted on errors).
-  yield `${DUMP_COMPLETE_MARKER} (${infos.size} object${infos.size === 1 ? '' : 's'})\n`
+  const refresh = data ? ordered.filter((o) => infos.get(o.name)?.kind === 'materialized_view') : []
+  const refreshes = refresh.map((o) => `REFRESH MATERIALIZED VIEW ${quoteTable(adapter.dialect, ns, o.name)};`)
+  yield* lineSection('Materialized view data', refreshes, heading)
+  const skipped = objects.unreadableViews.map((v) => `-- skipped (definition not readable): view ${commentText(v)}`)
+  yield* lineSection('Views', skipped, heading)
+  if (objects.programs)
+    yield* triggersAndEventsBody(adapter, ns, everything ? null : tables, q.stripDefiner === '1', heading)
+  yield* sqlFooter(adapter, q, infos.size)
 }
 
 /** Response body for a chunk stream. A failing chunk errors the stream (the client sees a failed transfer). */
@@ -299,6 +367,59 @@ export function toReadableStream(
   })
 }
 
+/** The formats that write the tables as a document, each from the same options. */
+const DOCUMENTS = {
+  latex: { body: latexBody, contentType: 'application/x-latex; charset=utf-8', extension: 'tex' },
+  texy: { body: texyBody, contentType: 'text/plain; charset=utf-8', extension: 'texy' },
+  mediawiki: { body: mediawikiBody, contentType: 'text/plain; charset=utf-8', extension: 'wiki' },
+  html: { body: htmlBody, contentType: 'text/html; charset=utf-8', extension: 'html' },
+  yaml: { body: yamlBody, contentType: 'application/yaml; charset=utf-8', extension: 'yaml' },
+  markdown: { body: markdownBody, contentType: 'text/markdown; charset=utf-8', extension: 'md' },
+} as const
+
+function csvExport(
+  adapter: DatabaseAdapter,
+  ns: Namespace,
+  tables: string[],
+  q: ExportQuery,
+  baseName: string
+): ExportFile {
+  const table = tables[0]
+  if (tables.length !== 1 || !table) throw new Error('CSV export needs exactly one table')
+  // "CSV for Excel": semicolons and a byte-order mark, whatever the form says about either.
+  const excel = q.format === 'csvExcel'
+  return {
+    body: csvBody(
+      adapter,
+      ns,
+      table,
+      excel || q.bom === '1',
+      q.csvSafe === '1',
+      excel ? CSV_DELIMITERS.semicolon : CSV_DELIMITERS[q.csvDelimiter],
+      { header: q.csvHeader === '1', quoteAll: q.csvQuoteAll === '1', stripEol: q.csvStripEol === '1' }
+    ),
+    contentType: 'text/csv; charset=utf-8',
+    filename: `${baseName}.csv`,
+  }
+}
+
+function officeExport(
+  kind: OfficeKind,
+  adapter: DatabaseAdapter,
+  ns: Namespace,
+  tables: string[],
+  q: ExportQuery,
+  baseName: string
+): ExportFile {
+  // A spreadsheet is the rows: its structure/data switches are not offered, and a sheet of columns would come back as data.
+  const sheet = kind === 'ods'
+  return {
+    body: officeBody(kind, adapter, ns, tables, sheet ? DATA_ONLY : docOptions(q), sheet ? q.odsNull : ''),
+    contentType: OFFICE_TYPES[kind],
+    filename: `${baseName}.${kind}`,
+  }
+}
+
 /**
  * Builds a dump of `tables` in the requested format as a lazy chunk stream.
  * `baseName` is the file name without extension (db, or db_table when one table was requested explicitly).
@@ -314,66 +435,11 @@ export function buildExport(
   /** The namespace's listing when the caller already has it (saves the catalog pass a second time). */
   listing?: TableInfo[]
 ): ExportFile {
-  if (q.format === 'csv' || q.format === 'csvExcel') {
-    const table = tables[0]
-    if (tables.length !== 1 || !table) throw new Error('CSV export needs exactly one table')
-    // "CSV for Excel": semicolons and a byte-order mark, whatever the form says about either.
-    const excel = q.format === 'csvExcel'
-    return {
-      body: csvBody(
-        adapter,
-        ns,
-        table,
-        excel || q.bom === '1',
-        q.csvSafe === '1',
-        excel ? CSV_DELIMITERS.semicolon : CSV_DELIMITERS[q.csvDelimiter],
-        { header: q.csvHeader === '1', quoteAll: q.csvQuoteAll === '1', stripEol: q.csvStripEol === '1' }
-      ),
-      contentType: 'text/csv; charset=utf-8',
-      filename: `${baseName}.csv`,
-    }
-  }
-  if (q.format === 'ods' || q.format === 'odt' || q.format === 'docx') {
-    const kind: OfficeKind = q.format
-    return {
-      // A spreadsheet is the rows: its structure/data switches are not offered, and a sheet of columns would come back as data.
-      body: officeBody(
-        kind,
-        adapter,
-        ns,
-        tables,
-        kind === 'ods' ? DATA_ONLY : docOptions(q),
-        kind === 'ods' ? q.odsNull : ''
-      ),
-      contentType: OFFICE_TYPES[kind],
-      filename: `${baseName}.${kind}`,
-    }
-  }
-  if (q.format === 'latex')
-    return {
-      body: latexBody(adapter, ns, tables, docOptions(q)),
-      contentType: 'application/x-latex; charset=utf-8',
-      filename: `${baseName}.tex`,
-    }
-  if (q.format === 'texy')
-    return {
-      body: texyBody(adapter, ns, tables, docOptions(q)),
-      contentType: 'text/plain; charset=utf-8',
-      filename: `${baseName}.texy`,
-    }
-  if (q.format === 'mediawiki')
-    return {
-      body: mediawikiBody(adapter, ns, tables, docOptions(q)),
-      contentType: 'text/plain; charset=utf-8',
-      filename: `${baseName}.wiki`,
-    }
-  if (q.format === 'html')
-    return {
-      body: htmlBody(adapter, ns, tables, docOptions(q)),
-      contentType: 'text/html; charset=utf-8',
-      filename: `${baseName}.html`,
-    }
-  if (q.format === 'xml') {
+  const { format } = q
+  if (format === 'csv' || format === 'csvExcel') return csvExport(adapter, ns, tables, q, baseName)
+  if (format === 'ods' || format === 'odt' || format === 'docx')
+    return officeExport(format, adapter, ns, tables, q, baseName)
+  if (format === 'xml') {
     return {
       body: xmlBody(adapter, ns, tables, docOptions(q), {
         views: q.xmlViews === '1',
@@ -384,31 +450,25 @@ export function buildExport(
       filename: `${baseName}.xml`,
     }
   }
-  if (q.format === 'yaml') {
-    return {
-      body: yamlBody(adapter, ns, tables, docOptions(q)),
-      contentType: 'application/yaml; charset=utf-8',
-      filename: `${baseName}.yaml`,
-    }
-  }
-  if (q.format === 'markdown') {
-    return {
-      body: markdownBody(adapter, ns, tables, docOptions(q)),
-      contentType: 'text/markdown; charset=utf-8',
-      filename: `${baseName}.md`,
-    }
-  }
-  if (q.format === 'json') {
+  if (format === 'json') {
     return {
       body: jsonBody(adapter, ns, tables, q.jsonCompact === '1'),
       contentType: 'application/json; charset=utf-8',
       filename: `${baseName}.json`,
     }
   }
+  if (format === 'sql') {
+    return {
+      body: sqlBody(adapter, ns, tables, q, everything, listing),
+      contentType: 'application/sql; charset=utf-8',
+      filename: `${baseName}.sql`,
+    }
+  }
+  const document = DOCUMENTS[format]
   return {
-    body: sqlBody(adapter, ns, tables, q, everything, listing),
-    contentType: 'application/sql; charset=utf-8',
-    filename: `${baseName}.sql`,
+    body: document.body(adapter, ns, tables, docOptions(q)),
+    contentType: document.contentType,
+    filename: `${baseName}.${document.extension}`,
   }
 }
 
