@@ -1,10 +1,11 @@
-import { type Cell, isBinaryCell, isTruncatedCell } from '@tsmyadmin/shared'
+import { type Cell, isBinaryCell, isCutBinaryCell, isTruncatedCell } from '@tsmyadmin/shared'
 import { locale } from '@/config/locale.ts'
 import { ApiError } from './api.ts'
 
 export type CellDisplay =
   | { kind: 'null' }
-  | { kind: 'binary'; bytes: number }
+  /** `bytes` is the size of the whole value; `shown` how many of them the page holds, where the server cut it. */
+  | { kind: 'binary'; bytes: number; shown?: number }
   /** Text the server cut to its display limit: `text` is the head, `length` the full character count. */
   | { kind: 'truncated'; text: string; length: number }
   | { kind: 'text'; text: string; empty: boolean }
@@ -17,14 +18,19 @@ export function isOpaqueCell(cell: Cell): boolean {
 /** How a wire Cell should be rendered. */
 export function describeCell(cell: Cell): CellDisplay {
   if (cell === null) return { kind: 'null' }
-  if (isBinaryCell(cell))
-    return {
-      kind: 'binary',
-      bytes: Math.floor((cell.$bin.length * 3) / 4) - (cell.$bin.endsWith('==') ? 2 : cell.$bin.endsWith('=') ? 1 : 0),
-    }
+  if (isBinaryCell(cell)) {
+    const held =
+      Math.floor((cell.$bin.length * 3) / 4) - (cell.$bin.endsWith('==') ? 2 : cell.$bin.endsWith('=') ? 1 : 0)
+    return isCutBinaryCell(cell) ? { kind: 'binary', bytes: cell.size, shown: held } : { kind: 'binary', bytes: held }
+  }
   if (isTruncatedCell(cell)) return { kind: 'truncated', text: cell.$text, length: cell.length }
   const text = typeof cell === 'string' ? cell : String(cell)
   return { kind: 'text', text, empty: text.length === 0 }
+}
+
+/** A binary value in words: its size, and how much of it the page holds where that is not all. */
+export function binaryText(d: { bytes: number; shown?: number }): string {
+  return d.shown === undefined ? locale.common.binary(d.bytes) : locale.common.cutBinary(d.bytes, d.shown)
 }
 
 /** What the cell is rendered as (a cut text carries its note); not a value to write anywhere. */
@@ -34,7 +40,7 @@ export function cellToText(cell: Cell): string {
     case 'null':
       return locale.common.null
     case 'binary':
-      return locale.common.binary(d.bytes)
+      return binaryText(d)
     case 'truncated':
       return `${d.text}${locale.common.truncatedText(d.length)}`
     case 'text':

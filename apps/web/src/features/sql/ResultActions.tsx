@@ -1,5 +1,5 @@
 import type { ResultSet } from '@tsmyadmin/shared'
-import { isTruncatedCell, toCsv } from '@tsmyadmin/shared'
+import { isCutCell, toCsv } from '@tsmyadmin/shared'
 import { ChartColumn, Copy, Download, Printer } from 'lucide-react'
 import { useState } from 'react'
 import { z } from 'zod'
@@ -35,7 +35,7 @@ export function ResultActions({
   const [copied, setCopied] = useState<'done' | 'failed' | null>(null)
   // A file or a paste built from the screen would carry the cut values as if they were whole; the export tab
   // reads uncapped. Printing and charting show the screen as it is, so they stay.
-  const cut = result.rows.some((row) => row.some((cell) => isTruncatedCell(cell)))
+  const cut = result.rows.some((row) => row.some((cell) => isCutCell(cell)))
   const of = (action: string) => `${locale.sql.resultActions(index + 1)} ${action}`
   const csv = () =>
     downloadText(safeFilename(label, 'csv'), toCsv(names, result.rows, csvSafe), 'text/csv;charset=utf-8')

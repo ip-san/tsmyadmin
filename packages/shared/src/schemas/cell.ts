@@ -18,7 +18,14 @@ export type BinaryCell = z.infer<typeof BinaryCellSchema>
 export const TruncatedTextCellSchema = z.strictObject({ $text: z.string(), length: z.number().int().min(0) })
 export type TruncatedTextCell = z.infer<typeof TruncatedTextCellSchema>
 
-/** Bytes kept of a binary value when browsing (a longer one arrives cut, with nothing on the wire saying so). */
+/**
+ * Binary cut to the display limit (`$bin` holds the first MAX_BINARY_BYTES bytes; `size` the full count).
+ * Only ever produced by the server for display: never accepted as a value to write.
+ */
+export const CutBinaryCellSchema = z.strictObject({ $bin: z.string(), size: z.number().int().min(0) })
+export type CutBinaryCell = z.infer<typeof CutBinaryCellSchema>
+
+/** Bytes kept of a binary value when browsing (a longer one arrives as a `CutBinaryCell`). */
 export const MAX_BINARY_BYTES = 64 * 1024
 
 /** UTF-16 units kept of a text value when browsing / running SQL (exports and catalog reads carry the whole value). */
@@ -28,8 +35,8 @@ export const MAX_TEXT_CHARS = 64 * 1024
 export const InputCellSchema = z.union([z.null(), z.string(), z.number(), z.boolean(), BinaryCellSchema])
 export type InputCell = z.infer<typeof InputCellSchema>
 
-/** A value the server may return: any input cell, or a truncated text. */
-export const CellSchema = z.union([InputCellSchema, TruncatedTextCellSchema])
+/** A value the server may return: any input cell, or one cut for display. */
+export const CellSchema = z.union([InputCellSchema, TruncatedTextCellSchema, CutBinaryCellSchema])
 export type Cell = z.infer<typeof CellSchema>
 
 /**
@@ -88,7 +95,8 @@ export type KeyValues = z.infer<typeof KeyValuesSchema>
 export const RowValuesSchema = z.record(z.string(), WriteCellSchema)
 export type RowValues = z.infer<typeof RowValuesSchema>
 
-export function isBinaryCell(cell: Cell): cell is BinaryCell {
+/** Binary, whole or cut (`isCutBinaryCell` tells which). */
+export function isBinaryCell(cell: Cell): cell is BinaryCell | CutBinaryCell {
   return typeof cell === 'object' && cell !== null && '$bin' in cell
 }
 
@@ -96,9 +104,18 @@ export function isTruncatedCell(cell: Cell): cell is TruncatedTextCell {
   return typeof cell === 'object' && cell !== null && '$text' in cell
 }
 
-/** Whether a cell can be sent back as a value (a truncated text would write a cut value). */
+export function isCutBinaryCell(cell: Cell): cell is CutBinaryCell {
+  return isBinaryCell(cell) && 'size' in cell
+}
+
+/** A value the page holds only the start of: text or binary cut to the display limit. */
+export function isCutCell(cell: Cell): cell is TruncatedTextCell | CutBinaryCell {
+  return isTruncatedCell(cell) || isCutBinaryCell(cell)
+}
+
+/** Whether a cell can be sent back as a value (a cut one would write the cut value). */
 export function isInputCell(cell: Cell): cell is InputCell {
-  return !isTruncatedCell(cell)
+  return !isCutCell(cell)
 }
 
 /**

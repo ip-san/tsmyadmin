@@ -55,6 +55,8 @@ describe('displayText', () => {
   it('shows text or bytes as hex, cut at 256 bytes, and puts text around a value', () => {
     expect(displayText(t({ kind: 'hex' }), 'AB')).toBe('4142')
     expect(displayText(t({ kind: 'hex' }), { $bin: 'AQID' })).toBe('010203')
+    // The hex of a cut value would read as the whole of it.
+    expect(displayText(t({ kind: 'hex' }), { $bin: 'AQID', size: 70_000 })).toBeNull()
     expect(displayText(t({ kind: 'hex' }), 'x'.repeat(300))?.endsWith('…')).toBe(true)
     expect(displayText(t({ kind: 'affix', prefix: '¥', suffix: '円' }), 100)).toBe('¥100円')
     expect(displayText(t({ kind: 'affix', prefix: '¥' }), null)).toBeNull()

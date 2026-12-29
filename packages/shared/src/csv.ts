@@ -1,5 +1,5 @@
 import type { Cell } from './schemas/cell.ts'
-import { isBinaryCell, isTruncatedCell } from './schemas/cell.ts'
+import { isBinaryCell, isCutCell } from './schemas/cell.ts'
 import { CSV_NULL } from './schemas/export.ts'
 
 /**
@@ -14,8 +14,8 @@ export function csvField(
   style: { quoteAll?: boolean; stripEol?: boolean } = {}
 ): string {
   if (cell === null) return CSV_NULL
-  // A cut value must never land in a file that looks complete; callers check with isTruncatedCell first.
-  if (isTruncatedCell(cell)) throw new Error('truncated text cannot be written to CSV')
+  // A cut value must never land in a file that looks complete; callers check with isCutCell first.
+  if (isCutCell(cell)) throw new Error('a cut value cannot be written to CSV')
   const raw = isBinaryCell(cell) ? cell.$bin : typeof cell === 'string' ? cell : String(cell)
   // Line breaks read as a space, for a program that takes one record per line (the value changes: opt-in).
   const flat = style.stripEol ? raw.replace(/\r\n|\r|\n/g, ' ') : raw

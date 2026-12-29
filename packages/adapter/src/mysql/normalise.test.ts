@@ -98,7 +98,12 @@ describe("normalise: what the driver answered, as the adapter's own result", () 
         binaryLimit: 2,
       }
     )
-    expect((out as { rows: unknown[][] }).rows).toEqual([[{ $text: 'abc', length: 6 }, { $bin: 'AQI=' }]])
+    expect((out as { rows: unknown[][] }).rows).toEqual([
+      [
+        { $text: 'abc', length: 6 },
+        { $bin: 'AQI=', size: 3 },
+      ],
+    ])
   })
 
   it('reads several result sets, as many as there are, keeping the writes among them and skipping a set without fields', () => {

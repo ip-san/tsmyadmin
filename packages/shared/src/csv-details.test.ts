@@ -27,7 +27,7 @@ describe('csvField: what is written', () => {
   })
 
   it('refuses a cut value, which must never land in a file that looks complete', () => {
-    expect(() => csvField({ $text: 'abc', length: 9 })).toThrow('truncated text cannot be written to CSV')
+    expect(() => csvField({ $text: 'abc', length: 9 })).toThrow('a cut value cannot be written to CSV')
   })
 
   it('quotes a value that holds a quote, a line break or the delimiter, and doubles the quotes in it', () => {

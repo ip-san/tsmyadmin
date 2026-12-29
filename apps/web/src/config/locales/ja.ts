@@ -49,6 +49,8 @@ export const ja = {
     empty: '（空）',
     printList: '一覧を印刷',
     binary: (bytes: number) => `[バイナリ ${bytes.toLocaleString('ja-JP')} バイト]`,
+    cutBinary: (bytes: number, shown: number) =>
+      `[バイナリ ${bytes.toLocaleString('ja-JP')} バイト（先頭 ${shown.toLocaleString('ja-JP')} バイトのみ読み込み）]`,
     truncatedText: (length: number) => `（全 ${length.toLocaleString('ja-JP')} 文字のうち先頭のみ表示）`,
     bytes: (n: number) => {
       if (n < 1024) return `${n.toLocaleString('ja-JP')} B`

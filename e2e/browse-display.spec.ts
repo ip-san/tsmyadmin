@@ -33,6 +33,9 @@ for (const t of TARGETS) {
         await page.goto(tableUrl(t, table))
         await expect(grid.getByRole('columnheader').nth(2)).toContainText('b')
 
+        // A value cut for display says how large the whole of it is, and that the page has only its start.
+        await expect(grid.getByText('[バイナリ 70,000 バイト（先頭 65,536 バイトのみ読み込み）]')).toBeVisible()
+
         // Display options: long texts whole, binary as hex.
         await expect(grid.getByRole('button', { name: /全文を表示/ })).toBeVisible()
         await page.locator('summary', { hasText: '表示のしかた' }).click()
@@ -40,7 +43,7 @@ for (const t of TARGETS) {
         await page.getByLabel('バイナリを 16 進で表示').check()
         await expect(grid.getByRole('button', { name: '折りたたむ' })).toBeVisible()
         await expect(grid.getByText(/^0x6161/)).toBeVisible()
-        await expect(grid.getByText('…（全 65,536 バイト）')).toBeVisible()
+        await expect(grid.getByText('…（全 70,000 バイト）')).toBeVisible()
 
         // The page holds 64 KB of the value; the download has all of it.
         const download = page.waitForEvent('download')

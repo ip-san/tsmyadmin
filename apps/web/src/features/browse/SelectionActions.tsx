@@ -1,5 +1,5 @@
 import type { BrowseResult, Cell, RowKey } from '@tsmyadmin/shared'
-import { isTruncatedCell, toCsv } from '@tsmyadmin/shared'
+import { isCutCell, toCsv } from '@tsmyadmin/shared'
 import { ChartColumn, Copy, Download, Network, Pencil, Presentation } from 'lucide-react'
 import { lazy, Suspense, useState } from 'react'
 import { ResultChart } from '@/components/results/ResultChart.tsx'
@@ -48,7 +48,7 @@ export function SelectionActions({
   const picked = [...selected].sort((a, b) => a - b)
   const rows = picked.map((i) => (data.rows[i] ?? []).slice(0, names.length))
   // A value cut for display would be copied as if it were whole: those rows go through the Export tab instead.
-  const cut = rows.some((row) => row.some((cell) => isTruncatedCell(cell)))
+  const cut = rows.some((row) => row.some((cell) => isCutCell(cell)))
   const canEdit = editable && picked.every((i) => keys[i])
   const label = `${tableRef.table}-selected`
   // One row, of a table some key joins to another: its relations can be followed.
