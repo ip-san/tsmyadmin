@@ -301,6 +301,16 @@ describe('readOds', () => {
     expect(await read(gap, false)).toMatchObject(tooMany)
   })
 
+  it('counts each kept blank row once, in every gap', async () => {
+    const blank = (times: number) => `<table:table-row table:number-rows-repeated="${times}"/>`
+    // Three rows of one cell (2 each) and gaps of 3 and 4 rows (1 each).
+    const bytes = await ods(
+      sheet('S', row(number('1')), blank(3), row(number('2')), blank(4), row(number('3')), blank(9))
+    )
+    expect(readOds(bytes, { skipBlank: false, maxCells: 13 })[0]?.rows).toHaveLength(10)
+    expect(() => readOds(bytes, { skipBlank: false, maxCells: 12 })).toThrow('The file holds more than 12 cells')
+  })
+
   it('does not count the padding of a sheet, nor blank rows it leaves out', async () => {
     const pad = '<table:table-row table:number-rows-repeated="4000000000"/>'
     const padded = await ods(sheet('S', row(number('1')), pad))
