@@ -19,7 +19,7 @@ export interface SourceRow {
 
 export class RowsParseError extends Error {
   constructor(
-    readonly kind: 'NO_SHEET' | 'PARSE',
+    readonly kind: 'NO_SHEET' | 'PARSE' | 'TOO_MANY_CELLS',
     message: string,
     readonly params: Record<string, string> = {}
   ) {
@@ -28,9 +28,26 @@ export class RowsParseError extends Error {
   }
 }
 
-/** Safety caps: a spreadsheet can claim a million empty rows, or a hostile one a repeat count in the billions. */
-const MAX_REPEAT = 100_000
 const MAX_CELLS_PER_ROW = 5000
+
+/**
+ * The most a file's rows may come to, in cells (each row counted as one more): a few hundred bytes can claim a value
+ * repeated over a billion rows, or name another column in every row of a table. A file that writes each cell out
+ * reaches the limit on its unpacked size (256 MB) before this one: the shortest row of one cell takes some 37 bytes.
+ */
+export const MAX_CELLS = 20_000_000
+
+/** Counts what the rows of one file come to, before they are made; refuses the file once it is more than `max`. */
+function cellBudget(max = MAX_CELLS): (rows: number, width: number) => void {
+  let used = 0
+  return (rows, width) => {
+    used += rows * (width + 1)
+    if (used > max)
+      throw new RowsParseError('TOO_MANY_CELLS', `The file holds more than ${max} cells`, {
+        max: String(max),
+      })
+  }
+}
 
 const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }
 /** `&amp;` and its like, and numeric references. Any other entity is left as written (never expanded). */
@@ -97,16 +114,23 @@ function* xmlEvents(xml: string): Generator<XmlEvent> {
   }
 }
 
-const trimRow = (cells: RowCell[]) => {
-  let end = cells.length
-  while (end > 0 && cells[end - 1] === null) end--
-  return cells.slice(0, end)
+/** Adds `value` to a row `times` times, up to the most cells a row may have. */
+function addCells(row: RowCell[], value: RowCell, times: number): void {
+  const end = Math.min(row.length + times, MAX_CELLS_PER_ROW)
+  while (row.length < end) row.push(value)
+}
+
+/** Fills a row with NULL up to `width` cells. */
+function padRow(row: RowCell[], width: number): void {
+  while (row.length < width) row.push(null)
 }
 
 /** How a file's rows are read where a format leaves a choice. */
 export interface ReadOptions {
   /** A blank row is not a row of the file (default). Off: it is one with no values. */
   skipBlank?: boolean
+  /** ODS and XML: the most cells the rows may come to (`MAX_CELLS`). */
+  maxCells?: number
   /** ODS: read a percentage, currency amount or date as it is shown instead of as the number / date it holds. */
   odsText?: { percentage?: boolean; currency?: boolean; date?: boolean }
 }
@@ -154,7 +178,7 @@ function odsCell(attrs: Record<string, string>, shown: NonNullable<ReadOptions['
   const value = asShown || type === undefined ? null : (attrs[ODS_VALUE_ATTRIBUTE[type] ?? ''] ?? null)
   return {
     value,
-    repeat: Math.min(Number(attrs['table:number-columns-repeated'] ?? 1) || 1, MAX_CELLS_PER_ROW),
+    repeat: Math.max(Number(attrs['table:number-columns-repeated'] ?? 1) || 1, 1),
     typed: (type === 'string' && value === null) || asShown,
   }
 }
@@ -169,20 +193,35 @@ export function readOds(bytes: Uint8Array, options: ReadOptions = {}): { name: s
   let rowNumber = 0
   let row: RowCell[] | null = null
   let rowRepeat = 1
+  let gap = 0
   let cell: OdsCell | null = null
   let paragraphs: string[] = []
   let inParagraph = false
   let current = ''
+  // What the file writes as a count (runs of spaces, copies of a row or cell): its unpacked size says nothing of it.
+  let spaces = 0
+  let copied = 0
+  const spend = cellBudget(options.maxCells)
   const finishRow = () => {
     if (!sheet || !row) return
-    const cells = trimRow(row)
-    const empty = cells.length === 0
-    const repeats = Math.min(rowRepeat, MAX_REPEAT)
-    // A run of empty rows (a sheet is padded to a million) is not data. Kept when asked, between the rows that have
-    // values: the padding after the last of them is trimmed below.
-    if (!empty || !skipBlank) for (let r = 0; r < repeats; r++) sheet.rows.push({ line: rowNumber + r + 1, cells })
-    rowNumber += rowRepeat
+    const cells = row
     row = null
+    // Empty rows are only counted (a sheet is padded to a million): where they are kept, the next row that holds a
+    // value adds those before it, so the padding after the last one is never made.
+    if (cells.length > 0) {
+      const { rows } = sheet
+      if (!skipBlank) {
+        const from = rows.at(-1)?.line ?? 0
+        spend(rowNumber - from, 0)
+        for (let line = from + 1; line <= rowNumber; line++) rows.push({ line, cells: [] })
+      }
+      spend(rowRepeat, cells.length)
+      // The copies share the text here; the statements that insert them do not.
+      copied += rowRepeat * cells.reduce<number>((n, v) => n + (typeof v === 'string' ? v.length : 0), 0)
+      if (copied > MAX_UNPACKED) throw new UnpackLimitError('The copies of a row unpack past the limit')
+      for (let r = 1; r <= rowRepeat; r++) rows.push({ line: rowNumber + r, cells })
+    }
+    rowNumber += rowRepeat
   }
   for (const e of xmlEvents(content)) {
     if (e.type === 'start') {
@@ -194,7 +233,8 @@ export function readOds(bytes: Uint8Array, options: ReadOptions = {}): { name: s
           break
         case 'table:table-row':
           row = []
-          rowRepeat = Number(e.attrs['table:number-rows-repeated'] ?? 1) || 1
+          gap = 0
+          rowRepeat = Math.max(Number(e.attrs['table:number-rows-repeated'] ?? 1) || 1, 1)
           break
         case 'table:table-cell':
         case 'table:covered-table-cell':
@@ -207,7 +247,12 @@ export function readOds(bytes: Uint8Array, options: ReadOptions = {}): { name: s
           current = ''
           break
         case 'text:s':
-          if (inParagraph) current += ' '.repeat(Math.min(Number(e.attrs['text:c'] ?? 1) || 1, 1000))
+          if (inParagraph) {
+            const blanks = ' '.repeat(Math.min(Math.max(Number(e.attrs['text:c'] ?? 1) || 1, 1), 1000))
+            spaces += blanks.length
+            if (spaces > MAX_UNPACKED) throw new UnpackLimitError('The runs of spaces unpack past the limit')
+            current += blanks
+          }
           break
         case 'text:tab':
           if (inParagraph) current += '\t'
@@ -231,10 +276,13 @@ export function readOds(bytes: Uint8Array, options: ReadOptions = {}): { name: s
             // A string cell's value is its paragraphs; an empty one is NULL, as an unfilled cell is.
             const text = cell.typed ? paragraphs.join('\n') : cell.value
             const value: RowCell = text === '' ? null : text
-            // A run of empty cells is expanded (a gap in the middle is columns); the padding at the end is trimmed
-            // with the row.
-            for (let n = 0; n < Math.max(cell.repeat, 1); n++) {
-              if (row.length < MAX_CELLS_PER_ROW) row.push(value)
+            // Empty cells are only counted: a gap in the middle is columns, made with the value that follows it, and
+            // the padding at the end of a row is not.
+            if (value === null) gap += cell.repeat
+            else if (row.length + gap < MAX_CELLS_PER_ROW) {
+              addCells(row, null, gap)
+              addCells(row, value, cell.repeat)
+              gap = 0
             }
           }
           cell = null
@@ -244,12 +292,6 @@ export function readOds(bytes: Uint8Array, options: ReadOptions = {}): { name: s
           finishRow()
           break
       }
-    }
-  }
-  // Empty rows kept: not the padding after the last row that holds a value.
-  if (!skipBlank) {
-    for (const s of sheets) {
-      while (s.rows.length > 0 && (s.rows.at(-1)?.cells.length ?? 0) === 0) s.rows.pop()
     }
   }
   return sheets
@@ -276,7 +318,9 @@ export function readXmlTables(
   options: ReadOptions = {}
 ): { name: string; header: string[]; rows: SourceRow[] }[] {
   const skipBlank = options.skipBlank !== false
-  const tables = new Map<string, { header: string[]; rows: { line: number; cells: Map<string, RowCell> }[] }>()
+  /** By name: where each column is in a row, and the rows, each as long as its last column needs so far. */
+  const tables = new Map<string, { columns: Map<string, number>; rows: SourceRow[] }>()
+  const spend = cellBudget(options.maxCells)
   let table = ''
   let direct: Map<string, RowCell> | null = null
   let rowCells: Map<string, RowCell> | null = null
@@ -286,11 +330,19 @@ export function readXmlTables(
   let inStructure = false
   const emit = (cells: Map<string, RowCell>) => {
     if (cells.size === 0 && skipBlank) return
-    const t = tables.get(table) ?? { header: [], rows: [] }
+    const t = tables.get(table) ?? { columns: new Map<string, number>(), rows: [] }
     tables.set(table, t)
-    for (const name of cells.keys()) if (!t.header.includes(name)) t.header.push(name)
+    const row: RowCell[] = []
+    for (const [name, value] of cells) {
+      const at = t.columns.get(name) ?? t.columns.size
+      t.columns.set(name, at)
+      padRow(row, at)
+      row[at] = value
+    }
+    // As the rows are read, not once they are all held.
+    spend(1, row.length)
     count++
-    t.rows.push({ line: count, cells })
+    t.rows.push({ line: count, cells: row })
   }
   for (const e of xmlEvents(xml)) {
     if (e.type === 'start') {
@@ -323,11 +375,12 @@ export function readXmlTables(
     }
   }
   // A row that lacks a column the table has elsewhere is NULL there: the header is complete only at the end.
-  return [...tables.entries()].map(([name, t]) => ({
-    name,
-    header: t.header,
-    rows: t.rows.map((r) => ({ line: r.line, cells: t.header.map((h) => r.cells.get(h) ?? null) })),
-  }))
+  const spendWhole = cellBudget(options.maxCells)
+  for (const t of tables.values()) spendWhole(t.rows.length, t.columns.size)
+  return [...tables].map(([name, { columns, rows }]) => {
+    for (const row of rows) padRow(row.cells, columns.size)
+    return { name, header: [...columns.keys()], rows }
+  })
 }
 
 /** An unquoted value ends at a blank (it may hold `=`): were that optional, the ways to read `a=b=c…` would double with each. */

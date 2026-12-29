@@ -268,6 +268,8 @@ export const en = {
     ROWS_NO_SHEET: (p: Record<string, string | number>) =>
       p.sheet ? `The file has no sheet or table named "${p.sheet}"` : 'The file holds no table to import',
     ROWS_PARSE: (p: Record<string, string | number>) => `The file could not be read: ${p.message ?? ''}`,
+    ROWS_TOO_MANY_CELLS: (p: Record<string, string | number>) =>
+      `The file holds too many cells (at most ${Number(p.max ?? 0).toLocaleString('en-US')}, repeated rows and cells counted each time)`,
     TABLE_EXISTS: (p: Record<string, string | number>) =>
       `The table ${p.table ?? ''} exists already (give a new table another name)`,
     CREATE_INVALID_NAME: (p: Record<string, string | number>) =>

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { caught } from '../test/caught.ts'
-import { decodeEntities, pickSheet, RowsParseError, readOds } from './import-rows.ts'
-import { zipStream } from './zip.ts'
+import { decodeEntities, MAX_CELLS, pickSheet, RowsParseError, readOds } from './import-rows.ts'
+import { MAX_UNPACKED, UnpackLimitError, zipStream } from './zip.ts'
 
 /**
  * Rows read from an OpenDocument spreadsheet: each value and each limit (an XML export and MediaWiki markup are in
@@ -106,6 +106,9 @@ const ods = async (body: string) =>
     )
   )
 const cell = (attrs: string, inner = '') => `<table:table-cell ${attrs}>${inner}</table:table-cell>`
+const number = (value: string) => cell(`office:value-type="float" office:value="${value}"`)
+const repeatedRow = (times: string, value: string) =>
+  `<table:table-row table:number-rows-repeated="${times}">${number(value)}</table:table-row>`
 const row = (...cells: string[]) => `<table:table-row>${cells.join('')}</table:table-row>`
 const sheet = (name: string | null, ...rows: string[]) =>
   `<table:table${name === null ? '' : ` table:name="${name}"`}>${rows.join('')}</table:table>`
@@ -263,20 +266,89 @@ describe('readOds', () => {
     ])
   })
 
-  it('caps a repeated row at 100000 copies but still counts the whole run in the lines after it', async () => {
-    const sheets = readOds(
-      await ods(
-        sheet(
-          'S',
-          `<table:table-row table:number-rows-repeated="100001">${cell('office:value-type="float" office:value="1"')}</table:table-row>`,
-          row(cell('office:value-type="float" office:value="2"'))
-        )
+  it('makes every copy of a repeated row, however many', async () => {
+    const sheets = readOds(await ods(sheet('S', repeatedRow('100001', '1'), row(number('2')))))
+    const rows = sheets[0]?.rows ?? []
+    expect(rows).toHaveLength(100_002)
+    expect(rows[100_000]).toEqual({ line: 100_001, cells: ['1'] })
+    expect(rows[100_001]).toEqual({ line: 100_002, cells: ['2'] })
+  })
+
+  it('refuses a file whose rows come to more cells than the limit, before it makes them', async () => {
+    const tooMany = { kind: 'TOO_MANY_CELLS', params: { max: String(MAX_CELLS) } }
+    const read = async (body: string, skipBlank = true) => {
+      const bytes = await ods(body)
+      return caught<RowsParseError>(() => readOds(bytes, { skipBlank }))
+    }
+    // A row counts as one more than its cells: this many rows of one cell are the limit and one row more.
+    expect(await read(sheet('S', repeatedRow(String(MAX_CELLS / 2 + 1), '1')))).toMatchObject(tooMany)
+    expect(await read(sheet('S', repeatedRow('4000000000', '1')))).toMatchObject(tooMany)
+    expect(await read(sheet('S', repeatedRow('1e999', '1')))).toMatchObject(tooMany)
+    // Over the sheets together, not in each.
+    const most = String(MAX_CELLS / 2 - 1)
+    expect(await read(sheet('A', repeatedRow('2', '1')) + sheet('B', repeatedRow(most, '1')))).toMatchObject(tooMany)
+    // Wide rows, and kept blank rows between two that hold a value.
+    const wide = cell('office:value-type="float" office:value="1" table:number-columns-repeated="4999"')
+    expect(
+      await read(sheet('S', `<table:table-row table:number-rows-repeated="4001">${wide}</table:table-row>`))
+    ).toMatchObject(tooMany)
+    const gap = sheet(
+      'S',
+      row(number('1')),
+      '<table:table-row table:number-rows-repeated="4000000000"/>',
+      row(number('2'))
+    )
+    expect(await read(gap, false)).toMatchObject(tooMany)
+  })
+
+  it('does not count the padding of a sheet, nor blank rows it leaves out', async () => {
+    const pad = '<table:table-row table:number-rows-repeated="4000000000"/>'
+    const padded = await ods(sheet('S', row(number('1')), pad))
+    expect(readOds(padded, { skipBlank: false })[0]?.rows).toEqual([{ line: 1, cells: ['1'] }])
+    const gap = await ods(sheet('S', row(number('1')), pad, row(number('2'))))
+    expect(readOds(gap)[0]?.rows.map((r) => r.line)).toEqual([1, 4_000_000_002])
+  })
+
+  it('takes a value past the most cells of a row for none', async () => {
+    const [rows] = await cellsOf(
+      sheet(
+        'S',
+        row(cell('table:number-columns-repeated="5000"'), number('1')),
+        row(cell('table:number-columns-repeated="4999"'), number('2'))
       )
     )
-    const rows = sheets[0]?.rows ?? []
-    expect(rows).toHaveLength(100_001)
-    expect(rows[99_999]).toEqual({ line: 100_000, cells: ['1'] })
-    expect(rows[100_000]).toEqual({ line: 100_002, cells: ['2'] })
+    expect(rows).toHaveLength(1)
+    expect(rows?.[0]).toHaveLength(5000)
+    expect(rows?.[0]?.[4999]).toBe('2')
+  })
+
+  it('refuses runs of spaces that come to more than a file may unpack to', async () => {
+    const run = '<text:s text:c="1000"/>'
+    const spaces = (runs: number) =>
+      sheet('S', row(cell('office:value-type="string"', `<text:p>${run.repeat(runs)}</text:p>`)))
+    const tooMany = await ods(spaces(Math.floor(MAX_UNPACKED / 1000) + 1))
+    expect(() => readOds(tooMany)).toThrow(UnpackLimitError)
+    expect(readOds(await ods(spaces(2)))[0]?.rows[0]?.cells[0]).toHaveLength(2000)
+  })
+
+  it('refuses copies of a long value that come to more than a file may unpack to', async () => {
+    const value = 'x'.repeat(100_000)
+    const copies = MAX_UNPACKED / value.length
+    const over = String(Math.floor(copies) + 1)
+    expect(readOds(await ods(sheet('S', repeatedRow(String(Math.floor(copies)), value))))[0]?.rows).toHaveLength(
+      Math.floor(copies)
+    )
+    const rows = await ods(sheet('S', repeatedRow(over, value)))
+    expect(() => readOds(rows)).toThrow(UnpackLimitError)
+    const cells = await ods(
+      sheet('S', row(cell(`office:value-type="float" office:value="${value}" table:number-columns-repeated="${over}"`)))
+    )
+    expect(() => readOds(cells)).toThrow(UnpackLimitError)
+  })
+
+  it('takes a negative count of rows for one', async () => {
+    const sheets = readOds(await ods(sheet('S', repeatedRow('-3', '1'), row(number('2')))))
+    expect(sheets[0]?.rows.map((r) => r.line)).toEqual([1, 2])
   })
 
   it('drops the empty cells at the end of a row, keeps the ones between values, and skips a row with none', async () => {
