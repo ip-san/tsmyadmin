@@ -1,10 +1,10 @@
 import { gzipSync } from 'node:zlib'
-import { inferType, parseCsvRecords } from '@tsmyadmin/shared'
+import { ImportFormSchema, inferType, parseCsvRecords } from '@tsmyadmin/shared'
 import iconv from 'iconv-lite'
 import { describe, expect, it } from 'vitest'
 import { ImportValidationError } from './import.ts'
 import { columnNames, inferColumns } from './import-create.ts'
-import { decodeText, unpack } from './import-run.ts'
+import { decodeText, prepareImport, unpack } from './import-run.ts'
 import { zipStream } from './zip.ts'
 
 const zip = async (entries: { name: string; data: string }[]) =>
@@ -137,5 +137,25 @@ describe('column names for a new table', () => {
     const two = columnNames([`${long}1`, `${long}2`], 2, 'postgres')
     expect(new Set(two.map((n) => n.toLowerCase())).size).toBe(2)
     for (const n of two) expect(Buffer.byteLength(n)).toBeLessThanOrEqual(63)
+  })
+})
+
+describe('prepareImport', () => {
+  const reasonOf = (bytes: Uint8Array, form: Record<string, string>) => {
+    try {
+      prepareImport(bytes, ImportFormSchema.parse({ file: new File([], 'f'), table: 't', ...form }))
+    } catch (err) {
+      return err instanceof ImportValidationError ? { reason: err.reason, params: err.params } : err
+    }
+    return null
+  }
+
+  it('says why the rows of a spreadsheet or XML file cannot be read', async () => {
+    const row =
+      '<table:table-row table:number-rows-repeated="4000000000"><table:table-cell office:value-type="float" office:value="1"/></table:table-row>'
+    const bomb = await zip([{ name: 'content.xml', data: `<x><table:table table:name="S">${row}</table:table></x>` }])
+    expect(reasonOf(bomb, { format: 'ods' })).toEqual({ reason: 'ROWS_TOO_MANY_CELLS', params: { max: '20000000' } })
+    expect(reasonOf(new TextEncoder().encode('no zip'), { format: 'ods' })).toMatchObject({ reason: 'ROWS_PARSE' })
+    expect(reasonOf(new TextEncoder().encode('<x/>'), { format: 'xml' })).toMatchObject({ reason: 'ROWS_NO_SHEET' })
   })
 })

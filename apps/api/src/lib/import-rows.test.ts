@@ -54,23 +54,6 @@ describe('ODS', () => {
   it('is refused when it is not a spreadsheet', () => {
     expect(() => readOds(new TextEncoder().encode('not a zip'))).toThrow(RowsParseError)
   })
-
-  it('does not grow with a repeat count that claims a million rows', () => {
-    // A row repeated a huge number of times is capped; a sheet of empty padding is skipped altogether.
-    const content =
-      '<office:document-content xmlns:office="o" xmlns:table="t" xmlns:text="x"><table:table table:name="T">' +
-      '<table:table-row table:number-rows-repeated="4000000000"><table:table-cell office:value-type="string"><text:p>x</text:p></table:table-cell></table:table-row>' +
-      '<table:table-row table:number-rows-repeated="1048576"><table:table-cell table:number-columns-repeated="1024"/></table:table-row>' +
-      '</table:table></office:document-content>'
-    return import('./zip.ts').then(async ({ zipStream }) => {
-      const archive = new Uint8Array(
-        Buffer.concat(await Array.fromAsync(zipStream([{ name: 'content.xml', data: content }])))
-      )
-      const rows = readOds(archive)[0]?.rows ?? []
-      expect(rows.length).toBeLessThanOrEqual(100_000)
-      expect(rows[0]?.cells).toEqual(['x'])
-    })
-  })
 })
 
 describe('XML', () => {
