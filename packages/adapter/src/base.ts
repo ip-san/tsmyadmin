@@ -491,13 +491,13 @@ export abstract class BaseAdapter implements DatabaseAdapter {
     ns: Namespace,
     table: string,
     columns: string[],
-    rows: Iterable<InputCell[]>,
+    rows: Iterable<InputCell[]> | AsyncIterable<InputCell[]>,
     options: InsertRowsOptions = {}
   ): Promise<{ affectedRows: number; warnings?: string[] }> {
     if (columns.length === 0) throw new AdapterError('QUERY_FAILED', 'insertRows requires at least one column')
     const statement = insertRowsSql(this.dialect, ns, table, columns, options)
-    const it = rows[Symbol.iterator]()
-    const first = it.next()
+    const it = Symbol.asyncIterator in rows ? rows[Symbol.asyncIterator]() : rows[Symbol.iterator]()
+    const first = await it.next()
     if (first.done) return { affectedRows: 0 }
     // One transaction for the whole batch (all or nothing); rows are consumed as they come, a chunk at a time.
     return this.withTransaction(ns, (conn) =>

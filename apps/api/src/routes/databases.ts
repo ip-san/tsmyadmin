@@ -427,7 +427,7 @@ export function databaseRoutes(cfg: SessionConfig, logger?: Logger) {
           const adapter = c.get('session').adapter
           let prepared: PreparedImport
           try {
-            prepared = prepareImport(new Uint8Array(await file.arrayBuffer()), form)
+            prepared = await prepareImport(new Uint8Array(await file.arrayBuffer()), form)
           } catch (err) {
             if (err instanceof ImportValidationError) return c.json(validationError(err), 400)
             throw err

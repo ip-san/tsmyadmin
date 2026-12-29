@@ -3,7 +3,7 @@ import { ImportFormSchema, inferType, parseCsvRecords } from '@tsmyadmin/shared'
 import iconv from 'iconv-lite'
 import { describe, expect, it } from 'vitest'
 import { ImportValidationError } from './import.ts'
-import { columnNames, inferColumns } from './import-create.ts'
+import { ColumnInference, columnNames } from './import-create.ts'
 import { decodeText, prepareImport, unpack } from './import-run.ts'
 import { zipStream } from './zip.ts'
 
@@ -118,7 +118,9 @@ describe('inferring columns', () => {
   it('names columns from the header, filling blanks and repeats', () => {
     expect(columnNames(['id', '', 'id', 'ID'], 4, 'mysql')).toEqual(['id', 'col2', 'id_2', 'ID_3'])
     expect(columnNames(null, 2, 'mysql')).toEqual(['col1', 'col2'])
-    const specs = inferColumns(['a', 'b'], rows(['1', '2'], ['x', 'y']), 'mysql')
+    const inference = new ColumnInference()
+    for (const r of rows(['1', '2'], ['x', 'y'])) inference.add(r)
+    const specs = inference.columns(['a', 'b'], 'mysql')
     expect(specs.map((c) => [c.name, c.dataType, c.nullable])).toEqual([
       ['a', 'INT', true],
       ['b', 'VARCHAR(255)', true],
@@ -141,9 +143,9 @@ describe('column names for a new table', () => {
 })
 
 describe('prepareImport', () => {
-  const reasonOf = (bytes: Uint8Array, form: Record<string, string>) => {
+  const reasonOf = async (bytes: Uint8Array, form: Record<string, string>) => {
     try {
-      prepareImport(bytes, ImportFormSchema.parse({ file: new File([], 'f'), table: 't', ...form }))
+      await prepareImport(bytes, ImportFormSchema.parse({ file: new File([], 'f'), table: 't', ...form }))
     } catch (err) {
       return err instanceof ImportValidationError ? { reason: err.reason, params: err.params } : err
     }
@@ -154,8 +156,15 @@ describe('prepareImport', () => {
     const row =
       '<table:table-row table:number-rows-repeated="4000000000"><table:table-cell office:value-type="float" office:value="1"/></table:table-row>'
     const bomb = await zip([{ name: 'content.xml', data: `<x><table:table table:name="S">${row}</table:table></x>` }])
-    expect(reasonOf(bomb, { format: 'ods' })).toEqual({ reason: 'ROWS_TOO_MANY_CELLS', params: { max: '20000000' } })
-    expect(reasonOf(new TextEncoder().encode('no zip'), { format: 'ods' })).toMatchObject({ reason: 'ROWS_PARSE' })
-    expect(reasonOf(new TextEncoder().encode('<x/>'), { format: 'xml' })).toMatchObject({ reason: 'ROWS_NO_SHEET' })
+    expect(await reasonOf(bomb, { format: 'ods' })).toEqual({
+      reason: 'ROWS_TOO_MANY_CELLS',
+      params: { max: '20000000' },
+    })
+    expect(await reasonOf(new TextEncoder().encode('no zip'), { format: 'ods' })).toMatchObject({
+      reason: 'ROWS_PARSE',
+    })
+    expect(await reasonOf(new TextEncoder().encode('<x/>'), { format: 'xml' })).toMatchObject({
+      reason: 'ROWS_NO_SHEET',
+    })
   })
 })

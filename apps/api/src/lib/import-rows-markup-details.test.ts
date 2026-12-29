@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { MAX_CELLS, readWikiTables, readXmlTables } from './import-rows.ts'
+import { readWikiTables, readXmlTables } from '../test/file-tables.ts'
+import { MAX_CELLS } from './import-rows.ts'
 
 /** Rows read from an XML export or MediaWiki markup: each value and each limit. */
 

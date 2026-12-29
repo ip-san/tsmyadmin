@@ -13,10 +13,12 @@ import type { Context, MiddlewareHandler } from 'hono'
 import iconv from 'iconv-lite'
 import { type ConcurrencyLimit, limitConcurrency } from './concurrency.ts'
 import { apiError, toApiError } from './errors.ts'
-import { csvSource, decodeUpload, ImportValidationError, importRows, importSql, type RowsSource } from './import.ts'
-import { pickSheet, type ReadOptions, RowsParseError, readOds, readWikiTables, readXmlTables } from './import-rows.ts'
+import { decodeUpload, ImportValidationError, importSql } from './import.ts'
+import { csvSource, importRows, type RowsSource } from './import-load.ts'
+import { odsTables, pickSheet, type ReadOptions, RowsParseError, wikiTables, xmlTables } from './import-rows.ts'
 import type { Logger } from './logging.ts'
 import { ndjsonResponse } from './ndjson.ts'
+import { paced, pacedResult } from './pace.ts'
 import { MAX_UNPACKED, readZip, UnpackLimitError } from './zip.ts'
 
 /**
@@ -142,19 +144,19 @@ const ROWS_REASONS = {
 } as const satisfies Record<RowsParseError['kind'], ImportReason>
 
 /** The rows of a spreadsheet, XML or wiki file. */
-function rowsSource(format: 'ods' | 'xml' | 'mediawiki', bytes: Uint8Array, form: ImportForm): RowsSource {
+async function rowsSource(
+  format: 'ods' | 'xml' | 'mediawiki',
+  bytes: Uint8Array,
+  form: ImportForm
+): Promise<RowsSource> {
   try {
-    if (format === 'ods') {
-      const sheet = pickSheet(readOds(bytes, readOptions(form)), form.sheet)
-      return { header: null, format, records: () => sheet.rows }
-    }
-    const text = decodeText(bytes, form.charset)
-    if (format === 'xml') {
-      const t = pickSheet(readXmlTables(text, readOptions(form)), form.sheet)
-      return { header: t.header, format, records: () => t.rows }
-    }
-    const t = pickSheet(readWikiTables(text, readOptions(form)), form.sheet)
-    return { header: t.header, format, records: () => t.rows }
+    const options = readOptions(form)
+    const tables =
+      format === 'ods'
+        ? odsTables(bytes, options)
+        : (format === 'xml' ? xmlTables : wikiTables)(decodeText(bytes, form.charset), options)
+    const { header, records } = pickSheet(await pacedResult(tables), form.sheet)
+    return { header, format, records: () => paced(records()) }
   } catch (err) {
     if (err instanceof UnpackLimitError) {
       const mb = Math.floor(MAX_UNPACKED / 1024 / 1024)
@@ -177,7 +179,7 @@ export interface PreparedImport {
 }
 
 /** The upload made ready to run (decompressed and decoded), or the user-fixable reason it cannot be. */
-export function prepareImport(bytes: Uint8Array, form: ImportForm): PreparedImport {
+export async function prepareImport(bytes: Uint8Array, form: ImportForm): Promise<PreparedImport> {
   const data = unpack(bytes, form.format)
   if (form.format === 'sql') {
     const text = decodeText(data, form.charset)
@@ -195,7 +197,7 @@ export function prepareImport(bytes: Uint8Array, form: ImportForm): PreparedImpo
     }
   }
   const source =
-    form.format === 'csv' ? csvSource(decodeText(data, form.charset), form) : rowsSource(form.format, data, form)
+    form.format === 'csv' ? csvSource(decodeText(data, form.charset), form) : await rowsSource(form.format, data, form)
   return { run: (adapter, ns) => importRows(adapter, ns, form, source) }
 }
 

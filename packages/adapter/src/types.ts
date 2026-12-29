@@ -331,14 +331,14 @@ export interface DatabaseAdapter {
   /** The INSERT that insertRow would run (values apart, as they are bound), without running it. */
   insertPreview(ns: Namespace, table: string, values: RowValues, options?: { ignore?: boolean }): InsertPreview
   /**
-   * Bulk insert (imports): parameterised multi-row INSERTs in one transaction (all or nothing); `rows` may be lazy so a large file is never held twice.
+   * Bulk insert (imports): parameterised multi-row INSERTs in one transaction (all or nothing); `rows` may be lazy, so a large file is not held as rows.
    * A failure names the 0-based row(s) of `rows` it came from (`AdapterError.rows`).
    */
   insertRows(
     ns: Namespace,
     table: string,
     columns: string[],
-    rows: Iterable<InputCell[]>,
+    rows: Iterable<InputCell[]> | AsyncIterable<InputCell[]>,
     options?: InsertRowsOptions
   ): Promise<{ affectedRows: number; warnings?: string[] }>
   updateRow(ns: Namespace, table: string, key: RowKey, values: RowValues): Promise<{ affectedRows: number }>

@@ -5,7 +5,8 @@ import { MAX_UNPACKED, readZip, UnpackLimitError } from './zip.ts'
  * Rows read from a file that is not CSV: an OpenDocument spreadsheet, an XML export (this tool's or phpMyAdmin's),
  * or a MediaWiki table. Each comes out as the same thing — an optional header, then rows of text (or NULL) — so the
  * importer treats them all alike. XML is read by a tokenizer that never expands an entity it was not given, so a
- * hostile file cannot pull in another file or grow without bound.
+ * hostile file cannot pull in another file or grow without bound. No reader holds the rows: a first pass finds the tables,
+ * and each use of a table's rows reads the file again.
  */
 
 /** A value of a cell: text, NULL, or bytes as base64 (an XML export carries binary that way). */
@@ -120,11 +121,6 @@ function addCells(row: RowCell[], value: RowCell, times: number): void {
   while (row.length < end) row.push(value)
 }
 
-/** Fills a row with NULL up to `width` cells. */
-function padRow(row: RowCell[], width: number): void {
-  while (row.length < width) row.push(null)
-}
-
 /** How a file's rows are read where a format leaves a choice. */
 export interface ReadOptions {
   /** A blank row is not a row of the file (default). Off: it is one with no values. */
@@ -183,118 +179,173 @@ function odsCell(attrs: Record<string, string>, shown: NonNullable<ReadOptions['
   }
 }
 
-/** The sheets of an OpenDocument spreadsheet, each as rows of text (a value's own text, dates and numbers included). */
-export function readOds(bytes: Uint8Array, options: ReadOptions = {}): { name: string; rows: SourceRow[] }[] {
-  const skipBlank = options.skipBlank !== false
-  const shown = options.odsText ?? {}
-  const content = odsContent(bytes)
-  const sheets: { name: string; rows: SourceRow[] }[] = []
-  let sheet: { name: string; rows: SourceRow[] } | null = null
-  let rowNumber = 0
-  let row: RowCell[] | null = null
-  let rowRepeat = 1
-  let gap = 0
-  let cell: OdsCell | null = null
-  let paragraphs: string[] = []
-  let inParagraph = false
-  let current = ''
+/** How often a reader that has no row to hand over says so (see `paced`), in events or lines of the file. */
+const STEP = 1000
+
+/**
+ * A table of a file. Its rows are not held: `records` reads the file again from the start, as often as it is called
+ * (`null` where it has no row to hand over yet, see `paced`).
+ */
+export interface FileTable {
+  name: string
+  header: string[] | null
+  records: () => Iterable<SourceRow | null>
+}
+
+/** A row and which table of the file (by its position) it is of. */
+interface TableRow {
+  table: number
+  row: SourceRow
+}
+
+function* rowsOf(rows: Iterable<TableRow | null>, table: number): Generator<SourceRow | null> {
+  for (const r of rows) yield r?.table === table ? r.row : null
+}
+
+/** Reads the cells of an OpenDocument spreadsheet, handing over each row as it ends. */
+class OdsReader {
+  readonly sheets: string[] = []
+  private readonly skipBlank: boolean
+  private readonly shown: NonNullable<ReadOptions['odsText']>
+  private readonly spend: ReturnType<typeof cellBudget>
+  /** How many rows of the sheet are behind the reader, and the last one it handed over. */
+  private rowNumber = 0
+  private lastLine = 0
+  private row: RowCell[] | null = null
+  private rowRepeat = 1
+  /** Empty cells since the row's last value. */
+  private gap = 0
+  private cell: OdsCell | null = null
+  private paragraphs: string[] = []
+  /** The text of the paragraph being read; null outside one. */
+  private paragraph: string | null = null
   // What the file writes as a count (runs of spaces, copies of a row or cell): its unpacked size says nothing of it.
-  let spaces = 0
-  let copied = 0
-  const spend = cellBudget(options.maxCells)
-  const finishRow = () => {
-    if (!sheet || !row) return
-    const cells = row
-    row = null
+  private spaces = 0
+  private copied = 0
+
+  constructor(options: ReadOptions) {
+    this.skipBlank = options.skipBlank !== false
+    this.shown = options.odsText ?? {}
+    this.spend = cellBudget(options.maxCells)
+  }
+
+  *read(content: string): Generator<TableRow | null> {
+    let events = 0
+    for (const e of xmlEvents(content)) {
+      if (++events % STEP === 0) yield null
+      if (e.type === 'start') this.open(e.name, e.attrs)
+      else if (e.type === 'text') this.addText(e.text)
+      else if (e.name === 'table:table-row') yield* this.finishRow()
+      else this.close(e.name)
+    }
+  }
+
+  private open(name: string, attrs: Record<string, string>): void {
+    switch (name) {
+      case 'table:table':
+        this.sheets.push(attrs['table:name'] ?? `Sheet${this.sheets.length + 1}`)
+        this.rowNumber = 0
+        this.lastLine = 0
+        break
+      case 'table:table-row':
+        this.row = []
+        this.gap = 0
+        this.rowRepeat = Math.max(Number(attrs['table:number-rows-repeated'] ?? 1) || 1, 1)
+        break
+      case 'table:table-cell':
+      case 'table:covered-table-cell':
+        this.cell = odsCell(attrs, this.shown)
+        this.paragraphs = []
+        break
+      case 'text:p':
+      case 'text:h':
+        this.paragraph = ''
+        break
+      case 'text:s':
+        this.addSpaces(Number(attrs['text:c'] ?? 1) || 1)
+        break
+      case 'text:tab':
+        this.addText('\t')
+        break
+      case 'text:line-break':
+        this.addText('\n')
+        break
+    }
+  }
+
+  private close(name: string): void {
+    switch (name) {
+      case 'text:p':
+      case 'text:h':
+        if (this.paragraph !== null) this.paragraphs.push(this.paragraph)
+        this.paragraph = null
+        break
+      case 'table:table-cell':
+      case 'table:covered-table-cell':
+        this.finishCell()
+        break
+    }
+  }
+
+  private addText(text: string): void {
+    if (this.paragraph !== null) this.paragraph += text
+  }
+
+  private addSpaces(count: number): void {
+    const blanks = ' '.repeat(Math.min(Math.max(count, 1), 1000))
+    this.spaces += blanks.length
+    if (this.spaces > MAX_UNPACKED) throw new UnpackLimitError('The runs of spaces unpack past the limit')
+    this.addText(blanks)
+  }
+
+  private finishCell(): void {
+    const { cell, row } = this
+    this.cell = null
+    if (!cell || !row) return
+    // A string cell's value is its paragraphs; an empty one is NULL, as an unfilled cell is.
+    const text = cell.typed ? this.paragraphs.join('\n') : cell.value
+    // Empty cells are only counted: a gap in the middle is columns, made with the value that follows it, and the
+    // padding at the end of a row is not.
+    if (text === null || text === '') this.gap += cell.repeat
+    else if (row.length + this.gap < MAX_CELLS_PER_ROW) {
+      addCells(row, null, this.gap)
+      addCells(row, text, cell.repeat)
+      this.gap = 0
+    }
+  }
+
+  private *finishRow(): Generator<TableRow> {
+    const { row: cells, rowNumber, rowRepeat } = this
+    const table = this.sheets.length - 1
+    if (table < 0 || !cells) return
+    this.row = null
+    this.rowNumber += rowRepeat
     // Empty rows are only counted (a sheet is padded to a million): where they are kept, the next row that holds a
-    // value adds those before it, so the padding after the last one is never made.
-    if (cells.length > 0) {
-      const { rows } = sheet
-      if (!skipBlank) {
-        const from = rows.at(-1)?.line ?? 0
-        spend(rowNumber - from, 0)
-        for (let line = from + 1; line <= rowNumber; line++) rows.push({ line, cells: [] })
-      }
-      spend(rowRepeat, cells.length)
-      // The copies share the text here; the statements that insert them do not.
-      copied += rowRepeat * cells.reduce<number>((n, v) => n + (typeof v === 'string' ? v.length : 0), 0)
-      if (copied > MAX_UNPACKED) throw new UnpackLimitError('The copies of a row unpack past the limit')
-      for (let r = 1; r <= rowRepeat; r++) rows.push({ line: rowNumber + r, cells })
+    // value hands over those before it, so the padding after the last one is never made.
+    if (cells.length === 0) return
+    if (!this.skipBlank) {
+      this.spend(rowNumber - this.lastLine, 0)
+      for (let line = this.lastLine + 1; line <= rowNumber; line++) yield { table, row: { line, cells: [] } }
     }
-    rowNumber += rowRepeat
+    this.spend(rowRepeat, cells.length)
+    // The copies share the text here; the statements that insert them do not.
+    this.copied += rowRepeat * cells.reduce<number>((n, v) => n + (typeof v === 'string' ? v.length : 0), 0)
+    if (this.copied > MAX_UNPACKED) throw new UnpackLimitError('The copies of a row unpack past the limit')
+    for (let r = 1; r <= rowRepeat; r++) yield { table, row: { line: rowNumber + r, cells } }
+    this.lastLine = rowNumber + rowRepeat
   }
-  for (const e of xmlEvents(content)) {
-    if (e.type === 'start') {
-      switch (e.name) {
-        case 'table:table':
-          sheet = { name: e.attrs['table:name'] ?? `Sheet${sheets.length + 1}`, rows: [] }
-          sheets.push(sheet)
-          rowNumber = 0
-          break
-        case 'table:table-row':
-          row = []
-          gap = 0
-          rowRepeat = Math.max(Number(e.attrs['table:number-rows-repeated'] ?? 1) || 1, 1)
-          break
-        case 'table:table-cell':
-        case 'table:covered-table-cell':
-          cell = odsCell(e.attrs, shown)
-          paragraphs = []
-          break
-        case 'text:p':
-        case 'text:h':
-          inParagraph = true
-          current = ''
-          break
-        case 'text:s':
-          if (inParagraph) {
-            const blanks = ' '.repeat(Math.min(Math.max(Number(e.attrs['text:c'] ?? 1) || 1, 1), 1000))
-            spaces += blanks.length
-            if (spaces > MAX_UNPACKED) throw new UnpackLimitError('The runs of spaces unpack past the limit')
-            current += blanks
-          }
-          break
-        case 'text:tab':
-          if (inParagraph) current += '\t'
-          break
-        case 'text:line-break':
-          if (inParagraph) current += '\n'
-          break
-      }
-    } else if (e.type === 'text') {
-      if (inParagraph) current += e.text
-    } else {
-      switch (e.name) {
-        case 'text:p':
-        case 'text:h':
-          if (inParagraph) paragraphs.push(current)
-          inParagraph = false
-          break
-        case 'table:table-cell':
-        case 'table:covered-table-cell': {
-          if (cell && row) {
-            // A string cell's value is its paragraphs; an empty one is NULL, as an unfilled cell is.
-            const text = cell.typed ? paragraphs.join('\n') : cell.value
-            const value: RowCell = text === '' ? null : text
-            // Empty cells are only counted: a gap in the middle is columns, made with the value that follows it, and
-            // the padding at the end of a row is not.
-            if (value === null) gap += cell.repeat
-            else if (row.length + gap < MAX_CELLS_PER_ROW) {
-              addCells(row, null, gap)
-              addCells(row, value, cell.repeat)
-              gap = 0
-            }
-          }
-          cell = null
-          break
-        }
-        case 'table:table-row':
-          finishRow()
-          break
-      }
-    }
-  }
-  return sheets
+}
+
+/** The sheets of an OpenDocument spreadsheet, each as rows of text (a value's own text, dates and numbers included). */
+export function* odsTables(bytes: Uint8Array, options: ReadOptions = {}): Generator<null, FileTable[]> {
+  const content = odsContent(bytes)
+  const survey = new OdsReader(options)
+  for (const _ of survey.read(content)) yield null
+  return survey.sheets.map((name, i) => ({
+    name,
+    header: null,
+    records: () => rowsOf(new OdsReader(options).read(content), i),
+  }))
 }
 
 /** Which of the named things is meant: by name, or by 1-based number, or the first. */
@@ -308,49 +359,36 @@ export function pickSheet<T extends { name: string }>(sheets: T[], wanted: strin
   return found
 }
 
-/**
- * Tables of an XML export. Both forms are read: this tool's (`<table name><row><column name>…`) and
- * phpMyAdmin's (`<table name><column name>…` — one `<table>` element per row). `null="true"` is NULL and
- * `encoding="base64"` carries bytes.
- */
-export function readXmlTables(
-  xml: string,
-  options: ReadOptions = {}
-): { name: string; header: string[]; rows: SourceRow[] }[] {
+interface XmlRow {
+  table: string
+  line: number
+  cells: Map<string, RowCell>
+}
+
+/** The rows of every table of an XML export, in the order of the file. */
+function* xmlRows(xml: string, options: ReadOptions): Generator<XmlRow | null> {
   const skipBlank = options.skipBlank !== false
-  /** By name: where each column is in a row, and the rows, each as long as its last column needs so far. */
-  const tables = new Map<string, { columns: Map<string, number>; rows: SourceRow[] }>()
-  const spend = cellBudget(options.maxCells)
+  /** The tables that had a row so far: one without a name is numbered after them. */
+  const seen = new Set<string>()
   let table = ''
   let direct: Map<string, RowCell> | null = null
   let rowCells: Map<string, RowCell> | null = null
   let column: { name: string; isNull: boolean; base64: boolean; text: string } | null = null
-  let count = 0
+  let line = 0
   // This tool's export may hold a table's structure (its columns as `<column>` elements): not rows.
   let inStructure = false
-  const emit = (cells: Map<string, RowCell>) => {
-    if (cells.size === 0 && skipBlank) return
-    const t = tables.get(table) ?? { columns: new Map<string, number>(), rows: [] }
-    tables.set(table, t)
-    const row: RowCell[] = []
-    for (const [name, value] of cells) {
-      const at = t.columns.get(name) ?? t.columns.size
-      t.columns.set(name, at)
-      padRow(row, at)
-      row[at] = value
-    }
-    // As the rows are read, not once they are all held.
-    spend(1, row.length)
-    count++
-    t.rows.push({ line: count, cells: row })
-  }
+  let events = 0
   for (const e of xmlEvents(xml)) {
-    if (e.type === 'start') {
+    if (++events % STEP === 0) yield null
+    let ended: Map<string, RowCell> | null = null
+    if (e.type === 'text') {
+      if (column) column.text += e.text
+    } else if (e.name === 'structure') inStructure = e.type === 'start'
+    else if (e.type === 'start') {
       if (e.name === 'table') {
-        table = e.attrs.name ?? `table${tables.size + 1}`
+        table = e.attrs.name ?? `table${seen.size + 1}`
         direct = new Map()
-      } else if (e.name === 'structure') inStructure = true
-      else if (e.name === 'row') rowCells = new Map()
+      } else if (e.name === 'row') rowCells = new Map()
       else if (e.name === 'column' && e.attrs.name !== undefined && !inStructure)
         column = {
           name: e.attrs.name,
@@ -358,28 +396,53 @@ export function readXmlTables(
           base64: e.attrs.encoding === 'base64',
           text: '',
         }
-    } else if (e.type === 'text') {
-      if (column) column.text += e.text
-    } else if (e.name === 'structure') inStructure = false
-    else if (e.name === 'column' && column) {
+    } else if (e.name === 'column' && column) {
       const target = rowCells ?? direct
       target?.set(column.name, column.isNull ? null : column.base64 ? { base64: column.text.trim() } : column.text)
       column = null
-    } else if (e.name === 'row' && rowCells) {
-      emit(rowCells)
+    } else if (e.name === 'row') {
+      ended = rowCells
       rowCells = null
     } else if (e.name === 'table') {
       // A `<table>` that holds `<row>` elements has no columns of its own: only phpMyAdmin's form does.
-      if (direct && direct.size > 0) emit(direct)
+      if (direct && direct.size > 0) ended = direct
       direct = null
     }
+    if (ended && (ended.size > 0 || !skipBlank)) {
+      seen.add(table)
+      yield { table, line: ++line, cells: ended }
+    }
   }
-  // A row that lacks a column the table has elsewhere is NULL there: the header is complete only at the end.
-  const spendWhole = cellBudget(options.maxCells)
-  for (const t of tables.values()) spendWhole(t.rows.length, t.columns.size)
-  return [...tables].map(([name, { columns, rows }]) => {
-    for (const row of rows) padRow(row.cells, columns.size)
-    return { name, header: [...columns.keys()], rows }
+}
+
+/**
+ * Tables of an XML export. Both forms are read: this tool's (`<table name><row><column name>…`) and
+ * phpMyAdmin's (`<table name><column name>…` — one `<table>` element per row). `null="true"` is NULL and
+ * `encoding="base64"` carries bytes.
+ */
+export function* xmlTables(xml: string, options: ReadOptions = {}): Generator<null, FileTable[]> {
+  const tables = new Map<string, { columns: Set<string>; rows: number }>()
+  for (const r of xmlRows(xml, options)) {
+    yield null
+    if (!r) continue
+    const t = tables.get(r.table) ?? { columns: new Set<string>(), rows: 0 }
+    tables.set(r.table, t)
+    for (const name of r.cells.keys()) t.columns.add(name)
+    t.rows++
+  }
+  // A row that lacks a column the table has elsewhere is NULL there: every row is as wide as its table.
+  const spend = cellBudget(options.maxCells)
+  for (const t of tables.values()) spend(t.rows, t.columns.size)
+  return [...tables].map(([name, { columns }]) => {
+    const header = [...columns]
+    return {
+      name,
+      header,
+      *records() {
+        for (const r of xmlRows(xml, options))
+          yield r?.table === name ? { line: r.line, cells: header.map((h) => r.cells.get(h) ?? null) } : null
+      },
+    }
   })
 }
 
@@ -396,60 +459,78 @@ function wikiCell(part: string): string {
   return bar > 0 && WIKI_ATTRIBUTES.test(part.slice(0, bar)) ? part.slice(bar + 1) : part
 }
 
-/** The tables of MediaWiki markup: `{|` … `|}`, rows by `|-`, header cells `!`, cells `|` (or `||` on one line). */
-export function readWikiTables(
+function* linesOf(text: string): Generator<string> {
+  let from = 0
+  for (const m of text.matchAll(/\r\n|\r|\n/g)) {
+    yield text.slice(from, m.index)
+    from = m.index + m[0].length
+  }
+  yield text.slice(from)
+}
+
+/**
+ * The rows of every table of MediaWiki markup, in the order of the file. `tables` takes the tables as they open; their
+ * names and headers are complete only at the end.
+ */
+function* wikiRows(
   text: string,
-  options: ReadOptions = {}
-): { name: string; header: string[] | null; rows: SourceRow[] }[] {
+  options: ReadOptions,
+  tables: { name: string; header: string[] | null }[]
+): Generator<TableRow | null> {
   const skipBlank = options.skipBlank !== false
-  const tables: { name: string; header: string[] | null; rows: SourceRow[] }[] = []
-  let table: { name: string; header: string[] | null; rows: SourceRow[] } | null = null
+  let table: { name: string; header: string[] | null } | null = null
   let row: RowCell[] | null = null
   let headerRow: string[] | null = null
   let rowLine = 0
-  const finish = () => {
-    if (!table) return
-    if (headerRow && !table.header) table.header = headerRow
-    else if (row && (row.length > 0 || !skipBlank)) table.rows.push({ line: rowLine, cells: row })
+  /** Ends the row being read: the row, where it is one of the table's. */
+  const finish = (): TableRow | null => {
+    const cells = row
+    const names = headerRow
     row = null
     headerRow = null
+    if (names && table && !table.header) table.header = names
+    else if (table && cells && (cells.length > 0 || !skipBlank))
+      return { table: tables.length - 1, row: { line: rowLine, cells } }
+    return null
   }
-  const lines = text.split(/\r\n|\r|\n/)
-  for (const [i, raw] of lines.entries()) {
+  let number = 0
+  for (const raw of linesOf(text)) {
+    if (++number % STEP === 0) yield null
     const line = raw.trimEnd()
     if (line.startsWith('{|')) {
-      table = { name: `table${tables.length + 1}`, header: null, rows: [] }
+      table = { name: `table${tables.length + 1}`, header: null }
       tables.push(table)
       row = null
       headerRow = null
     } else if (!table) continue
     else if (line.startsWith('|}')) {
-      finish()
+      yield finish()
       table = null
     } else if (line.startsWith('|+')) table.name = String(wikiText(line.slice(2)) ?? table.name)
     else if (line.startsWith('|-')) {
-      finish()
+      yield finish()
       row = []
-      rowLine = i + 1
+      rowLine = number
     } else if (line.startsWith('!')) {
-      headerRow = [
-        ...(headerRow ?? []),
-        ...line
-          .slice(1)
-          .split('!!')
-          .map((p) => String(wikiText(wikiCell(p)) ?? '')),
-      ]
+      const names = line.slice(1).split('!!')
+      headerRow = [...(headerRow ?? []), ...names.map((p) => String(wikiText(wikiCell(p)) ?? ''))]
       row ??= []
-      rowLine ||= i + 1
+      rowLine ||= number
     } else if (line.startsWith('|')) {
       row ??= []
-      if (rowLine === 0 || row.length === 0) rowLine = i + 1
+      if (rowLine === 0 || row.length === 0) rowLine = number
       for (const p of line.slice(1).split('||')) row.push(wikiText(wikiCell(p)))
     } else if (row && row.length > 0 && line !== '') {
       // A cell's text goes on over several lines.
-      const last = row.at(-1)
+      const last: RowCell | undefined = row.at(-1)
       row[row.length - 1] = typeof last === 'string' ? `${last}\n${wikiText(line) as string}` : wikiText(line)
     }
   }
-  return tables
+}
+
+/** The tables of MediaWiki markup: `{|` … `|}`, rows by `|-`, header cells `!`, cells `|` (or `||` on one line). */
+export function* wikiTables(text: string, options: ReadOptions = {}): Generator<null, FileTable[]> {
+  const tables: { name: string; header: string[] | null }[] = []
+  for (const _ of wikiRows(text, options, tables)) yield null
+  return tables.map((t, i) => ({ ...t, records: () => rowsOf(wikiRows(text, options, []), i) }))
 }

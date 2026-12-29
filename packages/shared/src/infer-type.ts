@@ -21,6 +21,10 @@ const INT64 = 9_223_372_036_854_775_807n
 const MAX_PRECISION = 38
 /** MySQL's largest DECIMAL scale. */
 const MAX_SCALE = 30
+const VARCHAR_LENGTH = 255
+const MYSQL_TEXT_BYTES = 65_535
+const MYSQL_MEDIUMTEXT_BYTES = 16_777_215
+const ENCODER = new TextEncoder()
 
 /** A real calendar date in the range both servers keep (MySQL DATETIME: years 1000 to 9999). */
 function calendarDate(year: string, month: string, day: string): boolean {
@@ -46,108 +50,101 @@ function dateTimeFraction(text: string): number {
 
 export type InferredType = 'int' | 'bigint' | 'decimal' | 'date' | 'datetime' | 'varchar' | 'text'
 
-interface Seen {
-  values: number
-  ints: boolean
-  decimals: boolean
-  dates: boolean
-  datetimes: boolean
-  int32: boolean
-  int64: boolean
-  maxInt: number
-  maxScale: number
-  maxLength: number
-  maxBytes: number
-  maxFraction: number
-}
+/** The narrowest type every value of a column fits, found by looking at each value once. */
+export class TypeInference {
+  private values = 0
+  private ints = true
+  private decimals = true
+  private dates = true
+  private datetimes = true
+  private int32 = true
+  private int64 = true
+  private maxInt = 0
+  private maxScale = 0
+  private maxLength = 0
+  private maxBytes = 0
+  private maxFraction = 0
 
-function scan(rows: readonly (readonly RowCell[])[], column: number): Seen {
-  const seen: Seen = {
-    values: 0,
-    ints: true,
-    decimals: true,
-    dates: true,
-    datetimes: true,
-    int32: true,
-    int64: true,
-    maxInt: 0,
-    maxScale: 0,
-    maxLength: 0,
-    maxBytes: 0,
-    maxFraction: 0,
-  }
-  for (const row of rows) {
-    const cell = row[column]
-    if (cell === null || cell === undefined || typeof cell !== 'string') {
-      if (cell !== null && cell !== undefined) {
-        // Bytes: only a text column can hold them.
-        seen.ints = seen.decimals = seen.dates = seen.datetimes = false
-        seen.values++
-        seen.maxLength = Math.max(seen.maxLength, cell.base64.length)
-        seen.maxBytes = Math.max(seen.maxBytes, cell.base64.length)
-      }
-      continue
+  add(cell: RowCell | undefined): void {
+    if (cell === null || cell === undefined) return
+    this.values++
+    if (typeof cell !== 'string') {
+      // Bytes: only a text column can hold them.
+      this.ints = this.decimals = this.dates = this.datetimes = false
+      this.maxLength = Math.max(this.maxLength, cell.base64.length)
+      this.maxBytes = Math.max(this.maxBytes, cell.base64.length)
+      return
     }
-    seen.values++
-    seen.maxLength = Math.max(seen.maxLength, [...cell].length)
-    seen.maxBytes = Math.max(seen.maxBytes, new TextEncoder().encode(cell).length)
-    const isInt = INT.test(cell)
-    const isDecimal = DECIMAL.test(cell)
-    if (!isInt) seen.ints = false
-    if (!isInt && !isDecimal) seen.decimals = false
-    if (!isDate(cell)) seen.dates = false
-    const fraction = dateTimeFraction(cell)
-    if (fraction < 0) seen.datetimes = false
-    else seen.maxFraction = Math.max(seen.maxFraction, fraction)
+    this.addSize(cell)
+    this.addNumber(cell)
+    if (this.dates && !isDate(cell)) this.dates = false
+    if (this.datetimes) {
+      const fraction = dateTimeFraction(cell)
+      if (fraction < 0) this.datetimes = false
+      else this.maxFraction = Math.max(this.maxFraction, fraction)
+    }
+  }
+
+  private addSize(text: string): void {
+    // Counted in characters and bytes only where that could matter: no text has more characters than code units, nor
+    // more than three bytes for each.
+    this.maxLength = Math.max(this.maxLength, text.length <= VARCHAR_LENGTH ? text.length : [...text].length)
+    if (text.length * 3 > MYSQL_TEXT_BYTES) this.maxBytes = Math.max(this.maxBytes, ENCODER.encode(text).length)
+  }
+
+  private addNumber(text: string): void {
+    // A value that is no number settles it: neither type can come back.
+    if (!this.decimals) return
+    const isInt = INT.test(text)
+    if (!isInt) this.ints = false
+    if (!isInt && !DECIMAL.test(text)) {
+      this.decimals = false
+      return
+    }
     if (isInt) {
-      const n = BigInt(cell)
-      if (n > INT32 || n < -INT32 - 1n) seen.int32 = false
-      if (n > INT64 || n < -INT64 - 1n) seen.int64 = false
+      const n = BigInt(text)
+      if (n > INT32 || n < -INT32 - 1n) this.int32 = false
+      if (n > INT64 || n < -INT64 - 1n) this.int64 = false
     }
-    if (isInt || isDecimal) {
-      const [whole = '', fraction = ''] = cell.replace('-', '').split('.')
-      seen.maxInt = Math.max(seen.maxInt, whole.length)
-      seen.maxScale = Math.max(seen.maxScale, fraction.length)
-    }
+    const [whole = '', fraction = ''] = text.replace('-', '').split('.')
+    this.maxInt = Math.max(this.maxInt, whole.length)
+    this.maxScale = Math.max(this.maxScale, fraction.length)
   }
-  return seen
+
+  /** The type and its SQL, for the dialect. */
+  type(dialect: Dialect): { type: InferredType; dataType: string } {
+    if (this.values === 0) return { type: 'varchar', dataType: 'VARCHAR(255)' }
+    if (this.ints && this.int32) return { type: 'int', dataType: 'INT' }
+    if (this.ints && this.int64) return { type: 'bigint', dataType: 'BIGINT' }
+    if (this.decimals && !this.ints) {
+      const precision = this.maxInt + this.maxScale
+      if (precision <= MAX_PRECISION && this.maxScale > 0 && this.maxScale <= MAX_SCALE)
+        return { type: 'decimal', dataType: `DECIMAL(${precision},${this.maxScale})` }
+    }
+    if (this.dates) return { type: 'date', dataType: 'DATE' }
+    if (this.datetimes) {
+      // MySQL's DATETIME rounds away fractional seconds unless it is told to keep them.
+      const mysqlType = this.maxFraction > 0 ? `DATETIME(${this.maxFraction})` : 'DATETIME'
+      return { type: 'datetime', dataType: dialect === 'mysql' ? mysqlType : 'TIMESTAMP' }
+    }
+    if (this.maxLength <= VARCHAR_LENGTH) return { type: 'varchar', dataType: 'VARCHAR(255)' }
+    return { type: 'text', dataType: dialect === 'mysql' ? this.mysqlText() : 'TEXT' }
+  }
+
+  /** MySQL sizes TEXT in bytes (a multi-byte character takes up to four). */
+  private mysqlText(): string {
+    if (this.maxBytes > MYSQL_MEDIUMTEXT_BYTES) return 'LONGTEXT'
+    return this.maxBytes > MYSQL_TEXT_BYTES ? 'MEDIUMTEXT' : 'TEXT'
+  }
 }
 
-/** The type of a column and its SQL, for the dialect. */
+/** The type of one column of rows that are at hand. */
 export function inferType(
   rows: readonly (readonly RowCell[])[],
   column: number,
   dialect: Dialect
 ): { type: InferredType; dataType: string } {
-  const s = scan(rows, column)
-  const text = () =>
-    s.maxLength <= 255
-      ? { type: 'varchar' as const, dataType: 'VARCHAR(255)' }
-      : {
-          type: 'text' as const,
-          // MySQL sizes TEXT in bytes (a multi-byte character takes up to four).
-          dataType:
-            dialect === 'mysql'
-              ? s.maxBytes > 16_777_215
-                ? 'LONGTEXT'
-                : s.maxBytes > 65_535
-                  ? 'MEDIUMTEXT'
-                  : 'TEXT'
-              : 'TEXT',
-        }
-  if (s.values === 0) return { type: 'varchar', dataType: 'VARCHAR(255)' }
-  if (s.ints && s.int32) return { type: 'int', dataType: 'INT' }
-  if (s.ints && s.int64) return { type: 'bigint', dataType: 'BIGINT' }
-  if (s.decimals && !s.ints) {
-    const precision = s.maxInt + s.maxScale
-    if (precision <= MAX_PRECISION && s.maxScale > 0 && s.maxScale <= MAX_SCALE)
-      return { type: 'decimal', dataType: `DECIMAL(${precision},${s.maxScale})` }
-  }
-  if (s.dates) return { type: 'date', dataType: 'DATE' }
-  if (s.datetimes) {
-    // MySQL's DATETIME rounds away fractional seconds unless it is told to keep them.
-    const mysqlType = s.maxFraction > 0 ? `DATETIME(${s.maxFraction})` : 'DATETIME'
-    return { type: 'datetime', dataType: dialect === 'mysql' ? mysqlType : 'TIMESTAMP' }
-  }
-  return text()
+  const inference = new TypeInference()
+  for (const row of rows) inference.add(row[column])
+  return inference.type(dialect)
 }
