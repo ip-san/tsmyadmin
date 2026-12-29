@@ -152,6 +152,15 @@ describe('prepareImport', () => {
     expect(stopImportEarly(adapter, QUERY_ID)).toBe(false)
   })
 
+  it('does not say it stopped an import of rows: nothing stops those', async () => {
+    const adapter = new FakeAdapter()
+    const csv = new TextEncoder().encode('id\n1\n')
+    const prepared = await prepareImport(adapter, csv, formOf({ format: 'csv', queryId: QUERY_ID }))
+    expect(prepared.early).toBeUndefined()
+    expect(stopImportEarly(adapter, QUERY_ID)).toBe(false)
+    prepared.forget()
+  })
+
   it('gives an import without an id one of its own', async () => {
     const prepared = await prepareImport(new FakeAdapter(), sql, formOf({ format: 'sql' }))
     expect(prepared.queryId).toMatch(/^[0-9a-f-]{36}$/)

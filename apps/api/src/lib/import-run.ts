@@ -172,8 +172,11 @@ async function rowsSource(
 export interface PreparedImport {
   /** The id the run can be cancelled by: the form's, or one made here. */
   queryId: string
-  /** Stops the import until its statements run: also while it is still being made ready. */
-  early: EarlyStop
+  /**
+   * Stops the import until its statements run: also while it is still being made ready. Only a SQL import has one:
+   * the rows of the other formats go in as one transaction that nothing stops, and saying "stopped" would be false.
+   */
+  early?: EarlyStop
   /** Called when the import is over: its id stops nothing any more. */
   forget: () => void
   run: (
@@ -198,7 +201,7 @@ export async function prepareImport(
   form: ImportForm
 ): Promise<PreparedImport> {
   const queryId = form.queryId ?? crypto.randomUUID()
-  const tracked = trackImport(adapter, queryId)
+  const tracked = form.format === 'sql' ? trackImport(adapter, queryId) : { forget: () => undefined }
   try {
     return { queryId, ...tracked, run: await prepareRun(bytes, form) }
   } catch (err) {
@@ -263,7 +266,7 @@ export function importResponse(
     }),
     onCancel: async () => {
       // Still being read: nothing is running yet, and nothing will.
-      if (early.stop()) return forget()
+      if (early?.stop()) return forget()
       await adapter.cancelQuery(queryId)
     },
   })
