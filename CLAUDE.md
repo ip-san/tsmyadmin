@@ -22,7 +22,7 @@ bun run db:up             # テスト DB 起動（初回は fixtures 投入）
 bun run db:reset          # ボリューム削除して再作成
 bun run dev               # api + web 同時起動
 bun run check             # 型 + lint + ユニット/API/Web テスト + type-coverage（日常ゲート）
-bun run check:static      # check + check:quality（knip・循環・重複・アーキテクチャ・SQL 安全・文書・コントラスト・ファイル長・方言の分岐 ほか。中身は package.json の check:quality）。pre-push で実行、DB 不要
+bun run check:static      # check + check:quality（knip・循環・重複・アーキテクチャ・SQL 安全・文書・コントラスト・ファイル長・関数の複雑さ・方言の分岐 ほか。中身は package.json の check:quality）。pre-push で実行、DB 不要
 bun run check:all         # check:static + 両 DB の統合テスト
 bun run test              # DB 不要のテスト
 bun run test:integration  # 両 DB の adapter conformance + API 統合（compose 必須）
@@ -37,7 +37,7 @@ bun run lighthouse        # Lighthouse CI（警告のみ、要 Chrome）
 ## 試験と基準線の扱い
 
 - **カバレッジの下限は 2 つ**（`bun run check:coverage`）: 文と分岐。ファイルごとに、基準線から 10 ポイントを超えて下がる、または新しいファイルが文 60%・分岐 50% を下回ると落ちる。カバレッジは「実行された」ことしか示さないので、試験が間違いに気づくかは `bun run mutation` で見る（点数は見て判断する。CI には入れない）
-- **基準線の数字（`coverage-baseline.json`・`dialect-leaks-baseline.json`・`file-size-baseline.json`・CLAUDE.md の件数）の競合は、手で直さず、再生成する**: `bun run docs:validate --fix`、`node scripts/check-coverage.mjs --update`、`node scripts/check-dialect-leaks.mjs --update-baseline`。基準線は一方向にだけ動く（カバレッジは上がるだけ、分岐とファイル長は下がるだけ）
+- **基準線の数字（`coverage-baseline.json`・`dialect-leaks-baseline.json`・`file-size-baseline.json`・`complexity-baseline.json`・CLAUDE.md の件数）の競合は、手で直さず、再生成する**: `bun run docs:validate --fix`、`node scripts/check-coverage.mjs --update`、`node scripts/check-dialect-leaks.mjs --update-baseline`、`node scripts/check-complexity.mjs --update-baseline`。基準線は一方向にだけ動く（カバレッジは上がるだけ、分岐・ファイル長・複雑さは下がるだけ）
 - **挙動を変えないリファクタリングは、旧実装との差分検査で確かめる**: 旧ファイルをコピーして、新旧を同じ入力で呼ぶ一時的なテストを書き、全メソッド × 多くの入力で比べる。違いが出たら、呼ばれない経路かどうかを確かめてから進める（終わったら一時ファイルを消す）
 
 ## ブランチと PR
@@ -80,6 +80,6 @@ IMPORTANT: コンテキスト圧縮後も以下を必ず守ること。
 - **YOU MUST** API の入出力は先に `packages/shared` の Zod スキーマを定義し、web は `hc<AppType>` 経由でのみ呼ぶ（例外: ダウンロード等ブラウザのナビゲーションで開く GET は URL ビルダー経由の `<a href>` 可）
 - **YOU MUST** 利用者に見える変更（機能・挙動・文言・対応バージョン）は `CHANGELOG.md` の `[Unreleased]` に追記する
 
-**検査が止めるもの**（違反は `bun run check:static` が fail する。直し方は出力に出るので、ここでは繰り返さない）: `mysql2` / `pg` の import が `packages/adapter/src/**` の外にあること（`check:arch`）、1 ファイル 800 行（`check:file-size`。既存の大きなファイルは基準線で「増やさない」。基準線は下がるだけで、足すには、分けられない理由を書いて手で足す）、日英の訳のずれ（`docs:i18n`）、アダプターの外で DB の種類を尋ねる場所が増えること（`check:dialect-leaks`）、入力しだいで極端に遅くなる正規表現（`check:regex`）、アダプターのメソッドに conformance の試験が無いこと（`spec-consistency`）、統合テストを `*.integration.test.ts` と名付けないこと（DB なしの `bun run test` で落ちる）
+**検査が止めるもの**（違反は `bun run check:static` が fail する。直し方は出力に出るので、ここでは繰り返さない）: `mysql2` / `pg` の import が `packages/adapter/src/**` の外にあること（`check:arch`）、1 ファイル 800 行（`check:file-size`。既存の大きなファイルは基準線で「増やさない」。基準線は下がるだけで、足すには、分けられない理由を書いて手で足す）、関数が複雑になること（`check:complexity`。上限 15。既存の複雑な関数は基準線で「増やさない」。ファイルの間で移したら `--update-baseline`）、日英の訳のずれ（`docs:i18n`）、アダプターの外で DB の種類を尋ねる場所が増えること（`check:dialect-leaks`）、入力しだいで極端に遅くなる正規表現（`check:regex`）、アダプターのメソッドに conformance の試験が無いこと（`spec-consistency`）、統合テストを `*.integration.test.ts` と名付けないこと（DB なしの `bun run test` で落ちる）
 
 **触るパスごとの規則**は、そのパスを触ると読み込まれる。更新場所の一覧（アダプターのメソッド・`DdlOp`・環境変数・置き場所・日英の文書・フィクスチャ・UI 文字列・E2E の流儀）はそちらにある。上の「詳細ルール」を見る。
