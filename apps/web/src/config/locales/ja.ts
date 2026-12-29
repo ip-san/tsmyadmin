@@ -265,6 +265,8 @@ export const ja = {
     ROWS_NO_SHEET: (p: Record<string, string | number>) =>
       p.sheet ? `「${p.sheet}」というシート / 表がファイルにありません` : 'ファイルに取り込める表がありません',
     ROWS_PARSE: (p: Record<string, string | number>) => `ファイルを読めませんでした: ${p.message ?? ''}`,
+    ROWS_TOO_MANY_CELLS: (p: Record<string, string | number>) =>
+      `セルの数が多すぎるため取り込めません（同じ行・セルの繰り返しも数えて、最大 ${Number(p.max ?? 0).toLocaleString('ja-JP')}）`,
     TABLE_EXISTS: (p: Record<string, string | number>) =>
       `テーブル ${p.table ?? ''} はすでにあります（新しく作る場合は別の名前にしてください）`,
     CREATE_INVALID_NAME: (p: Record<string, string | number>) =>

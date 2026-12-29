@@ -233,6 +233,8 @@ export const ImportReasonSchema = z.enum([
   'ROWS_NO_SHEET',
   /** A spreadsheet, XML or wiki file that could not be read (params: message). */
   'ROWS_PARSE',
+  /** Its rows come to more cells than the limit, repeated ones counted each time (params: max). */
+  'ROWS_TOO_MANY_CELLS',
   /** `createTable` names a table that exists already (params: table). */
   'TABLE_EXISTS',
   /** The new table's name, or a column name in the file, is not usable (params: name). */

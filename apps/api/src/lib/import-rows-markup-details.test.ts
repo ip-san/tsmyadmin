@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { readWikiTables, readXmlTables } from './import-rows.ts'
+import { MAX_CELLS, readWikiTables, readXmlTables } from './import-rows.ts'
 
 /** Rows read from an XML export or MediaWiki markup: each value and each limit. */
 
@@ -96,6 +96,19 @@ describe('readXmlTables', () => {
     expect(readXmlTables(onlyBlank, { skipBlank: false })).toEqual([
       { name: 't', header: [], rows: [{ line: 1, cells: [] }] },
     ])
+  })
+
+  it('refuses rows that each name another column before it makes a table of them', () => {
+    // A row holds every column of its table: n rows of n names are n² cells (and one more for each row).
+    const rows = (n: number) =>
+      `<table name="t">${Array.from({ length: n }, (_, i) => `<row><column name="c${i}">1</column></row>`).join('')}</table>`
+    const side = Math.ceil(Math.sqrt(MAX_CELLS))
+    expect(() => readXmlTables(rows(side))).toThrow(
+      expect.objectContaining({ kind: 'TOO_MANY_CELLS', params: { max: String(MAX_CELLS) } })
+    )
+    const small = readXmlTables(rows(3))[0]
+    expect(small?.header).toEqual(['c0', 'c1', 'c2'])
+    expect(small?.rows[2]?.cells).toEqual([null, null, '1'])
   })
 
   it('writes nothing for a table element without columns or rows', () => {

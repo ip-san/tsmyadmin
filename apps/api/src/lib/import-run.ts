@@ -1,6 +1,14 @@
 import { gunzipSync } from 'node:zlib'
 import type { DatabaseAdapter } from '@tsmyadmin/adapter'
-import type { ApiError, ExportCharset, ImportEvent, ImportForm, ImportResult, Namespace } from '@tsmyadmin/shared'
+import type {
+  ApiError,
+  ExportCharset,
+  ImportEvent,
+  ImportForm,
+  ImportReason,
+  ImportResult,
+  Namespace,
+} from '@tsmyadmin/shared'
 import type { Context, MiddlewareHandler } from 'hono'
 import iconv from 'iconv-lite'
 import { type ConcurrencyLimit, limitConcurrency } from './concurrency.ts'
@@ -126,6 +134,13 @@ function readOptions(form: ImportForm): ReadOptions {
   }
 }
 
+/** What the user is told, by why the rows could not be read. */
+const ROWS_REASONS = {
+  NO_SHEET: 'ROWS_NO_SHEET',
+  PARSE: 'ROWS_PARSE',
+  TOO_MANY_CELLS: 'ROWS_TOO_MANY_CELLS',
+} as const satisfies Record<RowsParseError['kind'], ImportReason>
+
 /** The rows of a spreadsheet, XML or wiki file. */
 function rowsSource(format: 'ods' | 'xml' | 'mediawiki', bytes: Uint8Array, form: ImportForm): RowsSource {
   try {
@@ -146,7 +161,7 @@ function rowsSource(format: 'ods' | 'xml' | 'mediawiki', bytes: Uint8Array, form
       throw new ImportValidationError('ARCHIVE_TOO_LARGE', `The file unpacks to more than ${mb} MB`, { mb })
     }
     if (err instanceof RowsParseError) {
-      throw new ImportValidationError(err.kind === 'NO_SHEET' ? 'ROWS_NO_SHEET' : 'ROWS_PARSE', err.message, err.params)
+      throw new ImportValidationError(ROWS_REASONS[err.kind], err.message, err.params)
     }
     throw err
   }
