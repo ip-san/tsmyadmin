@@ -50,6 +50,8 @@ export const en = {
     empty: '(empty)',
     printList: 'Print this list',
     binary: (bytes: number) => `[binary, ${bytes.toLocaleString('en-US')} bytes]`,
+    cutBinary: (bytes: number, shown: number) =>
+      `[binary, ${bytes.toLocaleString('en-US')} bytes (only the first ${shown.toLocaleString('en-US')} loaded)]`,
     truncatedText: (length: number) => ` … (truncated, ${length.toLocaleString('en-US')} characters in total)`,
     bytes: (n: number) => {
       if (n < 1024) return `${n.toLocaleString('en-US')} B`

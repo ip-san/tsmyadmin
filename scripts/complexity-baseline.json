@@ -70,8 +70,8 @@
       "excess": 20
     },
     "apps/web/src/components/cells/transform-text.ts": {
-      "worst": 24,
-      "excess": 10
+      "worst": 17,
+      "excess": 3
     },
     "apps/web/src/components/cells/TransformedCell.tsx": {
       "worst": 18,
@@ -484,10 +484,6 @@
     "packages/adapter/src/sql-console.ts": {
       "worst": 26,
       "excess": 11
-    },
-    "packages/adapter/src/sql/cells.ts": {
-      "worst": 21,
-      "excess": 6
     },
     "packages/adapter/src/sql/conditions.ts": {
       "worst": 35,

@@ -1,6 +1,6 @@
 /** Conversion between driver values and the wire `Cell`, and how much of a large value a read keeps. */
 import type { Cell } from '@tsmyadmin/shared'
-import { isBinaryCell, isTruncatedCell, MAX_BINARY_BYTES, MAX_TEXT_CHARS } from '@tsmyadmin/shared'
+import { isBinaryCell, isCutCell, MAX_BINARY_BYTES, MAX_TEXT_CHARS } from '@tsmyadmin/shared'
 import { AdapterError } from '../types.ts'
 
 /** Per-query options handed to the driver layer. */
@@ -15,7 +15,7 @@ export interface QueryOptions {
   textLimit?: number
   /**
    * Bytes of binary values one result keeps; the row that goes past it and those after it are left out, and the
-   * result says so (`cutShort`). A cut binary value looks like a whole one on the wire, so the rows give way instead.
+   * result says so (`cutShort`): each value is already cut to `binaryLimit`, so it is the rows that give way.
    */
   resultBinaryLimit?: number
 }
@@ -29,9 +29,9 @@ export const CONSOLE: QueryOptions = { ...DISPLAY, resultBinaryLimit: 8 * 1024 *
 
 /** Converts a wire Cell into a driver parameter. */
 export function toDbValue(cell: Cell): unknown {
-  if (isBinaryCell(cell)) return Buffer.from(cell.$bin, 'base64')
   // The schemas already reject it at the API; this guards adapter-internal callers (row keys built from a page).
-  if (isTruncatedCell(cell)) throw new AdapterError('VALIDATION', 'a truncated text value cannot be written back')
+  if (isCutCell(cell)) throw new AdapterError('VALIDATION', 'a value cut for display cannot be written back')
+  if (isBinaryCell(cell)) return Buffer.from(cell.$bin, 'base64')
   return cell
 }
 
@@ -40,6 +40,14 @@ class CutText {
   constructor(
     readonly head: string,
     readonly length: number
+  ) {}
+}
+
+/** The head of a binary value too long to show, copied out of it (see `cutOnArrival`), with the size it had. */
+class CutBinary {
+  constructor(
+    readonly head: Buffer,
+    readonly size: number
   ) {}
 }
 
@@ -79,6 +87,17 @@ function cutText(value: string, limit: number): string | CutText {
 }
 
 /**
+ * A copy of the bytes a display read keeps: all of a value within the limit, the head of a longer one. Nothing of a
+ * value `past` the limit of the result is copied.
+ */
+function cutBinary(value: Uint8Array, limit: number, past: boolean): Buffer | CutBinary | typeof PAST_LIMIT {
+  if (value.byteLength > limit) discard(value.byteLength)
+  if (past) return PAST_LIMIT
+  if (value.byteLength <= limit) return Buffer.from(value)
+  return new CutBinary(Buffer.from(value.subarray(0, limit)), value.byteLength)
+}
+
+/**
  * Lets go of what a display read will not show, value by value as the driver parses the rows of one result. Cutting
  * the finished result instead would hold every value of the page whole at once: a page of 25 rows with 8 MB in each
  * is 200 MB for the 1.6 MB it shows, and a few people opening it together end the process for everybody.
@@ -101,8 +120,7 @@ export function cutOnArrival(options: QueryOptions): (value: unknown) => unknown
     }
     if (value instanceof Uint8Array && binaryLimit !== Number.POSITIVE_INFINITY) {
       binary += Math.min(value.byteLength, binaryLimit)
-      if (value.byteLength > binaryLimit) discard(value.byteLength)
-      return binary > resultBinaryLimit ? PAST_LIMIT : Buffer.from(value.subarray(0, binaryLimit))
+      return cutBinary(value, binaryLimit, binary > resultBinaryLimit)
     }
     return value
   }
@@ -118,10 +136,10 @@ export function toRows(rows: unknown[][], options?: QueryOptions): { rows: Cell[
   }
 }
 
-/** Binary cell for the wire, cut at `limit` bytes (display) or kept whole (`Infinity`, exports). */
+/** Binary cell for the wire, cut at `limit` bytes with its full size (display) or kept whole (`Infinity`, exports). */
 export function bufferToCell(buf: Uint8Array, limit = MAX_BINARY_BYTES): Cell {
-  const slice = buf.byteLength > limit ? buf.subarray(0, limit) : buf
-  return { $bin: Buffer.from(slice).toString('base64') }
+  if (buf.byteLength <= limit) return { $bin: Buffer.from(buf).toString('base64') }
+  return { $bin: Buffer.from(buf.subarray(0, limit)).toString('base64'), size: buf.byteLength }
 }
 
 /**
@@ -131,6 +149,7 @@ export function bufferToCell(buf: Uint8Array, limit = MAX_BINARY_BYTES): Cell {
 export function driverValueToCell(value: unknown, options: QueryOptions = {}): Cell {
   if (value === null || value === undefined) return null
   if (value instanceof CutText) return { $text: value.head, length: value.length }
+  if (value instanceof CutBinary) return { $bin: value.head.toString('base64'), size: value.size }
   if (Buffer.isBuffer(value) || value instanceof Uint8Array) return bufferToCell(value, options.binaryLimit)
   switch (typeof value) {
     case 'string': {

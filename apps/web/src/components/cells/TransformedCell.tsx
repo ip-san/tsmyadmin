@@ -1,5 +1,5 @@
-import type { Cell, ColumnTransform } from '@tsmyadmin/shared'
-import { isBinaryCell, transformImage, transformLink } from '@tsmyadmin/shared'
+import type { BinaryCell, Cell, ColumnTransform, CutBinaryCell } from '@tsmyadmin/shared'
+import { isBinaryCell, isCutBinaryCell, transformImage, transformLink } from '@tsmyadmin/shared'
 import { useState } from 'react'
 import { locale } from '@/config/locale-screens.ts'
 import { CellValue } from './CellValue.tsx'
@@ -28,11 +28,12 @@ export function imageType(base64: string): string | null {
   return null
 }
 
-function Image({ cell, column }: { cell: { $bin: string }; column: string }) {
+function Image({ cell, column }: { cell: BinaryCell | CutBinaryCell; column: string }) {
   const [broken, setBroken] = useState(false)
   const type = imageType(cell.$bin)
-  // A value cut at the size limit, or one that is not an image after all, shows as the usual binary summary.
-  if (!type || broken) return <CellValue cell={cell} />
+  // The start of an image draws as a broken or half picture: a cut one is shown by its size, as is a value that
+  // is not an image after all.
+  if (!type || broken || isCutBinaryCell(cell)) return <CellValue cell={cell} />
   return (
     <img
       src={`data:${type};base64,${cell.$bin}`}

@@ -77,7 +77,7 @@ describe('cellText', () => {
   })
 
   it('refuses a cut text', () => {
-    expect(() => cellText({ $text: 'ab', length: 9 })).toThrow('truncated text cannot be written to an export')
+    expect(() => cellText({ $text: 'ab', length: 9 })).toThrow('a cut value cannot be written to an export')
   })
 })
 
@@ -266,7 +266,7 @@ describe('latexBody', () => {
 
   it('refuses a cut text', async () => {
     const a = adapterOf({ t: fakeTable('t', ['id'], [{ id: { $text: 'ab', length: 9 } } as never]) })
-    await expect(collect(latexBody(a, ns, ['t']))).rejects.toThrow('truncated text')
+    await expect(collect(latexBody(a, ns, ['t']))).rejects.toThrow('a cut value')
   })
 })
 
@@ -306,7 +306,7 @@ describe('texyBody', () => {
     const t = fakeTable('t', ['id'], [{ id: { $bin: 'AQID' } }])
     expect(await collect(texyBody(adapterOf({ t }), ns, ['t']))).toContain('| (binary, 3 bytes)\n')
     const c = fakeTable('t', ['id'], [{ id: { $text: 'ab', length: 9 } } as never])
-    await expect(collect(texyBody(adapterOf({ t: c }), ns, ['t']))).rejects.toThrow('truncated text')
+    await expect(collect(texyBody(adapterOf({ t: c }), ns, ['t']))).rejects.toThrow('a cut value')
   })
 })
 
@@ -363,7 +363,7 @@ describe('mediawikiBody', () => {
     const t = fakeTable('t', ['id'], [{ id: { $bin: 'AQID' } }])
     expect(await collect(mediawikiBody(adapterOf({ t }), ns, ['t']))).toContain('| (binary, 3 bytes)\n')
     const c = fakeTable('t', ['id'], [{ id: { $text: 'ab', length: 9 } } as never])
-    await expect(collect(mediawikiBody(adapterOf({ t: c }), ns, ['t']))).rejects.toThrow('truncated text')
+    await expect(collect(mediawikiBody(adapterOf({ t: c }), ns, ['t']))).rejects.toThrow('a cut value')
   })
 })
 
@@ -419,6 +419,6 @@ describe('htmlBody', () => {
     const t = fakeTable('t', ['id'], [{ id: { $bin: 'AQID' } }])
     expect(await collect(htmlBody(adapterOf({ t }), ns, ['t']))).toContain('<td>(binary, 3 bytes)</td>')
     const c = fakeTable('t', ['id'], [{ id: { $text: 'ab', length: 9 } } as never])
-    await expect(collect(htmlBody(adapterOf({ t: c }), ns, ['t']))).rejects.toThrow('truncated text')
+    await expect(collect(htmlBody(adapterOf({ t: c }), ns, ['t']))).rejects.toThrow('a cut value')
   })
 })

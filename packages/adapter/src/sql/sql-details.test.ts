@@ -98,7 +98,7 @@ describe('quoting', () => {
 
   it('refuses to write a truncated text cell into a dump, as a programming error', () => {
     expect(() => cellLiteral('mysql', { $text: 'abc', length: 9 } as Cell)).toThrow(
-      /truncated text cannot be written to a dump/
+      /a cut value cannot be written to a dump/
     )
     expect(cellLiteral('mysql', 'abc')).toBe("'abc'")
   })

@@ -76,7 +76,7 @@ describe('xmlBody', () => {
 
   it('refuses a cut text', async () => {
     const a = withRows([{ id: 1, name: { $text: 'ab', length: 9 } }])
-    await expect(collect(xmlBody(a, ns, ['t']))).rejects.toThrow('truncated text')
+    await expect(collect(xmlBody(a, ns, ['t']))).rejects.toThrow('a cut value')
   })
 
   it('writes the structure as attributes, leaving out a default that is NULL and what is empty', async () => {
@@ -375,7 +375,7 @@ describe('yamlBody', () => {
 
   it('refuses a cut text', async () => {
     const a = withRows([{ id: 1, name: { $text: 'ab', length: 9 } }])
-    await expect(collect(yamlBody(a, ns, ['t']))).rejects.toThrow('truncated text')
+    await expect(collect(yamlBody(a, ns, ['t']))).rejects.toThrow('a cut value')
   })
 })
 
@@ -427,6 +427,6 @@ describe('markdownBody', () => {
 
   it('refuses a cut text', async () => {
     const a = withRows([{ id: 1, name: { $text: 'ab', length: 9 } }])
-    await expect(collect(markdownBody(a, ns, ['t']))).rejects.toThrow('truncated text')
+    await expect(collect(markdownBody(a, ns, ['t']))).rejects.toThrow('a cut value')
   })
 })

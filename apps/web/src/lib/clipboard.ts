@@ -1,10 +1,10 @@
 import type { Cell } from '@tsmyadmin/shared'
-import { isBinaryCell, isTruncatedCell, neutraliseFormula } from '@tsmyadmin/shared'
+import { isBinaryCell, isCutCell, neutraliseFormula } from '@tsmyadmin/shared'
 
 /** One tab-separated field: quoted, CSV-style, only when a tab, line break or quote would break the grid. */
 function tsvField(cell: Cell, neutralise: boolean): string {
   // Callers refuse cut values first, as the download does: a paste must not look complete when it is not.
-  if (isTruncatedCell(cell)) throw new Error('truncated text cannot be copied')
+  if (isCutCell(cell)) throw new Error('a cut value cannot be copied')
   const raw = cell === null ? 'NULL' : isBinaryCell(cell) ? cell.$bin : String(cell)
   const text = neutralise ? neutraliseFormula(raw) : raw
   return /[\t\r\n"]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text

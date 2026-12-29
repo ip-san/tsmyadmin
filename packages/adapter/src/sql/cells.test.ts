@@ -14,6 +14,14 @@ import {
 } from './cells.ts'
 
 describe('toDbValue', () => {
+  it('refuses a binary value cut for display: writing it would keep only its head', () => {
+    refuses(
+      () => toDbValue({ $bin: 'AQI=', size: 70_000 }),
+      'VALIDATION',
+      /a value cut for display cannot be written back/
+    )
+  })
+
   it('turns a binary cell back into bytes and passes the other values through as they are', () => {
     expect(toDbValue({ $bin: 'AQID' })).toEqual(Buffer.from([1, 2, 3]))
     expect(toDbValue('text')).toBe('text')
@@ -23,7 +31,11 @@ describe('toDbValue', () => {
   })
 
   it('refuses a truncated text value, which holds only the head of what it stood for', () => {
-    refuses(() => toDbValue({ $text: 'abc', length: 9 }), 'VALIDATION', /truncated text value cannot be written back/)
+    refuses(
+      () => toDbValue({ $text: 'abc', length: 9 }),
+      'VALIDATION',
+      /a value cut for display cannot be written back/
+    )
   })
 })
 
@@ -37,6 +49,13 @@ describe('bufferToCell', () => {
     expect(length(bufferToCell(bytes(65_536)))).toBe(65_536)
     expect(length(bufferToCell(bytes(65_537)))).toBe(65_536)
     expect(length(bufferToCell(bytes(0), 10))).toBe(0)
+  })
+
+  it('says how large a value it cut was, and nothing of one it kept whole', () => {
+    expect(bufferToCell(new Uint8Array([1, 2, 3]), 2)).toEqual({ $bin: 'AQI=', size: 3 })
+    expect(bufferToCell(new Uint8Array([1, 2]), 2)).toEqual({ $bin: 'AQI=' })
+    expect(bufferToCell(bytes(65_537))).toMatchObject({ size: 65_537 })
+    expect(bufferToCell(bytes(65_536))).not.toHaveProperty('size')
   })
 
   it('keeps everything when the limit is infinite, as an export does', () => {
@@ -63,7 +82,7 @@ describe('driverValueToCell', () => {
   it('writes bytes as a binary cell, cut at the binary limit', () => {
     expect(driverValueToCell(Buffer.from([1, 2, 3]))).toEqual({ $bin: 'AQID' })
     expect(driverValueToCell(new Uint8Array([1, 2, 3]))).toEqual({ $bin: 'AQID' })
-    expect(driverValueToCell(Buffer.from([1, 2, 3]), { binaryLimit: 2 })).toEqual({ $bin: 'AQI=' })
+    expect(driverValueToCell(Buffer.from([1, 2, 3]), { binaryLimit: 2 })).toEqual({ $bin: 'AQI=', size: 3 })
     expect(driverValueToCell(Buffer.from([1, 2, 3]), UNCAPPED)).toEqual({ $bin: 'AQID' })
   })
 
@@ -98,7 +117,10 @@ describe('cutOnArrival', () => {
 
   it('gives the same cell as cutting afterwards', () => {
     const cut = cutOnArrival(DISPLAY)
-    for (const value of [null, 1, true, 'short', long, `${'y'.repeat(MAX_TEXT_CHARS - 1)}\u{1f600}`, Buffer.from('ab')])
+    const blob = Buffer.alloc(MAX_BINARY_BYTES + 5, 3)
+    const edge = Buffer.alloc(MAX_BINARY_BYTES, 3)
+    const emoji = `${'y'.repeat(MAX_TEXT_CHARS - 1)}\u{1f600}`
+    for (const value of [null, 1, true, 'short', long, emoji, Buffer.from('ab'), blob, edge])
       expect(driverValueToCell(cut(value), DISPLAY)).toEqual(driverValueToCell(value, DISPLAY))
   })
 
@@ -116,6 +138,13 @@ describe('cutOnArrival', () => {
     const kept = cutOnArrival(DISPLAY)(packet.subarray(10, 12)) as Buffer
     packet.fill(0)
     expect([...kept]).toEqual([7, 7])
+    const big = Buffer.alloc(MAX_BINARY_BYTES + 1, 7)
+    const cut = cutOnArrival(DISPLAY)(big)
+    big.fill(0)
+    expect(driverValueToCell(cut)).toEqual({
+      $bin: Buffer.alloc(MAX_BINARY_BYTES, 7).toString('base64'),
+      size: MAX_BINARY_BYTES + 1,
+    })
   })
 
   it('touches nothing of an export', () => {

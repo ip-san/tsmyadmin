@@ -2,6 +2,7 @@ import {
   type Cell,
   type InputCell,
   isBinaryCell,
+  isCutBinaryCell,
   isGeneratedColumn,
   isTruncatedCell,
   MAX_TEXT_CHARS,
@@ -82,7 +83,15 @@ export function describeRowIdentityAndExport(env: ConformanceEnv): void {
       const bytes = (cell: Cell): number => (isBinaryCell(cell) ? Buffer.from(cell.$bin, 'base64').length : -1)
       await execOk(`CREATE TABLE ${t} (id INT PRIMARY KEY, b ${binType} NULL)`)
       await execOk(`INSERT INTO ${t} (id, b) VALUES (1, ${big})`)
-      expect(bytes((await browseAll(t)).rows[0]?.[1] ?? null)).toBe(64 * 1024)
+      const shown = (await browseAll(t)).rows[0]?.[1] ?? null
+      expect(bytes(shown)).toBe(64 * 1024)
+      // The cell says how large the whole value is, and cannot be written back as if it were the value.
+      expect(isCutBinaryCell(shown) ? shown.size : -1).toBe(70000)
+      const [viaSql] = await execOk(`SELECT b FROM ${t}`)
+      expect(viaSql?.kind === 'rows' ? viaSql.result.rows[0]?.[0] : null).toEqual(shown)
+      await expect(
+        env.db.updateRow(ns, t, { kind: 'pk', values: { id: 1 } }, { b: shown as unknown as InputCell })
+      ).rejects.toMatchObject({ code: 'VALIDATION' })
       let exported: Cell = null
       for await (const b of env.db.iterateRows(ns, t, { batchSize: 10 })) exported = b.rows[0]?.[1] ?? null
       expect(bytes(exported)).toBe(70000)

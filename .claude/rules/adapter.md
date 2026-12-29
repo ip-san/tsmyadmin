@@ -30,7 +30,7 @@ paths:
 |------|----|
 | INT/FLOAT/DOUBLE、安全範囲の BIGINT | `number` |
 | 安全範囲外の BIGINT、DECIMAL、日時、JSON、ENUM/SET、配列 | `string`（DB が返すテキストそのまま。TZ 変換しない） |
-| BLOB/bytea/BIT | `{ $bin: base64 }`（64KB で切り詰め） |
+| BLOB/bytea/BIT | `{ $bin: base64 }`。表示で 64KB を超えたら先頭だけの `{ $bin, size }`（`size` は全体のバイト数。書き戻せない） |
 
 ## 行の同一性
 

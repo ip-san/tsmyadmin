@@ -145,11 +145,12 @@ flowchart LR
   conv --> str["string<br/>BIGINT / DECIMAL / 日時 / JSON"]
   conv --> bin["{ $bin } base64<br/>BLOB / bytea / BIT"]
   conv --> trunc["{ $text, length }<br/>表示上限超えのテキスト"]
-  nul & num & str & bin & trunc --> ui["画面 / SQL 結果"]
+  conv --> cutbin["{ $bin, size }<br/>表示上限超えのバイナリ"]
+  nul & num & str & bin & trunc & cutbin --> ui["画面 / SQL 結果"]
   conv -. "UNCAPPED（テキスト・バイナリとも上限なし）" .-> dump["エクスポート"]
 ```
 
-`{ $text }` は**表示専用**で、書き戻せません（`InputCell` 型が受け付けず、`toDbValue` も拒否します）。**なぜ書き戻せなくしているか** — 切り詰めた値を編集できる型にすると、利用者が気付かないまま末尾を失った値で UPDATE してしまうためです。テキストの上限を付けるのは表示経路（行の閲覧と SQL 実行）だけで、そこだけが `DISPLAY` を渡します。カタログ読み取り（ビュー定義、ルーチン本体、`SHOW CREATE`）は既定で無制限、エクスポートは `UNCAPPED`（テキストもバイナリも無制限）です。
+`{ $text }` と、`size`（値全体のバイト数）の付いた `{ $bin, size }` は**表示専用**で、書き戻せません（`InputCell` 型が受け付けず、`toDbValue` も拒否します）。**なぜ書き戻せなくしているか** — 切り詰めた値を編集できる型にすると、利用者が気付かないまま末尾を失った値で UPDATE してしまうためです。テキストの上限を付けるのは表示経路（行の閲覧と SQL 実行）だけで、そこだけが `DISPLAY` を渡します。カタログ読み取り（ビュー定義、ルーチン本体、`SHOW CREATE`）は既定で無制限、エクスポートは `UNCAPPED`（テキストもバイナリも無制限）です。
 
 行キーの決め方も `base.ts` にあります（`resolveRowKey`）。主キー → NOT NULL な一意インデックス → PostgreSQL は `ctid` / MySQL は全カラム一致、の順です。ビュー・シーケンス、およびパーティションや継承の親テーブルは `none`（編集不可）になります — `ctid` は 1 つの物理リレーションの中でしか一意ではなく、親テーブルでは子ごとに重複するためです。
 
