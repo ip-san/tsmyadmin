@@ -485,10 +485,6 @@
       "worst": 26,
       "excess": 11
     },
-    "packages/adapter/src/sql/cells.ts": {
-      "worst": 18,
-      "excess": 3
-    },
     "packages/adapter/src/sql/conditions.ts": {
       "worst": 35,
       "excess": 20

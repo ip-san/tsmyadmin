@@ -35,6 +35,9 @@ for (const t of TARGETS) {
 
         // A value cut for display says how large the whole of it is, and that the page has only its start.
         await expect(grid.getByText('[バイナリ 70,000 バイト（先頭 65,536 バイトのみ読み込み）]')).toBeVisible()
+        const whole = page.waitForEvent('download')
+        await grid.getByRole('link', { name: 'b の値をダウンロード' }).click({ timeout: 5000 })
+        expect(readFileSync(await (await whole).path()).length).toBe(70000)
 
         // Display options: long texts whole, binary as hex.
         await expect(grid.getByRole('button', { name: /全文を表示/ })).toBeVisible()

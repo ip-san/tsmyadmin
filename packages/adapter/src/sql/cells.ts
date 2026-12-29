@@ -86,10 +86,14 @@ function cutText(value: string, limit: number): string | CutText {
   return new CutText(Buffer.from(value.slice(0, end), 'utf16le').toString('utf16le'), value.length)
 }
 
-/** A copy of the bytes a display read keeps: all of a value within the limit, the head of a longer one. */
-function cutBinary(value: Uint8Array, limit: number): Buffer | CutBinary {
+/**
+ * A copy of the bytes a display read keeps: all of a value within the limit, the head of a longer one. Nothing of a
+ * value `past` the limit of the result is copied.
+ */
+function cutBinary(value: Uint8Array, limit: number, past: boolean): Buffer | CutBinary | typeof PAST_LIMIT {
+  if (value.byteLength > limit) discard(value.byteLength)
+  if (past) return PAST_LIMIT
   if (value.byteLength <= limit) return Buffer.from(value)
-  discard(value.byteLength)
   return new CutBinary(Buffer.from(value.subarray(0, limit)), value.byteLength)
 }
 
@@ -116,8 +120,7 @@ export function cutOnArrival(options: QueryOptions): (value: unknown) => unknown
     }
     if (value instanceof Uint8Array && binaryLimit !== Number.POSITIVE_INFINITY) {
       binary += Math.min(value.byteLength, binaryLimit)
-      const kept = cutBinary(value, binaryLimit)
-      return binary > resultBinaryLimit ? PAST_LIMIT : kept
+      return cutBinary(value, binaryLimit, binary > resultBinaryLimit)
     }
     return value
   }
