@@ -47,6 +47,7 @@ import { buildPackagedExport, keylessTables } from '../lib/export-package.ts'
 import { identifierTooLong, tooLongIdentifier } from '../lib/identifiers.ts'
 import { ImportValidationError } from '../lib/import.ts'
 import { importResponse, importSlot, type PreparedImport, prepareImport, validationError } from '../lib/import-run.ts'
+import { stopImportEarly } from '../lib/import-stop.ts'
 import type { Logger } from '../lib/logging.ts'
 import { ndjsonResponse } from '../lib/ndjson.ts'
 import { recordGridChange, recordStatements } from '../lib/tracking-log.ts'
@@ -555,7 +556,10 @@ export function databaseRoutes(cfg: SessionConfig, logger?: Logger) {
         })
       })
       .post('/databases/:db/sql/cancel', validate('json', SqlCancelRequestSchema), async (c) => {
-        const cancelled = await c.get('session').adapter.cancelQuery(c.req.valid('json').queryId)
+        const { queryId } = c.req.valid('json')
+        const adapter = c.get('session').adapter
+        // An import whose file is still being read is not a run the adapter knows of yet: it is stopped here.
+        const cancelled = stopImportEarly(adapter, queryId) || (await adapter.cancelQuery(queryId))
         return c.json({ cancelled })
       })
       .post('/databases/:db/ddl/preview', validate('json', DdlPreviewRequestSchema), async (c) => {

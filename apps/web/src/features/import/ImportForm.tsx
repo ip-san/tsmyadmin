@@ -91,7 +91,7 @@ export function ImportForm({ db, schema, table }: ImportFormProps) {
     },
   })
 
-  // A cancel that found nothing running (the file was still being decoded) leaves the button usable.
+  // A cancel that found nothing running (the file was still on its way to the server) leaves the button usable.
   const cancelSent = cancel.isPending || (cancel.isSuccess && cancel.data.cancelled)
   const cancelled = cancel.isSuccess && cancel.data.cancelled && !run.isPending
   // Focus lands on the result once it is on screen (the submit / cancel buttons may have gone or changed).

@@ -1,4 +1,4 @@
-<!-- translated-from: docs/architecture.md sha256:af95f774543f7ae80e9cc809d30a104b1dc8419d8ed31de1df117e57a1ad5ae1 -->
+<!-- translated-from: docs/architecture.md sha256:bf0a4015d7ac0bf3c82e37274d59a7ff975ddc663956aefe6936b9ab93f08e95 -->
 
 # Architecture
 
@@ -301,7 +301,7 @@ flowchart LR
 
 An upload is opened first by `prepareImport` in `import-run.ts` (gzip and ZIP unpacked, the character set turned into UTF-8, the unpacked size capped). After that SQL goes to `importSql` and the rest (CSV, ODS, XML and MediaWiki tables) to `importRows`; a reader per format turns the file into a `RowsSource` (a heading plus rows), so creating the table (types inferred from the values), the duplicate-key choice and skipping rows are each in one place. The server-level import runs the same path in a namespace that has no database (`serverNamespace`).
 
-**Why it reads twice** — the total for the progress bar, and refusing an empty file or one that ends inside a comment, are needed before anything runs. The second read costs about a second for 64 MB, but neither the statements nor the results are held (`ExecuteOptions.statements` takes them as they are read, and `keepResults: false` returns no results). Loading rows works the same way: each use reads the file again.
+**Why it reads twice** — the total for the progress bar, and refusing an empty file or one that ends inside a comment, are needed before anything runs. The second read costs about a second for 64 MB, but neither the statements nor the results are held (`ExecuteOptions.statements` takes them as they are read, and `keepResults: false` returns no results). Loading rows works the same way: each use reads the file again. During the first read (while the statements are counted) the adapter does not know of the run yet, so `cancelQuery` cannot stop it. A cancel in that time goes to `EarlyStop` in `import-stop.ts`, and the import ends without handing over a single statement (`/sql/cancel` looks there first, then asks the adapter).
 
 ## 7. The web app
 

@@ -16,6 +16,7 @@ import { apiError, toApiError } from './errors.ts'
 import { decodeUpload, ImportValidationError, importSql } from './import.ts'
 import { csvSource, importRows, type RowsSource } from './import-load.ts'
 import { odsTables, pickSheet, type ReadOptions, RowsParseError, wikiTables, xmlTables } from './import-rows.ts'
+import { type EarlyStop, trackImport } from './import-stop.ts'
 import type { Logger } from './logging.ts'
 import { ndjsonResponse } from './ndjson.ts'
 import { paced, pacedResult } from './pace.ts'
@@ -175,7 +176,7 @@ export interface PreparedImport {
     ns: Namespace,
     queryId: string,
     onProgress: (done: number, total: number) => void,
-    signal?: AbortSignal
+    early?: EarlyStop
   ) => Promise<ImportResult>
 }
 
@@ -185,7 +186,7 @@ export async function prepareImport(bytes: Uint8Array, form: ImportForm): Promis
   if (form.format === 'sql') {
     const text = decodeText(data, form.charset)
     return {
-      run: (adapter, ns, queryId, onProgress, signal) =>
+      run: (adapter, ns, queryId, onProgress, early) =>
         importSql(adapter, ns, text, {
           stopOnError: form.stopOnError === '1',
           ignoreForeignKeys: form.ignoreForeignKeys === '1',
@@ -194,7 +195,7 @@ export async function prepareImport(bytes: Uint8Array, form: ImportForm): Promis
           skip: form.skip,
           queryId,
           onProgress,
-          ...(signal ? { signal } : {}),
+          ...(early ? { early } : {}),
         }),
     }
   }
@@ -213,26 +214,32 @@ export function importResponse(
 ): Response {
   // A client that goes away cancels the statement instead of leaving it to run on an abandoned connection.
   const queryId = form.queryId ?? crypto.randomUUID()
-  const gone = new AbortController()
+  // Until the statements run, the cancel route stops the import through this (`stopImportEarly`).
+  const { early, forget } = trackImport(adapter, queryId)
   return ndjsonResponse<ImportEvent>(c, {
     run: async (send) => {
-      const result = await prepared.run(
-        adapter,
-        namespace,
-        queryId,
-        (done, total) => {
-          void send({ type: 'progress', done, total })
-        },
-        gone.signal
-      )
-      await send({ type: 'result', result })
+      try {
+        const result = await prepared.run(
+          adapter,
+          namespace,
+          queryId,
+          (done, total) => {
+            void send({ type: 'progress', done, total })
+          },
+          early
+        )
+        await send({ type: 'result', result })
+      } finally {
+        forget()
+      }
     },
     fatal: (err) => ({
       type: 'fatal',
       error: err instanceof ImportValidationError ? validationError(err) : toApiError(err).body,
     }),
     onCancel: async () => {
-      gone.abort()
+      // Still being read: nothing is running yet, and nothing will.
+      if (early.stop()) return forget()
       await adapter.cancelQuery(queryId)
     },
   })

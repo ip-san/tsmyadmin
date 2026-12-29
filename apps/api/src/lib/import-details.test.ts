@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest'
 import { caught } from '../test/caught.ts'
 import { ns, opts, scripted } from '../test/import-sql-harness.ts'
 import { decodeUpload, type ImportSqlOptions, ImportValidationError, importSql } from './import.ts'
+import { EarlyStop } from './import-stop.ts'
 
 /**
  * The import: the upload, the header, the script that is sent, the progress, the counts and the errors (the
@@ -126,16 +127,42 @@ describe('importSql: the file and the connection', () => {
 })
 
 describe('importSql: a file of many statements', () => {
-  it('asks for no list of results, and does not run a file whose client left while it was being read', async () => {
+  it('asks for no list of results', async () => {
     const a = scripted()
     await importSql(a, ns, 'SELECT 1', opts())
     expect(lastOptions(a).keepResults).toBe(false)
-    const gone = new AbortController()
-    const b = scripted()
-    const run = importSql(b, ns, 'INSERT INTO t VALUES (1);\n'.repeat(1000), opts({ signal: gone.signal }))
-    gone.abort()
-    await expect(run).rejects.toThrow('The import was stopped')
-    expect(b.calls).toEqual([])
+  })
+
+  it('runs nothing of a file stopped while it was being read, and says so with the count of the file', async () => {
+    const early = new EarlyStop()
+    const a = scripted()
+    const run = importSql(a, ns, 'INSERT INTO t VALUES (1);\n'.repeat(1000), opts({ early }))
+    expect(early.stop()).toBe(true)
+    expect(await run).toMatchObject({
+      format: 'sql',
+      total: 1000,
+      statements: 0,
+      succeeded: 0,
+      failed: 0,
+      errors: [],
+      warnings: ['CANCELLED'],
+    })
+    expect(a.calls).toEqual([])
+  })
+
+  it('leaves the stop to the adapter once the statements are running', async () => {
+    const early = new EarlyStop()
+    const a = scripted()
+    const result = await importSql(a, ns, 'SELECT 1', opts({ early }))
+    expect(result.warnings).toEqual([])
+    expect(a.calls.map((c) => c.method)).toEqual(['executeSql'])
+    expect(early.stop()).toBe(false)
+  })
+
+  it('still refuses a file it cannot run before it answers a stop', async () => {
+    const early = new EarlyStop()
+    early.stop()
+    expect((await caughtOf(importSql(scripted(), ns, '-- nothing', opts({ early }))))?.reason).toBe('NO_STATEMENTS')
   })
 })
 
