@@ -180,6 +180,15 @@ function scrub(fields: Record<string, unknown>, secrets: string[]): Record<strin
   return out
 }
 
+/** What a call that succeeded is logged with: how much it did, never what. */
+function outcomeOf(method: AuditedMethod, result: unknown): Record<string, number> {
+  if (method === 'executeSql' && Array.isArray(result))
+    return { statements: result.length, errors: result.filter((r) => r?.kind === 'error').length }
+  if (method === 'insertRows' && result && typeof result === 'object' && 'affectedRows' in result)
+    return { rows: (result as { affectedRows: number }).affectedRows }
+  return {}
+}
+
 /** The results of a run that returns none (`keepResults: false`), counted as they pass; null for any other run. */
 function tallyResults(args: unknown[]) {
   const options = args[2] as ExecuteOptions | undefined
@@ -220,15 +229,7 @@ export function withAudit(adapter: DatabaseAdapter, who: SessionInfo, logger: Lo
         try {
           const tally = method === 'executeSql' ? tallyResults(args) : null
           const result = await (value as (...a: unknown[]) => Promise<unknown>).apply(target, tally?.args ?? args)
-          const outcome =
-            method === 'executeSql' && Array.isArray(result)
-              ? (tally?.counts ?? {
-                  statements: result.length,
-                  errors: result.filter((r) => r?.kind === 'error').length,
-                })
-              : method === 'insertRows' && result && typeof result === 'object' && 'affectedRows' in result
-                ? { rows: (result as { affectedRows: number }).affectedRows }
-                : {}
+          const outcome = tally?.counts ?? outcomeOf(method, result)
           logger.log('info', 'audit', { ...fields, ...outcome, ok: true, ms: Math.round(performance.now() - started) })
           return result
         } catch (err) {

@@ -204,6 +204,7 @@ describe('importSql: warnings', () => {
       expect(await rolledBack(['SET autocommit = 1', 'SET autocommit = 0'], 'mysql')).toEqual(all)
       // Other settings are not autocommit.
       expect(await rolledBack(['SET @autocommit = 1', 'SET foo = 0', 'SET foo = 1'], 'mysql')).toEqual(all)
+      expect(await rolledBack(["SET sql_mode = 'ANSI'"], 'mysql')).toEqual(all)
     })
 
     it('does not look at the statements that failed or did not run', async () => {
