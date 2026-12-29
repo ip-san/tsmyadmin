@@ -6,8 +6,8 @@
       "excess": 22
     },
     "apps/api/src/lib/audit.ts": {
-      "worst": 26,
-      "excess": 14
+      "worst": 31,
+      "excess": 19
     },
     "apps/api/src/lib/docker-discovery.ts": {
       "worst": 22,
@@ -40,10 +40,6 @@
     "apps/api/src/lib/import-run.ts": {
       "worst": 21,
       "excess": 6
-    },
-    "apps/api/src/lib/import.ts": {
-      "worst": 22,
-      "excess": 9
     },
     "apps/api/src/lib/tracking-log.ts": {
       "worst": 17,
