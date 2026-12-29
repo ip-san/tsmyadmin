@@ -125,6 +125,20 @@ describe('importSql: the file and the connection', () => {
   })
 })
 
+describe('importSql: a file of many statements', () => {
+  it('asks for no list of results, and does not run a file whose client left while it was being read', async () => {
+    const a = scripted()
+    await importSql(a, ns, 'SELECT 1', opts())
+    expect(lastOptions(a).keepResults).toBe(false)
+    const gone = new AbortController()
+    const b = scripted()
+    const run = importSql(b, ns, 'INSERT INTO t VALUES (1);\n'.repeat(1000), opts({ signal: gone.signal }))
+    gone.abort()
+    await expect(run).rejects.toThrow('The import was stopped')
+    expect(b.calls).toEqual([])
+  })
+})
+
 describe('importSql: the script that is sent', () => {
   it('sends the file as it is, ended by the delimiter, when no option is on', async () => {
     const a = scripted()

@@ -160,11 +160,13 @@ export class ScriptRunner {
   async execute(ns: Namespace, script: string, opts: ExecuteOptions): Promise<StatementResult[]> {
     const statements = opts.statements ?? splitStatements(script, this.host.dialect)
     const results: StatementResult[] = []
+    let emitted = 0
     const emit = async (r: StatementResult) => {
       // When results are streamed to a consumer, keep only a row-less copy here (counts stay correct) so a long
       // script does not retain every result set until it ends.
-      results.push(opts.onResult && r.kind === 'rows' ? { ...r, result: { ...r.result, rows: [] } } : r)
-      await opts.onResult?.(r, results.length - 1)
+      if (opts.keepResults !== false)
+        results.push(opts.onResult && r.kind === 'rows' ? { ...r, result: { ...r.result, rows: [] } } : r)
+      await opts.onResult?.(r, emitted++)
     }
     const { entry, resolveBackend, resolveSettled } = newEntry(ns)
     if (opts.queryId) this.running.set(opts.queryId, entry)
@@ -194,7 +196,7 @@ export class ScriptRunner {
   /** The statements in order, each one's results or error passed to `emit`. */
   private async runScript(
     conn: Conn,
-    statements: readonly Statement[],
+    statements: Iterable<Statement> | AsyncIterable<Statement>,
     opts: ExecuteOptions,
     entry: RunningEntry,
     publish: (backend: string) => void,
@@ -206,7 +208,9 @@ export class ScriptRunner {
     const profiling = opts.profile ? await this.host.startProfiling(conn) : false
     // Published only now: a cancel must interrupt the user's first statement, not the session setup.
     if (opts.queryId) publish(await this.backendId(conn))
-    for (const [statement, st] of statements.entries()) {
+    let statement = -1
+    for await (const st of statements) {
+      statement++
       if (entry.cancelled) {
         entry.interrupted = true
         break

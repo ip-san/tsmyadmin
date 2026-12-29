@@ -211,6 +211,24 @@ describe('withAudit', () => {
     expect(JSON.stringify(lines[0])).not.toContain('row value')
   })
 
+  it('counts the statements and errors of a run that returns no results', async () => {
+    const lines: Record<string, unknown>[] = []
+    const inner = new FakeAdapter({
+      onSql: () => [
+        { kind: 'affected', sql: 'a', affectedRows: 1, durationMs: 1 },
+        { kind: 'error', sql: 'b', message: 'no', code: 'QUERY_FAILED' },
+      ],
+    })
+    const logger = createLogger('json', (l) => lines.push(JSON.parse(l)))
+    const who = { dialect: 'mysql', host: 'db', port: 3306, user: 'root' } as Parameters<typeof withAudit>[1]
+    const seen: string[] = []
+    const run = { maxRows: 1, timeoutMs: 1000, stopOnError: false, auditLabel: 'import', keepResults: false }
+    const onResult = (r: { sql: string }) => void seen.push(r.sql)
+    expect(await withAudit(inner, who, logger).executeSql(ns, 'a;b', { ...run, onResult })).toEqual([])
+    expect(seen).toEqual(['a', 'b'])
+    expect(lines[0]).toMatchObject({ action: 'executeSql', statements: 2, errors: 1, ok: true })
+  })
+
   it('logs failures with ok=false and rethrows', async () => {
     const { lines, adapter } = setup()
     await expect(adapter.deleteRows(ns, 'users', [{ kind: 'pk', values: { id: 99 } }])).rejects.toBeInstanceOf(

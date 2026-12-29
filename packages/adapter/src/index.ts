@@ -10,10 +10,11 @@ export { commentText, createNamespaceStatements, createTableFromColumns, dropTab
 export { quoteIdent, quoteTable } from './sql/quote.ts'
 export { buildReplicationOp } from './sql/replication.ts'
 export {
-  countStatements,
+  type ScriptEnd,
   type Statement,
   setAssignments,
   splitStatements,
+  statementSteps,
   stripComments,
   stripLeadingComments,
   versionCommentBody,

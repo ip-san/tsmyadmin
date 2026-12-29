@@ -60,6 +60,7 @@ import { pgDdl } from '../postgres/ddl.ts'
 import { pgExporter } from '../postgres/export.ts'
 import { pgPrepareDdl } from '../postgres/prepare-ddl.ts'
 import { pgUsers } from '../postgres/users.ts'
+import type { Statement } from '../sql/split.ts'
 import {
   AdapterError,
   type DatabaseAdapter,
@@ -88,7 +89,7 @@ export interface FakeAdapterOptions {
   manageAccounts?: boolean
   databases?: Record<string, FakeDatabase>
   /** Hook invoked by executeSql; defaults to echoing a single-row result. */
-  onSql?: (ns: Namespace, sql: string, opts: ExecuteOptions) => StatementResult[]
+  onSql?: (ns: Namespace, sql: string, opts: ExecuteOptions & { statements?: Statement[] }) => StatementResult[]
   /** When set, every method rejects with this error (simulates a dead connection). */
   failWith?: AdapterError
   /** The database the session is connected through (default `information_schema`). */
@@ -746,7 +747,11 @@ export class FakeAdapter implements DatabaseAdapter {
     }
   }
 
-  async executeSql(ns: Namespace, sql: string, opts: ExecuteOptions): Promise<StatementResult[]> {
+  async executeSql(ns: Namespace, sql: string, options: ExecuteOptions): Promise<StatementResult[]> {
+    const { statements: given, ...rest } = options
+    const statements: Statement[] = []
+    for await (const st of given ?? []) statements.push(st)
+    const opts = given ? { ...rest, statements } : rest
     this.record('executeSql', ns, sql, opts)
     const results: StatementResult[] = this.onSql
       ? this.onSql(ns, sql, opts)
@@ -767,6 +772,6 @@ export class FakeAdapter implements DatabaseAdapter {
       else if (/^\s*(?:COMMIT|ROLLBACK|END)\b/i.test(r.sql)) open = false
     }
     opts.onTransactionOpen?.(open)
-    return results
+    return opts.keepResults === false ? [] : results
   }
 }

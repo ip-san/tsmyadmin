@@ -174,7 +174,8 @@ export interface PreparedImport {
     adapter: DatabaseAdapter,
     ns: Namespace,
     queryId: string,
-    onProgress: (done: number, total: number) => void
+    onProgress: (done: number, total: number) => void,
+    signal?: AbortSignal
   ) => Promise<ImportResult>
 }
 
@@ -184,7 +185,7 @@ export async function prepareImport(bytes: Uint8Array, form: ImportForm): Promis
   if (form.format === 'sql') {
     const text = decodeText(data, form.charset)
     return {
-      run: (adapter, ns, queryId, onProgress) =>
+      run: (adapter, ns, queryId, onProgress, signal) =>
         importSql(adapter, ns, text, {
           stopOnError: form.stopOnError === '1',
           ignoreForeignKeys: form.ignoreForeignKeys === '1',
@@ -193,6 +194,7 @@ export async function prepareImport(bytes: Uint8Array, form: ImportForm): Promis
           skip: form.skip,
           queryId,
           onProgress,
+          ...(signal ? { signal } : {}),
         }),
     }
   }
@@ -211,11 +213,18 @@ export function importResponse(
 ): Response {
   // A client that goes away cancels the statement instead of leaving it to run on an abandoned connection.
   const queryId = form.queryId ?? crypto.randomUUID()
+  const gone = new AbortController()
   return ndjsonResponse<ImportEvent>(c, {
     run: async (send) => {
-      const result = await prepared.run(adapter, namespace, queryId, (done, total) => {
-        void send({ type: 'progress', done, total })
-      })
+      const result = await prepared.run(
+        adapter,
+        namespace,
+        queryId,
+        (done, total) => {
+          void send({ type: 'progress', done, total })
+        },
+        gone.signal
+      )
       await send({ type: 'result', result })
     },
     fatal: (err) => ({
@@ -223,6 +232,7 @@ export function importResponse(
       error: err instanceof ImportValidationError ? validationError(err) : toApiError(err).body,
     }),
     onCancel: async () => {
+      gone.abort()
       await adapter.cancelQuery(queryId)
     },
   })

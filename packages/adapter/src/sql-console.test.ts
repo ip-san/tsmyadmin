@@ -148,6 +148,36 @@ describe('running a script', () => {
     expect(results.map((x) => (x.kind === 'rows' ? x.result.rows.length : -1))).toEqual([0, 0])
   })
 
+  it('takes statements that are still being read, stops reading at an error, and returns nothing when told so', async () => {
+    const r = rig({
+      respond: (sql) => {
+        if (sql === 'BAD') throw new AdapterError('QUERY_FAILED', 'no')
+        return rows(1)
+      },
+    })
+    const read: string[] = []
+    async function* statements() {
+      for (const sql of ['SELECT 1', 'BAD', 'SELECT 2']) {
+        read.push(sql)
+        yield { sql, line: 1 }
+      }
+    }
+    const seen: [string, number | undefined, number][] = []
+    const results = await r.runner.execute(ns, '', {
+      ...EXEC,
+      stopOnError: true,
+      statements: statements(),
+      keepResults: false,
+      onResult: (res, index) => void seen.push([res.kind, res.statement, index]),
+    })
+    expect(results).toEqual([])
+    expect(seen).toEqual([
+      ['rows', 0, 0],
+      ['error', 1, 1],
+    ])
+    expect(read).toEqual(['SELECT 1', 'BAD'])
+  })
+
   it('says what the server printed when a statement fails, and stops there when told to', async () => {
     const r = rig({
       respond: (sql) => {
