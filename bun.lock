@@ -30,7 +30,7 @@
     },
     "apps/api": {
       "name": "@tsmyadmin/api",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "@hono/bun": "^1.0.3",
         "@hono/zod-validator": "^0.9.3",
@@ -50,7 +50,7 @@
     },
     "apps/web": {
       "name": "@tsmyadmin/web",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "@codemirror/lang-sql": "^6.10.0",
         "@codemirror/language": "^6.13.1",
@@ -86,7 +86,7 @@
     },
     "packages/adapter": {
       "name": "@tsmyadmin/adapter",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "@tsmyadmin/shared": "workspace:*",
         "mysql2": "^3.27.0",
@@ -100,7 +100,7 @@
     },
     "packages/shared": {
       "name": "@tsmyadmin/shared",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "zod": "^4.6.7",
       },
