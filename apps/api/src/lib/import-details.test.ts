@@ -186,6 +186,12 @@ describe('importSql: the script that is sent', () => {
     ])
     // The line of the COMMIT is its line in the script.
     expect(lastScript(a).split('\n')[7]).toBe('COMMIT;')
+    // Also where the file ends under a delimiter of its own, which takes a line more to undo.
+    const b = scripted()
+    await importSql(b, ns, 'DELIMITER //\nCALL p()', opts({ singleTransaction: true }))
+    const commit = sent(b).at(-1)
+    expect(commit?.sql).toBe('COMMIT')
+    expect(lastScript(b).split('\n')[(commit?.line ?? 0) - 1]).toBe('COMMIT;')
   })
 
   it('uses the other dialect’s words for them, and has no setting for a zero key', async () => {

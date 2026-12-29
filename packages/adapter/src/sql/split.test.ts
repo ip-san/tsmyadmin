@@ -344,5 +344,6 @@ describe('statementSteps', () => {
     const steps = [...statementSteps(long, 'mysql')]
     expect(steps.filter((s) => s === null).length).toBeGreaterThan(5)
     expect(steps.filter((s) => s !== null)).toEqual([{ sql: long, line: 1 }])
+    expect(splitStatements(long, 'mysql')).toEqual([{ sql: long, line: 1 }])
   })
 })
