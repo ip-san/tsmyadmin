@@ -63,17 +63,50 @@ export function bitLiteral(value: InputCell): string {
   return `X'${hex.length % 2 === 0 ? hex : `0${hex}`}'`
 }
 
+type Condition = Pick<Filter, 'column' | 'op' | 'value' | 'values'>
+type Bind = (value: InputCell) => string
+
+/** IN / NOT IN over a list, or BETWEEN over two values, each typed as the column. */
+function listCondition(hooks: ConditionHooks, col: string, f: Condition, type: string, bind: Bind): string {
+  const op = FILTER_SQL[f.op]
+  const values = f.values ?? []
+  const between = f.op === 'between' || f.op === 'not_between'
+  if (between ? values.length !== 2 : values.length === 0)
+    throw new AdapterError(
+      'VALIDATION',
+      `Filter "${f.op}" on ${f.column} takes ${between ? 'two values' : 'at least one value'}`
+    )
+  const typed = values.map((v) => hooks.keyParam(bind(v), type))
+  return between ? `${col} ${op} ${typed[0]} AND ${typed[1]}` : `${col} ${op} (${typed.join(', ')})`
+}
+
+/** A match on the column's text form (LIKE, a regular expression); null for an operator that is none. */
+function textCondition(
+  d: Dialect,
+  cols: { col: string; textCol: string },
+  op: Filter['op'],
+  value: InputCell,
+  bind: Bind
+): string | null {
+  const { col, textCol } = cols
+  if (op === 'contains' || op === 'starts_with') {
+    // The user's text is matched literally: LIKE metacharacters are escaped, wildcards added here.
+    const text = escapeLike(String(value ?? ''))
+    const pattern = op === 'contains' ? `%${text}%` : `${text}%`
+    return `${textCol} LIKE ${bind(pattern)} ESCAPE '!'`
+  }
+  if (op === 'like' || op === 'not_like') return `${textCol} ${FILTER_SQL[op]} ${bind(value)}`
+  if (op !== 'regexp' && op !== 'not_regexp') return null
+  return d === 'postgres'
+    ? `${textCol} ${op === 'regexp' ? '~' : '!~'} ${bind(value)}`
+    : `${col} ${FILTER_SQL[op]} ${bind(value)}`
+}
+
 /**
  * One condition on one column, shared by the browse filter and the query builder. `bind` turns a value into
  * SQL text: a placeholder for browsing, a quoted literal for a statement the user will edit in the SQL tab.
  */
-export function conditionSql(
-  hooks: ConditionHooks,
-  col: string,
-  f: Pick<Filter, 'column' | 'op' | 'value' | 'values'>,
-  type: string,
-  bind: (value: InputCell) => string
-): string {
+export function conditionSql(hooks: ConditionHooks, col: string, f: Condition, type: string, bind: Bind): string {
   const d = hooks.dialect
   const op = FILTER_SQL[f.op]
   if (f.op === 'is_null' || f.op === 'is_not_null') return `${col} ${op}`
@@ -81,31 +114,12 @@ export function conditionSql(
   // INT compared with '' would convert '' to 0; CONCAT gives the text ('0') instead, and keeps NULL as NULL.
   const textCol = d === 'postgres' ? `${col}::text` : col
   if (f.op === 'empty' || f.op === 'not_empty') return `${d === 'mysql' ? `CONCAT(${col})` : textCol} ${op} ''`
-  if (LIST_OPS.has(f.op)) {
-    const values = f.values ?? []
-    const between = f.op === 'between' || f.op === 'not_between'
-    if (between ? values.length !== 2 : values.length === 0)
-      throw new AdapterError(
-        'VALIDATION',
-        `Filter "${f.op}" on ${f.column} takes ${between ? 'two values' : 'at least one value'}`
-      )
-    const typed = values.map((v) => hooks.keyParam(bind(v), type))
-    return between ? `${col} ${op} ${typed[0]} AND ${typed[1]}` : `${col} ${op} (${typed.join(', ')})`
-  }
+  if (LIST_OPS.has(f.op)) return listCondition(hooks, col, f, type, bind)
   if (f.value === undefined) throw new AdapterError('VALIDATION', `Filter "${f.op}" on ${f.column} requires a value`)
-  if (f.op === 'contains' || f.op === 'starts_with') {
-    // The user's text is matched literally: LIKE metacharacters are escaped, wildcards added here.
-    const text = escapeLike(String(f.value ?? ''))
-    const pattern = f.op === 'contains' ? `%${text}%` : `${text}%`
-    return `${textCol} LIKE ${bind(pattern)} ESCAPE '!'`
-  }
-  if (f.op === 'like' || f.op === 'not_like') return `${textCol} ${op} ${bind(f.value)}`
-  if (f.op === 'regexp' || f.op === 'not_regexp')
-    return d === 'postgres'
-      ? `${textCol} ${f.op === 'regexp' ? '~' : '!~'} ${bind(f.value)}`
-      : `${col} ${op} ${bind(f.value)}`
   // Comparisons use the column's own type (FLOAT 0.1 is not the DOUBLE literal 0.1; BIT is not a hex string).
-  return `${col} ${op} ${hooks.keyParam(bind(f.value), type)}`
+  return (
+    textCondition(d, { col, textCol }, f.op, f.value, bind) ?? `${col} ${op} ${hooks.keyParam(bind(f.value), type)}`
+  )
 }
 
 export function buildWhere(

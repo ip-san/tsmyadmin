@@ -160,19 +160,10 @@ export class ConfigError extends Error {
   }
 }
 
-export function loadConfig(env: Record<string, string | undefined>): AppConfig {
-  // `.env.example` ships optional variables as `NAME=`; an empty value means "unset", not the empty string.
-  // TSMYADMIN_ALLOWED_HOSTS is the one exception: empty means "no default hosts, presets only" (docs/deployment.md).
-  const present = Object.fromEntries(
-    Object.entries(env).filter(([k, v]) => v !== '' || k === 'TSMYADMIN_ALLOWED_HOSTS')
-  )
-  if (present.API_PORT === undefined && present.PORT !== undefined) present.API_PORT = present.PORT
-  const parsed = EnvSchema.safeParse(present)
-  if (!parsed.success) {
-    throw new ConfigError(formatIssues(parsed.error))
-  }
-  const e = parsed.data
-  const isProd = e.NODE_ENV === 'production'
+type Env = z.infer<typeof EnvSchema>
+
+/** Where sessions are kept, and what needs them kept: checked together, since two-factor secrets and passkeys live there. */
+function sessionSettings(e: Env, isProd: boolean): Pick<AppConfig, 'sessionStore' | 'require2fa' | 'passkey'> {
   if (isProd && e.SESSION_SECRET.length < 32) {
     throw new ConfigError('SESSION_SECRET must be set to at least 32 characters in production')
   }
@@ -188,6 +179,11 @@ export function loadConfig(env: Record<string, string | undefined>): AppConfig {
   if (sessionStore === 'redis' && !e.REDIS_URL) {
     throw new ConfigError('REDIS_URL must be set when SESSION_STORE=redis')
   }
+  return { sessionStore, require2fa, passkey }
+}
+
+/** The lists of hosts: the servers offered, where the API may connect, where it must use TLS, and whose images a cell may show. */
+function hostSettings(e: Env): Pick<AppConfig, 'servers' | 'allowedHosts' | 'imageHosts'> & { tlsHosts: string[] } {
   const servers = parseServers(e.TSMYADMIN_SERVERS)
   // Presets allow exactly their own host:port (not every port on that host).
   const allowedHosts = [...new Set([...csv(e.TSMYADMIN_ALLOWED_HOSTS), ...servers.map(presetEntry)])]
@@ -211,6 +207,11 @@ export function loadConfig(env: Record<string, string | undefined>): AppConfig {
       `TSMYADMIN_IMAGE_HOSTS: invalid entry ${badImageHosts.join(', ')} (expected host or *.host, optionally with :port)`
     )
   }
+  return { servers, allowedHosts, tlsHosts, imageHosts }
+}
+
+/** Docker container discovery: for development only, and signing in to the containers needs it on. */
+function dockerSettings(e: Env, isProd: boolean): AppConfig['dockerDiscovery'] {
   if (isProd && e.TSMYADMIN_DOCKER_DISCOVERY === '1') {
     throw new ConfigError(
       'TSMYADMIN_DOCKER_DISCOVERY is for development only (it reads the Docker socket); it cannot be used with NODE_ENV=production'
@@ -221,6 +222,40 @@ export function loadConfig(env: Record<string, string | undefined>): AppConfig {
       'TSMYADMIN_DOCKER_LOGIN needs TSMYADMIN_DOCKER_DISCOVERY=1 (it signs in to the containers discovery finds)'
     )
   }
+  if (e.TSMYADMIN_DOCKER_DISCOVERY !== '1') return null
+  return {
+    socketPath: e.TSMYADMIN_DOCKER_SOCKET,
+    connectHost: e.TSMYADMIN_DOCKER_CONNECT_HOST,
+    login: e.TSMYADMIN_DOCKER_LOGIN === '1',
+  }
+}
+
+/** When MySQL may be asked for its public key: as set, else only on a loopback connection in production. */
+function keyRetrieval(e: Env, isProd: boolean): AppConfig['dbTransport']['keyRetrieval'] {
+  if (e.TSMYADMIN_MYSQL_KEY_RETRIEVAL === undefined) return isProd ? 'loopback' : 'always'
+  return e.TSMYADMIN_MYSQL_KEY_RETRIEVAL === '1' ? 'always' : 'never'
+}
+
+const trustProxy = (value: Env['TRUST_PROXY']): AppConfig['trustProxy'] =>
+  value === '0' ? 'none' : value === 'cloudflare' ? 'cloudflare' : 'forwarded'
+
+export function loadConfig(env: Record<string, string | undefined>): AppConfig {
+  // `.env.example` ships optional variables as `NAME=`; an empty value means "unset", not the empty string.
+  // TSMYADMIN_ALLOWED_HOSTS is the one exception: empty means "no default hosts, presets only" (docs/deployment.md).
+  const present = Object.fromEntries(
+    Object.entries(env).filter(([k, v]) => v !== '' || k === 'TSMYADMIN_ALLOWED_HOSTS')
+  )
+  if (present.API_PORT === undefined && present.PORT !== undefined) present.API_PORT = present.PORT
+  const parsed = EnvSchema.safeParse(present)
+  if (!parsed.success) {
+    throw new ConfigError(formatIssues(parsed.error))
+  }
+  const e = parsed.data
+  const isProd = e.NODE_ENV === 'production'
+  // In this order: the first thing wrong is the one the start-up error names.
+  const { sessionStore, require2fa, passkey } = sessionSettings(e, isProd)
+  const { servers, allowedHosts, tlsHosts, imageHosts } = hostSettings(e)
+  const dockerDiscovery = dockerSettings(e, isProd)
   return {
     isProd,
     require2fa,
@@ -234,17 +269,10 @@ export function loadConfig(env: Record<string, string | undefined>): AppConfig {
     dbTransport: {
       tlsHosts,
       tlsCa: e.TSMYADMIN_DB_TLS_CA ? readCa(e.TSMYADMIN_DB_TLS_CA) : undefined,
-      keyRetrieval:
-        e.TSMYADMIN_MYSQL_KEY_RETRIEVAL === undefined
-          ? isProd
-            ? 'loopback'
-            : 'always'
-          : e.TSMYADMIN_MYSQL_KEY_RETRIEVAL === '1'
-            ? 'always'
-            : 'never',
+      keyRetrieval: keyRetrieval(e, isProd),
     },
     loginRateLimit: { max: e.LOGIN_RATE_LIMIT, windowMs: e.LOGIN_RATE_WINDOW_SECONDS * 1000 },
-    trustProxy: e.TRUST_PROXY === '0' ? 'none' : e.TRUST_PROXY === 'cloudflare' ? 'cloudflare' : 'forwarded',
+    trustProxy: trustProxy(e.TRUST_PROXY),
     logFormat: e.LOG_FORMAT ?? (isProd ? 'json' : 'pretty'),
     sessionStore,
     sessionDbPath: e.SESSION_DB_PATH,
@@ -255,14 +283,7 @@ export function loadConfig(env: Record<string, string | undefined>): AppConfig {
     dbMaxActive: e.TSMYADMIN_DB_MAX_ACTIVE,
     sessionMaxPerIdentity: e.SESSION_MAX_PER_IDENTITY,
     imageHosts,
-    dockerDiscovery:
-      e.TSMYADMIN_DOCKER_DISCOVERY === '1'
-        ? {
-            socketPath: e.TSMYADMIN_DOCKER_SOCKET,
-            connectHost: e.TSMYADMIN_DOCKER_CONNECT_HOST,
-            login: e.TSMYADMIN_DOCKER_LOGIN === '1',
-          }
-        : null,
+    dockerDiscovery,
   }
 }
 

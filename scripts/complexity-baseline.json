@@ -1,10 +1,6 @@
 {
   "limit": 15,
   "files": {
-    "apps/api/src/config.ts": {
-      "worst": 37,
-      "excess": 22
-    },
     "apps/api/src/lib/audit.ts": {
       "worst": 22,
       "excess": 10
@@ -341,10 +337,6 @@
       "worst": 18,
       "excess": 3
     },
-    "packages/adapter/src/mysql/explain.ts": {
-      "worst": 29,
-      "excess": 21
-    },
     "packages/adapter/src/mysql/introspect.ts": {
       "worst": 23,
       "excess": 12
@@ -393,10 +385,6 @@
       "worst": 26,
       "excess": 11
     },
-    "packages/adapter/src/sql/conditions.ts": {
-      "worst": 35,
-      "excess": 20
-    },
     "packages/adapter/src/sql/ddl-common.ts": {
       "worst": 21,
       "excess": 6
@@ -404,14 +392,6 @@
     "packages/adapter/src/sql/delete-impact.ts": {
       "worst": 25,
       "excess": 10
-    },
-    "packages/adapter/src/sql/insert.ts": {
-      "worst": 30,
-      "excess": 15
-    },
-    "packages/adapter/src/sql/join-plan.ts": {
-      "worst": 28,
-      "excess": 13
     },
     "packages/adapter/src/sql/literal.ts": {
       "worst": 18,
