@@ -92,6 +92,26 @@ export { MAX_BINARY_BYTES }
 export const READ_CELL_MAX_BYTES = 64 * 1024 * 1024
 
 /** Exact COUNT(*) unless the catalog says the table is large (callers pass null when the browse is filtered). */
+/** A sort or filter on a column the table does not have is refused before any SQL is built. */
+function refuseUnknownColumns(schema: TableSchema, opts: BrowseOptions): void {
+  const known = new Set(schema.columns.map((c) => c.name))
+  for (const s of opts.sort)
+    if (!known.has(s.column)) throw new AdapterError('NOT_FOUND', `Unknown column: ${s.column}`)
+  for (const f of opts.filters)
+    if (!known.has(f.column)) throw new AdapterError('NOT_FOUND', `Unknown column: ${f.column}`)
+}
+
+/**
+ * The total a bounded COUNT answered (a number, or a string from a driver that keeps big counts as text): exact, or
+ * the threshold as a lower bound when the count ran past it. Unknown (null) for anything that is not a number.
+ */
+function boundedTotal(cell: unknown): { total: number | null; count: 'exact' | 'lower_bound' } {
+  const counted = typeof cell === 'number' ? cell : typeof cell === 'string' ? Number(cell) : null
+  const total = counted !== null && Number.isFinite(counted) ? counted : null
+  const bounded = total !== null && total > EXACT_COUNT_MAX_ROWS
+  return { total: bounded ? EXACT_COUNT_MAX_ROWS : total, count: bounded ? 'lower_bound' : 'exact' }
+}
+
 export function countMode(estimate: number | null, threshold = EXACT_COUNT_MAX_ROWS): 'exact' | 'estimate' {
   return estimate !== null && estimate > threshold ? 'estimate' : 'exact'
 }
@@ -361,11 +381,7 @@ export abstract class BaseAdapter implements DatabaseAdapter {
 
   async browseRows(ns: Namespace, table: string, opts: BrowseOptions): Promise<BrowseResult> {
     const schema = await this.describeTable(ns, table)
-    const known = new Set(schema.columns.map((c) => c.name))
-    for (const s of opts.sort)
-      if (!known.has(s.column)) throw new AdapterError('NOT_FOUND', `Unknown column: ${s.column}`)
-    for (const f of opts.filters)
-      if (!known.has(f.column)) throw new AdapterError('NOT_FOUND', `Unknown column: ${f.column}`)
+    refuseUnknownColumns(schema, opts)
 
     const d = this.dialect
     const key = this.resolveRowKey(schema)
@@ -436,17 +452,11 @@ export abstract class BaseAdapter implements DatabaseAdapter {
         }
       }
       const count = firstResult(await conn.query(countSql, countParams.values))
-      const totalCell = count.rows[0]?.[0]
-      const counted =
-        typeof totalCell === 'number' ? totalCell : typeof totalCell === 'string' ? Number(totalCell) : null
-      const total = counted !== null && Number.isFinite(counted) ? counted : null
-      const bounded = total !== null && total > EXACT_COUNT_MAX_ROWS
       return {
         columns: data.columns,
         rows: data.rows,
         truncated: false,
-        total: bounded ? EXACT_COUNT_MAX_ROWS : total,
-        count: bounded ? 'lower_bound' : 'exact',
+        ...boundedTotal(count.rows[0]?.[0]),
         keyKind: key.keyKind,
         keyColumns: key.keyColumns,
         foreignKeys: schema.foreignKeys,
