@@ -79,40 +79,43 @@ const ATTR = /([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g
  * times would make a lazy pattern rescan the rest of the file each time.
  */
 function* xmlEvents(xml: string): Generator<XmlEvent> {
-  let i = 0
-  while (i < xml.length) {
-    if (xml[i] !== '<') {
-      const next = xml.indexOf('<', i)
-      const end = next < 0 ? xml.length : next
-      yield { type: 'text', text: decodeEntities(xml.slice(i, end)) }
-      i = end
-      continue
-    }
-    const past = pastMarkup(xml, i)
-    if (past !== null) {
-      i = past
-      continue
-    }
-    if (xml.startsWith('<![CDATA[', i)) {
-      const end = xml.indexOf(']]>', i + 9)
-      yield { type: 'text', text: xml.slice(i + 9, end < 0 ? xml.length : end) }
-      i = end < 0 ? xml.length : end + 3
-      continue
-    }
-    TAG.lastIndex = i
-    const tag = TAG.exec(xml)
-    // Where the next piece starts is settled before the events go out: the pattern is shared, and whoever takes an
-    // event may read another document.
-    if (!tag) {
-      i++
-      continue
-    }
-    i = TAG.lastIndex
-    const event = tagEvent(tag)
+  const at = { i: 0 }
+  while (at.i < xml.length) {
+    // Where the next piece starts is settled before its events go out: the tag pattern is shared, and whoever takes
+    // an event may read another document.
+    const event = eventAt(xml, at)
+    if (event === null) continue
     yield event
     if (selfClosed(event)) yield { type: 'end', name: event.name }
   }
 }
+
+/** The event of the piece that starts at `at.i` (null for one that is skipped), moving `at.i` past the piece. */
+function eventAt(xml: string, at: { i: number }): XmlEvent | null {
+  const i = at.i
+  if (xml[i] !== '<') {
+    const end = endOf(xml.indexOf('<', i), xml)
+    at.i = end
+    return { type: 'text', text: decodeEntities(xml.slice(i, end)) }
+  }
+  const past = pastMarkup(xml, i)
+  if (past !== null) {
+    at.i = past
+    return null
+  }
+  if (xml.startsWith('<![CDATA[', i)) {
+    const end = endOf(xml.indexOf(']]>', i + 9), xml)
+    at.i = Math.min(end + 3, xml.length)
+    return { type: 'text', text: xml.slice(i + 9, end) }
+  }
+  TAG.lastIndex = i
+  const tag = TAG.exec(xml)
+  at.i = tag ? TAG.lastIndex : i + 1
+  return tag ? tagEvent(tag) : null
+}
+
+/** A place `indexOf` found, or the end of the document where it found none. */
+const endOf = (found: number, xml: string) => (found < 0 ? xml.length : found)
 
 /** Where what ends with `end` ends, looked for from `from`; the end of the document when it never does. */
 function skipTo(xml: string, from: number, end: string): number {

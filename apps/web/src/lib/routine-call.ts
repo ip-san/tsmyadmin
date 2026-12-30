@@ -6,6 +6,15 @@ export interface RoutineParam {
   type: string
 }
 
+/** How far a bracket moves the nesting depth. */
+const DEPTH = new Map([
+  ['(', 1],
+  ['[', 1],
+  [')', -1],
+  [']', -1],
+])
+const QUOTES = new Set(["'", '"', '`'])
+
 /** Splits at commas outside parentheses and quotes: `a numeric(10,2), b text` is two parts. */
 function splitTopLevel(text: string): string[] {
   const parts: string[] = []
@@ -13,22 +22,15 @@ function splitTopLevel(text: string): string[] {
   let quote = ''
   let current = ''
   for (const ch of text) {
-    if (quote) {
-      current += ch
-      if (ch === quote) quote = ''
-    } else if (ch === "'" || ch === '"' || ch === '`') {
-      quote = ch
-      current += ch
-    } else if (ch === '(' || ch === '[') {
-      depth++
-      current += ch
-    } else if (ch === ')' || ch === ']') {
-      depth--
-      current += ch
-    } else if (ch === ',' && depth === 0) {
+    if (ch === ',' && depth === 0 && quote === '') {
       parts.push(current)
       current = ''
-    } else current += ch
+      continue
+    }
+    current += ch
+    if (quote !== '') quote = ch === quote ? '' : quote
+    else if (QUOTES.has(ch)) quote = ch
+    else depth += DEPTH.get(ch) ?? 0
   }
   if (current.trim() !== '') parts.push(current)
   return parts.map((p) => p.trim()).filter((p) => p !== '')
