@@ -30,8 +30,8 @@
       "excess": 27
     },
     "apps/api/src/lib/import-rows.ts": {
-      "worst": 46,
-      "excess": 71
+      "worst": 20,
+      "excess": 5
     },
     "apps/api/src/lib/tracking-log.ts": {
       "worst": 17,

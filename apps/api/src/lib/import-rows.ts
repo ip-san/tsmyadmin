@@ -79,10 +79,6 @@ const ATTR = /([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g
  * times would make a lazy pattern rescan the rest of the file each time.
  */
 function* xmlEvents(xml: string): Generator<XmlEvent> {
-  const skipTo = (from: number, end: string) => {
-    const at = xml.indexOf(end, from)
-    return at < 0 ? xml.length : at + end.length
-  }
   let i = 0
   while (i < xml.length) {
     if (xml[i] !== '<') {
@@ -90,31 +86,58 @@ function* xmlEvents(xml: string): Generator<XmlEvent> {
       const end = next < 0 ? xml.length : next
       yield { type: 'text', text: decodeEntities(xml.slice(i, end)) }
       i = end
-    } else if (xml.startsWith('<!--', i)) i = skipTo(i + 4, '-->')
-    else if (xml.startsWith('<?', i)) i = skipTo(i + 2, '?>')
-    else if (xml.startsWith('<![CDATA[', i)) {
+      continue
+    }
+    const past = pastMarkup(xml, i)
+    if (past !== null) {
+      i = past
+      continue
+    }
+    if (xml.startsWith('<![CDATA[', i)) {
       const end = xml.indexOf(']]>', i + 9)
       yield { type: 'text', text: xml.slice(i + 9, end < 0 ? xml.length : end) }
       i = end < 0 ? xml.length : end + 3
-    } else if (xml.startsWith('<!', i)) i = skipTo(i + 2, '>')
-    else {
-      TAG.lastIndex = i
-      const m = TAG.exec(xml)
-      if (!m) {
-        i++
-        continue
-      }
-      const name = m[2] as string
-      if (m[1] === '/') yield { type: 'end', name }
-      else {
-        const attrs: Record<string, string> = {}
-        for (const a of (m[3] ?? '').matchAll(ATTR)) attrs[a[1] as string] = decodeEntities(a[2] ?? a[3] ?? '')
-        yield { type: 'start', name, attrs, selfClosing: m[4] === '/' }
-        if (m[4] === '/') yield { type: 'end', name }
-      }
-      i = TAG.lastIndex
+      continue
     }
+    TAG.lastIndex = i
+    const tag = TAG.exec(xml)
+    // Where the next piece starts is settled before the events go out: the pattern is shared, and whoever takes an
+    // event may read another document.
+    if (!tag) {
+      i++
+      continue
+    }
+    i = TAG.lastIndex
+    const event = tagEvent(tag)
+    yield event
+    if (selfClosed(event)) yield { type: 'end', name: event.name }
   }
+}
+
+/** Where what ends with `end` ends, looked for from `from`; the end of the document when it never does. */
+function skipTo(xml: string, from: number, end: string): number {
+  const at = xml.indexOf(end, from)
+  return at < 0 ? xml.length : at + end.length
+}
+
+/** Where a comment, a processing instruction or a declaration that starts at `i` ends; null when none starts there. */
+function pastMarkup(xml: string, i: number): number | null {
+  if (xml.startsWith('<!--', i)) return skipTo(xml, i + 4, '-->')
+  if (xml.startsWith('<?', i)) return skipTo(xml, i + 2, '?>')
+  if (xml.startsWith('<![CDATA[', i)) return null
+  return xml.startsWith('<!', i) ? skipTo(xml, i + 2, '>') : null
+}
+
+const selfClosed = (event: XmlEvent): event is XmlEvent & { type: 'start' } =>
+  event.type === 'start' && event.selfClosing
+
+/** The event of one tag: its end, or its start (a tag that closes itself ends right after). */
+function tagEvent(m: RegExpExecArray): XmlEvent {
+  const name = m[2] as string
+  if (m[1] === '/') return { type: 'end', name }
+  const attrs: Record<string, string> = {}
+  for (const a of (m[3] ?? '').matchAll(ATTR)) attrs[a[1] as string] = decodeEntities(a[2] ?? a[3] ?? '')
+  return { type: 'start', name, attrs, selfClosing: m[4] === '/' }
 }
 
 /** Adds `value` to a row `times` times, up to the most cells a row may have. */
@@ -366,52 +389,76 @@ interface XmlRow {
   cells: Map<string, RowCell>
 }
 
+/** What is open while an XML export is read: the table, the row and the column an event belongs to. */
+class XmlReader {
+  /** The tables that had a row so far: one without a name is numbered after them. */
+  readonly seen = new Set<string>()
+  table = ''
+  private direct: Map<string, RowCell> | null = null
+  private rowCells: Map<string, RowCell> | null = null
+  private column: { name: string; isNull: boolean; base64: boolean; text: string } | null = null
+  /** This tool's export may hold a table's structure (its columns as `<column>` elements): not rows. */
+  private inStructure = false
+
+  /** Takes one event; gives the cells of the row it ended, if it ended one. */
+  take(e: XmlEvent): Map<string, RowCell> | null {
+    if (e.type === 'text') {
+      if (this.column) this.column.text += e.text
+      return null
+    }
+    if (e.name === 'structure') {
+      this.inStructure = e.type === 'start'
+      return null
+    }
+    if (e.type === 'start') {
+      this.open(e.name, e.attrs)
+      return null
+    }
+    return this.close(e.name)
+  }
+
+  private open(name: string, attrs: Record<string, string>): void {
+    if (name === 'table') {
+      this.table = attrs.name ?? `table${this.seen.size + 1}`
+      this.direct = new Map()
+    } else if (name === 'row') this.rowCells = new Map()
+    else if (name === 'column' && attrs.name !== undefined && !this.inStructure)
+      this.column = { name: attrs.name, isNull: attrs.null === 'true', base64: attrs.encoding === 'base64', text: '' }
+  }
+
+  private close(name: string): Map<string, RowCell> | null {
+    const column = this.column
+    if (name === 'column' && column) {
+      const target = this.rowCells ?? this.direct
+      target?.set(column.name, column.isNull ? null : column.base64 ? { base64: column.text.trim() } : column.text)
+      this.column = null
+      return null
+    }
+    if (name === 'row') {
+      const ended = this.rowCells
+      this.rowCells = null
+      return ended
+    }
+    if (name !== 'table') return null
+    // A `<table>` that holds `<row>` elements has no columns of its own: only phpMyAdmin's form does.
+    const ended = this.direct && this.direct.size > 0 ? this.direct : null
+    this.direct = null
+    return ended
+  }
+}
+
 /** The rows of every table of an XML export, in the order of the file. */
 function* xmlRows(xml: string, options: ReadOptions): Generator<XmlRow | null> {
   const skipBlank = options.skipBlank !== false
-  /** The tables that had a row so far: one without a name is numbered after them. */
-  const seen = new Set<string>()
-  let table = ''
-  let direct: Map<string, RowCell> | null = null
-  let rowCells: Map<string, RowCell> | null = null
-  let column: { name: string; isNull: boolean; base64: boolean; text: string } | null = null
+  const reader = new XmlReader()
   let line = 0
-  // This tool's export may hold a table's structure (its columns as `<column>` elements): not rows.
-  let inStructure = false
   let events = 0
   for (const e of xmlEvents(xml)) {
     if (++events % STEP === 0) yield null
-    let ended: Map<string, RowCell> | null = null
-    if (e.type === 'text') {
-      if (column) column.text += e.text
-    } else if (e.name === 'structure') inStructure = e.type === 'start'
-    else if (e.type === 'start') {
-      if (e.name === 'table') {
-        table = e.attrs.name ?? `table${seen.size + 1}`
-        direct = new Map()
-      } else if (e.name === 'row') rowCells = new Map()
-      else if (e.name === 'column' && e.attrs.name !== undefined && !inStructure)
-        column = {
-          name: e.attrs.name,
-          isNull: e.attrs.null === 'true',
-          base64: e.attrs.encoding === 'base64',
-          text: '',
-        }
-    } else if (e.name === 'column' && column) {
-      const target = rowCells ?? direct
-      target?.set(column.name, column.isNull ? null : column.base64 ? { base64: column.text.trim() } : column.text)
-      column = null
-    } else if (e.name === 'row') {
-      ended = rowCells
-      rowCells = null
-    } else if (e.name === 'table') {
-      // A `<table>` that holds `<row>` elements has no columns of its own: only phpMyAdmin's form does.
-      if (direct && direct.size > 0) ended = direct
-      direct = null
-    }
+    const ended = reader.take(e)
     if (ended && (ended.size > 0 || !skipBlank)) {
-      seen.add(table)
-      yield { table, line: ++line, cells: ended }
+      reader.seen.add(reader.table)
+      yield { table: reader.table, line: ++line, cells: ended }
     }
   }
 }
@@ -469,63 +516,88 @@ function* linesOf(text: string): Generator<string> {
   yield text.slice(from)
 }
 
+type WikiTable = { name: string; header: string[] | null }
+
+/** What is open while MediaWiki markup is read: the table and the row a line belongs to. */
+class WikiReader {
+  private table: WikiTable | null = null
+  private row: RowCell[] | null = null
+  private headerRow: string[] | null = null
+  private rowLine = 0
+
+  constructor(
+    private readonly tables: WikiTable[],
+    private readonly skipBlank: boolean
+  ) {}
+
+  /** Ends the row being read: the row, where it is one of the table's. */
+  private finish(): TableRow | null {
+    const cells = this.row
+    const names = this.headerRow
+    this.row = null
+    this.headerRow = null
+    if (names && this.table && !this.table.header) this.table.header = names
+    else if (this.table && cells && (cells.length > 0 || !this.skipBlank))
+      return { table: this.tables.length - 1, row: { line: this.rowLine, cells } }
+    return null
+  }
+
+  /** Takes one line; gives what it ended (a row, or null for a row that is none), or undefined when it ended nothing. */
+  take(line: string, number: number): TableRow | null | undefined {
+    if (line.startsWith('{|')) {
+      this.table = { name: `table${this.tables.length + 1}`, header: null }
+      this.tables.push(this.table)
+      this.row = null
+      this.headerRow = null
+      return undefined
+    }
+    const table = this.table
+    if (!table) return undefined
+    if (line.startsWith('|}')) {
+      const ended = this.finish()
+      this.table = null
+      return ended
+    }
+    if (line.startsWith('|+')) table.name = String(wikiText(line.slice(2)) ?? table.name)
+    else if (line.startsWith('|-')) {
+      const ended = this.finish()
+      this.row = []
+      this.rowLine = number
+      return ended
+    } else this.cells(line, number)
+    return undefined
+  }
+
+  /** A line of header cells, of cells, or of a cell's text going on. */
+  private cells(line: string, number: number): void {
+    if (line.startsWith('!')) {
+      const names = line.slice(1).split('!!')
+      this.headerRow = [...(this.headerRow ?? []), ...names.map((p) => String(wikiText(wikiCell(p)) ?? ''))]
+      this.row ??= []
+      this.rowLine ||= number
+    } else if (line.startsWith('|')) {
+      this.row ??= []
+      if (this.rowLine === 0 || this.row.length === 0) this.rowLine = number
+      for (const p of line.slice(1).split('||')) this.row.push(wikiText(wikiCell(p)))
+    } else if (this.row && this.row.length > 0 && line !== '') {
+      // A cell's text goes on over several lines.
+      const last: RowCell | undefined = this.row.at(-1)
+      this.row[this.row.length - 1] = typeof last === 'string' ? `${last}\n${wikiText(line) as string}` : wikiText(line)
+    }
+  }
+}
+
 /**
  * The rows of every table of MediaWiki markup, in the order of the file. `tables` takes the tables as they open; their
  * names and headers are complete only at the end.
  */
-function* wikiRows(
-  text: string,
-  options: ReadOptions,
-  tables: { name: string; header: string[] | null }[]
-): Generator<TableRow | null> {
-  const skipBlank = options.skipBlank !== false
-  let table: { name: string; header: string[] | null } | null = null
-  let row: RowCell[] | null = null
-  let headerRow: string[] | null = null
-  let rowLine = 0
-  /** Ends the row being read: the row, where it is one of the table's. */
-  const finish = (): TableRow | null => {
-    const cells = row
-    const names = headerRow
-    row = null
-    headerRow = null
-    if (names && table && !table.header) table.header = names
-    else if (table && cells && (cells.length > 0 || !skipBlank))
-      return { table: tables.length - 1, row: { line: rowLine, cells } }
-    return null
-  }
+function* wikiRows(text: string, options: ReadOptions, tables: WikiTable[]): Generator<TableRow | null> {
+  const reader = new WikiReader(tables, options.skipBlank !== false)
   let number = 0
   for (const raw of linesOf(text)) {
     if (++number % STEP === 0) yield null
-    const line = raw.trimEnd()
-    if (line.startsWith('{|')) {
-      table = { name: `table${tables.length + 1}`, header: null }
-      tables.push(table)
-      row = null
-      headerRow = null
-    } else if (!table) continue
-    else if (line.startsWith('|}')) {
-      yield finish()
-      table = null
-    } else if (line.startsWith('|+')) table.name = String(wikiText(line.slice(2)) ?? table.name)
-    else if (line.startsWith('|-')) {
-      yield finish()
-      row = []
-      rowLine = number
-    } else if (line.startsWith('!')) {
-      const names = line.slice(1).split('!!')
-      headerRow = [...(headerRow ?? []), ...names.map((p) => String(wikiText(wikiCell(p)) ?? ''))]
-      row ??= []
-      rowLine ||= number
-    } else if (line.startsWith('|')) {
-      row ??= []
-      if (rowLine === 0 || row.length === 0) rowLine = number
-      for (const p of line.slice(1).split('||')) row.push(wikiText(wikiCell(p)))
-    } else if (row && row.length > 0 && line !== '') {
-      // A cell's text goes on over several lines.
-      const last: RowCell | undefined = row.at(-1)
-      row[row.length - 1] = typeof last === 'string' ? `${last}\n${wikiText(line) as string}` : wikiText(line)
-    }
+    const ended = reader.take(raw.trimEnd(), number)
+    if (ended !== undefined) yield ended
   }
 }
 
