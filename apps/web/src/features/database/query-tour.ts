@@ -170,6 +170,24 @@ function keyJoinTelling(step: QueryJoinStep, relation: RelationDef, intent: Inte
   }
 }
 
+/** The columns by their table, each once, in the order first met. */
+function columnsByTable(refs: readonly Ref[]): Map<string, string[]> {
+  const used = new Map<string, string[]>()
+  for (const r of refs) used.set(r.table, unique([...(used.get(r.table) ?? []), r.column]))
+  return used
+}
+
+/** What a join says: along a foreign key whose intent is known, or spelled out (only its hints then). */
+function joinTelling(
+  step: QueryJoinStep,
+  relation: RelationDef | undefined,
+  intent: Intent | undefined,
+  at: JoinContext
+): JoinTelling {
+  if (relation && step.key && intent) return keyJoinTelling(step, relation, intent, at)
+  return { notes: [], said: [], hints: spelledJoinHints(step, at.schemas) }
+}
+
 /** A join spelled out: where the columns looked up have no index. */
 function spelledJoinHints(step: QueryJoinStep, schemas: ReadonlyMap<string, TableSchema>): string[] {
   // The rows looked up are those of the table joined; in a RIGHT JOIN, those of the tables before it.
@@ -295,12 +313,8 @@ export function queryTour({ request, joins, schemas, keys, rows }: QueryTourInpu
   const relations = joins.map((step) => stepRelation(step, keys))
   const drawn = [...keys, ...relations.filter((r): r is RelationDef => r?.name.startsWith(SPELLED) === true)]
   // The columns a scene marks are listed in their boxes.
-  const used = new Map<string, string[]>()
-  const use = (r: Ref) => used.set(r.table, unique([...(used.get(r.table) ?? []), r.column]))
-  for (const c of columns) use(c)
-  for (const c of where.flat()) use(c)
-  for (const step of joins) for (const p of step.on) [p.a, p.b].forEach(use)
-  const diagram = diagramFor(tables, drawn, used)
+  const marked: Ref[] = [...columns, ...where.flat(), ...joins.flatMap((step) => step.on.flatMap((p) => [p.a, p.b]))]
+  const diagram = diagramFor(tables, drawn, columnsByTable(marked))
 
   const scenes: TourScene[] = [
     {
@@ -338,10 +352,7 @@ export function queryTour({ request, joins, schemas, keys, rows }: QueryTourInpu
     const on = step.on.map((p) => `${dotted(p.a)} = ${dotted(p.b)}`).join(t.and)
     const intent = relation && step.key ? keyIntent(relation, schemas.get(relation.table)) : undefined
     running = joinedRows(running, step, relation, intent, rows, nullable)
-    const telling: JoinTelling =
-      relation && step.key && intent
-        ? keyJoinTelling(step, relation, intent, at)
-        : { notes: [], said: [], hints: spelledJoinHints(step, schemas) }
+    const telling = joinTelling(step, relation, intent, at)
     said.push(...telling.said)
     if (step.kind === 'left') nullable.add(step.table)
     if (step.kind === 'right') for (const x of before) nullable.add(x)

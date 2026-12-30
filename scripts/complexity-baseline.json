@@ -1,14 +1,6 @@
 {
   "limit": 15,
   "files": {
-    "apps/api/src/lib/audit.ts": {
-      "worst": 22,
-      "excess": 10
-    },
-    "apps/api/src/lib/docker-discovery.ts": {
-      "worst": 22,
-      "excess": 9
-    },
     "apps/api/src/lib/export-documents.ts": {
       "worst": 16,
       "excess": 1
@@ -16,10 +8,6 @@
     "apps/api/src/lib/export-formats.ts": {
       "worst": 30,
       "excess": 17
-    },
-    "apps/api/src/lib/import-rows.ts": {
-      "worst": 20,
-      "excess": 5
     },
     "apps/api/src/lib/tracking-log.ts": {
       "worst": 17,
@@ -173,10 +161,6 @@
       "worst": 21,
       "excess": 6
     },
-    "apps/web/src/features/database/query-tour.ts": {
-      "worst": 16,
-      "excess": 1
-    },
     "apps/web/src/features/database/QueryBuilder.tsx": {
       "worst": 23,
       "excess": 8
@@ -232,10 +216,6 @@
     "apps/web/src/features/server/ProcessesPage.tsx": {
       "worst": 18,
       "excess": 3
-    },
-    "apps/web/src/features/server/recent-statements.ts": {
-      "worst": 20,
-      "excess": 5
     },
     "apps/web/src/features/server/RecentStatements.tsx": {
       "worst": 21,
@@ -305,10 +285,6 @@
       "worst": 22,
       "excess": 7
     },
-    "apps/web/src/features/users/global-privileges.ts": {
-      "worst": 24,
-      "excess": 9
-    },
     "apps/web/src/features/users/PrivilegesPage.tsx": {
       "worst": 19,
       "excess": 4
@@ -321,21 +297,9 @@
       "worst": 28,
       "excess": 13
     },
-    "apps/web/src/lib/edit-definition.ts": {
-      "worst": 22,
-      "excess": 7
-    },
-    "apps/web/src/lib/enum-values.ts": {
-      "worst": 25,
-      "excess": 10
-    },
     "apps/web/src/lib/preview-flow.ts": {
       "worst": 16,
       "excess": 1
-    },
-    "apps/web/src/lib/routine-call.ts": {
-      "worst": 20,
-      "excess": 5
     },
     "e2e/global-teardown.ts": {
       "worst": 28,
@@ -405,21 +369,9 @@
       "worst": 26,
       "excess": 11
     },
-    "packages/adapter/src/sql/ddl-common.ts": {
-      "worst": 21,
-      "excess": 6
-    },
-    "packages/adapter/src/sql/delete-impact.ts": {
-      "worst": 25,
-      "excess": 10
-    },
     "packages/adapter/src/sql/literal.ts": {
       "worst": 18,
       "excess": 3
-    },
-    "packages/adapter/src/sql/replication.ts": {
-      "worst": 25,
-      "excess": 10
     },
     "packages/adapter/src/sql/split.ts": {
       "worst": 45,

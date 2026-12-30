@@ -93,6 +93,18 @@ function keySummary(key: RowKey): string {
   return key.kind === 'ctid' ? 'ctid' : `${key.kind}(${Object.keys(key.values).join(',')})`
 }
 
+/** A statement run from the SQL console: its text with secrets masked and cut short, and its whole length. */
+function sqlSummary(args: unknown[], dialect: Dialect): { sql: string; sqlLength: number } {
+  const full = String(args[1] ?? '')
+  // A bulk load (an uploaded file) is data, not a statement the operator typed: only its size is logged.
+  const label = (args[2] as { auditLabel?: string } | undefined)?.auditLabel
+  if (label) return { sql: `<${label}>`, sqlLength: full.length }
+  // Only the logged prefix is scanned (a 64 MB import would otherwise block the event loop on regexes);
+  // a secret straddling the cut is truncated together with everything after it.
+  const sql = redactSqlSecrets(full.slice(0, SQL_SUMMARY_MAX * 16), dialect)
+  return { sql: sql.length > SQL_SUMMARY_MAX ? `${sql.slice(0, SQL_SUMMARY_MAX)}…` : sql, sqlLength: full.length }
+}
+
 /** Compact, value-free description of a call: which table, how many rows, which key kind, statement text (truncated). */
 export function summarise(
   method: AuditedMethod,
@@ -121,20 +133,8 @@ export function summarise(
         rows: (args[2] as RowKey[])?.length ?? 0,
         key: (args[2] as RowKey[])?.[0] ? keySummary((args[2] as RowKey[])[0] as RowKey) : undefined,
       }
-    case 'executeSql': {
-      const full = String(args[1] ?? '')
-      // A bulk load (an uploaded file) is data, not a statement the operator typed: only its size is logged.
-      const label = (args[2] as { auditLabel?: string } | undefined)?.auditLabel
-      if (label) return { ...base, sql: `<${label}>`, sqlLength: full.length }
-      // Only the logged prefix is scanned (a 64 MB import would otherwise block the event loop on regexes);
-      // a secret straddling the cut is truncated together with everything after it.
-      const sql = redactSqlSecrets(full.slice(0, SQL_SUMMARY_MAX * 16), dialect)
-      return {
-        ...base,
-        sql: sql.length > SQL_SUMMARY_MAX ? `${sql.slice(0, SQL_SUMMARY_MAX)}…` : sql,
-        sqlLength: full.length,
-      }
-    }
+    case 'executeSql':
+      return { ...base, ...sqlSummary(args, dialect) }
     case 'analyzePlan':
       // A read run to time it: how long it may run is the fact; the statement is the SQL tab's, recorded there.
       return { ...base, sqlLength: String(args[1] ?? '').length, timeoutMs: args[2] }
@@ -211,42 +211,53 @@ export function withAudit(adapter: DatabaseAdapter, who: SessionInfo, logger: Lo
   return new Proxy(adapter, {
     get(target, prop, receiver) {
       const value = Reflect.get(target, prop, receiver)
-      if (typeof prop !== 'string' || !audited.has(prop) || typeof value !== 'function') {
-        return typeof value === 'function' ? value.bind(target) : value
-      }
-      const method = prop as AuditedMethod
-      return async (...args: unknown[]) => {
-        const started = performance.now()
-        const ctx = currentRequest()
-        const fields = {
-          requestId: ctx?.requestId,
-          action: method,
-          dialect: who.dialect,
-          dbHost: `${who.host}:${who.port}`,
-          dbUser: who.user,
-          ...scrub(summarise(method, args, who.dialect), ctx?.redact ?? []),
-        }
-        try {
-          const tally = method === 'executeSql' ? tallyResults(args) : null
-          const result = await (value as (...a: unknown[]) => Promise<unknown>).apply(target, tally?.args ?? args)
-          const outcome = tally?.counts ?? outcomeOf(method, result)
-          logger.log('info', 'audit', { ...fields, ...outcome, ok: true, ms: Math.round(performance.now() - started) })
-          return result
-        } catch (err) {
-          // Only the error class is logged: server messages quote the offending value ("Duplicate entry 'x'").
-          const e = err instanceof AdapterError ? err : null
-          logger.log('warn', 'audit', {
-            ...fields,
-            ok: false,
-            error: e?.code ?? (err instanceof Error ? err.name : 'Error'),
-            ...(e?.nativeCode ? { nativeCode: e.nativeCode } : {}),
-            ms: Math.round(performance.now() - started),
-          })
-          throw err
-        }
-      }
+      if (typeof value !== 'function') return value
+      if (typeof prop !== 'string' || !audited.has(prop)) return value.bind(target)
+      const call = (args: unknown[]) => (value as (...a: unknown[]) => Promise<unknown>).apply(target, args)
+      return auditedCall(prop as AuditedMethod, call, who, logger)
     },
   })
+}
+
+/** What a failed call leaves in the log. Only the error class: server messages quote the offending value ("Duplicate entry 'x'"). */
+function failureFields(err: unknown): Record<string, unknown> {
+  const e = err instanceof AdapterError ? err : null
+  return {
+    ok: false,
+    error: e?.code ?? (err instanceof Error ? err.name : 'Error'),
+    ...(e?.nativeCode ? { nativeCode: e.nativeCode } : {}),
+  }
+}
+
+/** A mutating method, with its call written to the audit log once it has succeeded or failed. */
+function auditedCall(
+  method: AuditedMethod,
+  call: (args: unknown[]) => Promise<unknown>,
+  who: SessionInfo,
+  logger: Logger
+) {
+  return async (...args: unknown[]) => {
+    const started = performance.now()
+    const ctx = currentRequest()
+    const fields = {
+      requestId: ctx?.requestId,
+      action: method,
+      dialect: who.dialect,
+      dbHost: `${who.host}:${who.port}`,
+      dbUser: who.user,
+      ...scrub(summarise(method, args, who.dialect), ctx?.redact ?? []),
+    }
+    try {
+      const tally = method === 'executeSql' ? tallyResults(args) : null
+      const result = await call(tally?.args ?? args)
+      const outcome = tally?.counts ?? outcomeOf(method, result)
+      logger.log('info', 'audit', { ...fields, ...outcome, ok: true, ms: Math.round(performance.now() - started) })
+      return result
+    } catch (err) {
+      logger.log('warn', 'audit', { ...fields, ...failureFields(err), ms: Math.round(performance.now() - started) })
+      throw err
+    }
+  }
 }
 
 /**

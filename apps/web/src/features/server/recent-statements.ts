@@ -33,6 +33,43 @@ function stamp(at: Date): string {
   return `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())} ${two(at.getHours())}:${two(at.getMinutes())}:${two(at.getSeconds())}.${ms}`
 }
 
+type Rows = DiagnosticReport['rows']
+
+/**
+ * MySQL: the general log's rows after `since`, added as they are. Newest first, as the log is read: a statement of
+ * the same instant as `since` is not read twice (it is `>`).
+ */
+function foldLog(history: RecentHistory, rows: Rows, kept: number): RecentHistory {
+  let nextId = history.nextId
+  const fresh: RecentStatement[] = []
+  for (const [time, statement] of rows) {
+    if (time && statement) fresh.push({ id: nextId++, time, statement, runs: 1 })
+  }
+  return {
+    ...history,
+    entries: [...fresh, ...history.entries].slice(0, kept),
+    since: fresh[0]?.time ?? history.since,
+    nextId,
+  }
+}
+
+/**
+ * PostgreSQL: a running call count per statement (pg_stat_statements). The first read only becomes the baseline, and
+ * every later one adds the statements whose count grew, by how much.
+ */
+function foldCounts(history: RecentHistory, rows: Rows, now: Date, kept: number): RecentHistory {
+  let nextId = history.nextId
+  const fresh: RecentStatement[] = []
+  const counts = new Map<string, number>()
+  for (const [statement, runs] of rows) if (statement) counts.set(statement, Number(runs) || 0)
+  const time = stamp(now)
+  for (const [statement, runs] of history.counts === null ? [] : counts) {
+    const before = history.counts?.get(statement) ?? 0
+    if (runs > before) fresh.push({ id: nextId++, time, statement, runs: runs - before })
+  }
+  return { ...history, entries: [...fresh, ...history.entries].slice(0, kept), counts, nextId }
+}
+
 /**
  * Folds one read of the `recentStatements` report into the history, newest first.
  *
@@ -47,28 +84,7 @@ export function foldReport(
   kept = RECENT_KEPT
 ): RecentHistory {
   if (report.status !== 'ok') return history
-  let nextId = history.nextId
-  const fresh: RecentStatement[] = []
-  if (report.columns[0] === 'time') {
-    // Newest first, as the log is read: a statement of the same instant as `since` is not read twice (it is `>`).
-    for (const [time, statement] of report.rows) {
-      if (time && statement) fresh.push({ id: nextId++, time, statement, runs: 1 })
-    }
-    return {
-      ...history,
-      entries: [...fresh, ...history.entries].slice(0, kept),
-      since: fresh[0]?.time ?? history.since,
-      nextId,
-    }
-  }
-  const counts = new Map<string, number>()
-  for (const [statement, runs] of report.rows) if (statement) counts.set(statement, Number(runs) || 0)
-  if (history.counts !== null) {
-    const time = stamp(now)
-    for (const [statement, runs] of counts) {
-      const before = history.counts.get(statement) ?? 0
-      if (runs > before) fresh.push({ id: nextId++, time, statement, runs: runs - before })
-    }
-  }
-  return { ...history, entries: [...fresh, ...history.entries].slice(0, kept), counts, nextId }
+  return report.columns[0] === 'time'
+    ? foldLog(history, report.rows, kept)
+    : foldCounts(history, report.rows, now, kept)
 }

@@ -119,32 +119,43 @@ export interface DockerLogin {
 const YES = /^(1|yes|true|on)$/i
 const first = (env: ReadonlyMap<string, string>, names: readonly string[]) => names.map((n) => env.get(n)).find(Boolean)
 
+/** PostgreSQL's image: the password it was given, or none at all when it trusts everyone. */
+function pgLogin(env: ReadonlyMap<string, string>): DockerLogin | null {
+  const user = env.get('POSTGRES_USER') || 'postgres'
+  const password = env.get('POSTGRES_PASSWORD')
+  if (password) return { user, password }
+  return env.get('POSTGRES_HOST_AUTH_METHOD') === 'trust' ? { user, password: '' } : null
+}
+
+/** The variables an image names its ordinary account with: the user's, and the password's. */
+const ACCOUNT_ENV = [
+  ['MYSQL_USER', 'MYSQL_PASSWORD'],
+  ['MARIADB_USER', 'MARIADB_PASSWORD'],
+] as const
+
+/** MySQL's and MariaDB's images: root when its password is known or empty, else the ordinary account. */
+function mysqlLogin(env: ReadonlyMap<string, string>): DockerLogin | null {
+  const root = first(env, ['MYSQL_ROOT_PASSWORD', 'MARIADB_ROOT_PASSWORD'])
+  if (root) return { user: 'root', password: root }
+  const emptyRoot = ['MYSQL_ALLOW_EMPTY_PASSWORD', 'MARIADB_ALLOW_EMPTY_ROOT_PASSWORD'].some((name) =>
+    YES.test(env.get(name) ?? '')
+  )
+  if (emptyRoot) return { user: 'root', password: '' }
+  for (const [userName, passwordName] of ACCOUNT_ENV) {
+    const user = env.get(userName)
+    const password = env.get(passwordName)
+    if (user && password) return { user, password }
+  }
+  return null
+}
+
 /**
  * The login a database image sets up from its environment, or null when the environment holds none (a password the
  * container reads from a file, or a server that lets everyone in, cannot be told from here). Read only when
  * TSMYADMIN_DOCKER_LOGIN is on, and only ever used for this container's own host and port.
  */
 export function loginFromEnv(env: ReadonlyMap<string, string>, dialect: Dialect): DockerLogin | null {
-  if (dialect === 'postgres') {
-    const user = env.get('POSTGRES_USER') || 'postgres'
-    const password = env.get('POSTGRES_PASSWORD')
-    if (password) return { user, password }
-    return env.get('POSTGRES_HOST_AUTH_METHOD') === 'trust' ? { user, password: '' } : null
-  }
-  const root = first(env, ['MYSQL_ROOT_PASSWORD', 'MARIADB_ROOT_PASSWORD'])
-  if (root) return { user: 'root', password: root }
-  if (
-    YES.test(env.get('MYSQL_ALLOW_EMPTY_PASSWORD') ?? '') ||
-    YES.test(env.get('MARIADB_ALLOW_EMPTY_ROOT_PASSWORD') ?? '')
-  )
-    return { user: 'root', password: '' }
-  for (const [user, password] of [
-    ['MYSQL_USER', 'MYSQL_PASSWORD'],
-    ['MARIADB_USER', 'MARIADB_PASSWORD'],
-  ] as const) {
-    if (env.get(user) && env.get(password)) return { user: env.get(user) ?? '', password: env.get(password) ?? '' }
-  }
-  return null
+  return dialect === 'postgres' ? pgLogin(env) : mysqlLogin(env)
 }
 
 /** A container found, with the login it was started with when that was asked for and the environment holds one. */
@@ -177,40 +188,45 @@ export async function discoverAll(
     const ports = c.Ports ?? []
     const dialect = dialectOf(c.Image ?? '', ports)
     if (!dialect) continue
-    if (c.State !== undefined && c.State !== 'running') {
-      skipped.push({ name: `docker: ${displayName(c)}`, dialect, reason: 'stopped', port: null })
-      continue
-    }
-    const published = databasePort(dialect, ports)
-    if (published?.PublicPort === undefined) {
-      skipped.push({ name: `docker: ${displayName(c)}`, dialect, reason: 'notPublished', port: DEFAULT_PORT[dialect] })
-      continue
-    }
-    const port = published.PublicPort
-    if (isStarting(c)) {
-      skipped.push({ name: `docker: ${displayName(c)}`, dialect, reason: 'starting', port })
+    const at = reachableAt(c, dialect, ports)
+    if ('reason' in at) {
+      skipped.push(at)
       continue
     }
     let name = `docker: ${displayName(c)}`
-    if (taken.has(name)) name = `${name} :${port}`
+    if (taken.has(name)) name = `${name} :${at.port}`
     taken.add(name)
     const env = await containerEnv(get, c).catch(() => new Map<string, string>())
-    const database = databaseHint(env, dialect)
     const login = withLogin ? loginFromEnv(env, dialect) : null
-    found.push({
-      preset: {
-        name,
-        dialect,
-        host: connectHost,
-        port,
-        ...(database ? { database } : {}),
-        ...(login ? { autoLogin: true } : {}),
-        docker: dockerHint(c, env, dialect, published.PrivatePort),
-      },
-      ...(login ? { login } : {}),
-    })
+    const database = databaseHint(env, dialect)
+    const docker = dockerHint(c, env, dialect, at.privatePort)
+    found.push(discovered({ name, dialect, host: connectHost, port: at.port, docker }, database, login))
   }
   return { found, skipped }
+}
+
+/** A found container: its preset says which database it starts in and that a login is held, never the login itself. */
+function discovered(base: ServerPreset, database: string | undefined, login: DockerLogin | null): DiscoveredDatabase {
+  const { docker, ...rest } = base
+  const preset = { ...rest, ...(database ? { database } : {}), ...(login ? { autoLogin: true as const } : {}), docker }
+  return login ? { preset, login } : { preset }
+}
+
+/** The port a database container can be reached at and the one it listens on inside, or why it cannot be offered. */
+function reachableAt(
+  c: DockerContainer,
+  dialect: Dialect,
+  ports: NonNullable<DockerContainer['Ports']>
+): SkippedDatabase | { port: number; privatePort: Parameters<typeof dockerHint>[3] } {
+  const name = `docker: ${displayName(c)}`
+  if (c.State !== undefined && c.State !== 'running') return { name, dialect, reason: 'stopped', port: null }
+  const published = databasePort(dialect, ports)
+  if (published?.PublicPort === undefined) {
+    return { name, dialect, reason: 'notPublished', port: DEFAULT_PORT[dialect] }
+  }
+  const port = published.PublicPort
+  if (isStarting(c)) return { name, dialect, reason: 'starting', port }
+  return { port, privatePort: published.PrivatePort }
 }
 
 export async function discover(get: DockerGet, connectHost: string, withLogin = false): Promise<DiscoveredDatabase[]> {

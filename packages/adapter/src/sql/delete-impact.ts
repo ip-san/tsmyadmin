@@ -67,41 +67,55 @@ export async function walkDeleteImpact(o: {
   const from = (table: string) => quoteTable(d, o.ns, table)
   const rows = await o.count(`SELECT COUNT(*) FROM ${from(o.table)} WHERE ${o.where}`)
   const steps: DeleteImpactStep[] = []
-  let blocked = false
-  let capped = false
-  let level = rows > 0 ? [{ table: o.table, where: o.where }] : []
-  for (let depth = 1; level.length > 0; depth++) {
-    const next: typeof level = []
-    for (const parent of level) {
-      for (const fk of o.relations.filter((r) => r.refTable === parent.table && home(r.refNamespace))) {
-        if (depth > DELETE_IMPACT_MAX_DEPTH || steps.length >= DELETE_IMPACT_MAX_STEPS) {
-          capped = true
-          continue
-        }
-        const where = referring(
-          d,
-          fk,
-          `SELECT ${fk.refColumns.map((c) => quoteIdent(d, c)).join(', ')} FROM ${from(parent.table)} WHERE ${parent.where}`
-        )
-        const n = await o.count(`SELECT COUNT(*) FROM ${from(fk.table)} WHERE ${where}`)
-        const action = deleteActionOf(fk.onDelete)
-        steps.push({
-          depth,
-          table: fk.table,
-          constraint: fk.name,
-          columns: fk.columns,
-          refTable: parent.table,
-          action,
-          rows: n,
-        })
-        if (n === 0) continue
-        if (action === 'cascade') next.push({ table: fk.table, where })
-        if (action === 'restrict' || action === 'noAction') blocked = true
+  const met = { blocked: false, capped: false }
+  /** Counts the rows that refer through one key; what to follow further, when those rows are deleted too. */
+  const follow = async (parent: Reached, fk: RelationDef, depth: number): Promise<Reached | null> => {
+    const where = referring(
+      d,
+      fk,
+      `SELECT ${fk.refColumns.map((c) => quoteIdent(d, c)).join(', ')} FROM ${from(parent.table)} WHERE ${parent.where}`
+    )
+    const n = await o.count(`SELECT COUNT(*) FROM ${from(fk.table)} WHERE ${where}`)
+    const action = deleteActionOf(fk.onDelete)
+    steps.push({
+      depth,
+      table: fk.table,
+      constraint: fk.name,
+      columns: fk.columns,
+      refTable: parent.table,
+      action,
+      rows: n,
+    })
+    if (n === 0) return null
+    if (action === 'restrict' || action === 'noAction') met.blocked = true
+    return action === 'cascade' ? { table: fk.table, where } : null
+  }
+  /** Every key into one table of a depth, in order; past the limits it is only noted that there was more. */
+  const below = async (parent: Reached, depth: number): Promise<Reached[]> => {
+    const next: Reached[] = []
+    for (const fk of o.relations.filter((r) => r.refTable === parent.table && home(r.refNamespace))) {
+      if (depth > DELETE_IMPACT_MAX_DEPTH || steps.length >= DELETE_IMPACT_MAX_STEPS) {
+        met.capped = true
+        continue
       }
+      const deeper = await follow(parent, fk, depth)
+      if (deeper) next.push(deeper)
     }
+    return next
+  }
+  let level: Reached[] = rows > 0 ? [{ table: o.table, where: o.where }] : []
+  for (let depth = 1; level.length > 0; depth++) {
+    const next: Reached[] = []
+    for (const parent of level) next.push(...(await below(parent, depth)))
     level = next
   }
-  return { table: o.table, rows, steps, blocked, capped }
+  return { table: o.table, rows, steps, ...met }
+}
+
+/** Rows the delete reaches: their table, and the condition that picks them (no `WHERE`). */
+interface Reached {
+  table: string
+  where: string
 }
 
 /**

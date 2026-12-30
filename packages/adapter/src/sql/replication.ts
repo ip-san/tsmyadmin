@@ -5,23 +5,56 @@ import { mysqlLiteral } from './literal.ts'
 
 const plain = (sql: string): UserStatement => ({ sql, display: sql })
 
+/** PostgreSQL: a standby's replay is paused and resumed; everything else is a setting, not a statement. */
+function pgReplicationOp(op: ReplicationOp): UserStatement[] {
+  if (op.op === 'startReplica') return [plain('SELECT pg_wal_replay_resume()')]
+  if (op.op === 'stopReplica') return [plain('SELECT pg_wal_replay_pause()')]
+  throw new AdapterError('UNSUPPORTED', 'PostgreSQL points a standby at its source with the primary_conninfo setting')
+}
+
+/** Where to start reading: by GTID, or from a log file and position when they are given. */
+function sourcePosition(mariadb: boolean, prefix: string, op: Extract<ReplicationOp, { op: 'changeSource' }>) {
+  if (op.autoPosition) return [mariadb ? 'MASTER_USE_GTID = slave_pos' : 'SOURCE_AUTO_POSITION = 1']
+  return [
+    ...(op.logFile ? [`${prefix}_LOG_FILE = ${mysqlLiteral(op.logFile)}`] : []),
+    ...(op.logPos !== undefined ? [`${prefix}_LOG_POS = ${op.logPos}`] : []),
+  ]
+}
+
+function changeSource(mariadb: boolean, op: Extract<ReplicationOp, { op: 'changeSource' }>): UserStatement[] {
+  const [prefix, verb] = mariadb ? ['MASTER', 'CHANGE MASTER TO'] : ['SOURCE', 'CHANGE REPLICATION SOURCE TO']
+  const position = sourcePosition(mariadb, prefix, op)
+  const assign = (password: string) =>
+    [
+      `${prefix}_HOST = ${mysqlLiteral(op.host)}`,
+      `${prefix}_PORT = ${op.port}`,
+      `${prefix}_USER = ${mysqlLiteral(op.user)}`,
+      `${prefix}_PASSWORD = ${password}`,
+      ...position,
+    ].join(', ')
+  return [
+    plain('STOP REPLICA'),
+    {
+      sql: `${verb} ${assign(mysqlLiteral(op.password))}`,
+      display: `${verb} ${assign(mysqlLiteral(PASSWORD_MASK))}`,
+    },
+    ...(op.start ? [plain('START REPLICA')] : []),
+  ]
+}
+
+const THREAD = { all: '', io: ' IO_THREAD', sql: ' SQL_THREAD' } as const
+
 /**
  * The statements of a replication operation. `mariadb` picks MariaDB's spellings where they differ from MySQL's
  * (CHANGE MASTER TO, sql_slave_skip_counter). A password appears masked in `display` and real in `sql`.
  */
 export function buildReplicationOp(dialect: Dialect, mariadb: boolean, op: ReplicationOp): UserStatement[] {
-  if (dialect === 'postgres') {
-    if (op.op === 'startReplica') return [plain('SELECT pg_wal_replay_resume()')]
-    if (op.op === 'stopReplica') return [plain('SELECT pg_wal_replay_pause()')]
-    throw new AdapterError('UNSUPPORTED', 'PostgreSQL points a standby at its source with the primary_conninfo setting')
-  }
-  const thread = (threads: 'all' | 'io' | 'sql') =>
-    threads === 'io' ? ' IO_THREAD' : threads === 'sql' ? ' SQL_THREAD' : ''
+  if (dialect === 'postgres') return pgReplicationOp(op)
   switch (op.op) {
     case 'startReplica':
-      return [plain(`START REPLICA${thread(op.threads)}`)]
+      return [plain(`START REPLICA${THREAD[op.threads]}`)]
     case 'stopReplica':
-      return [plain(`STOP REPLICA${thread(op.threads)}`)]
+      return [plain(`STOP REPLICA${THREAD[op.threads]}`)]
     case 'skipReplicaError':
       // The counter can only be set while the SQL thread is stopped.
       return [
@@ -31,32 +64,7 @@ export function buildReplicationOp(dialect: Dialect, mariadb: boolean, op: Repli
       ]
     case 'resetReplica':
       return [plain('STOP REPLICA'), plain(`RESET REPLICA${op.all ? ' ALL' : ''}`)]
-    case 'changeSource': {
-      const [prefix, verb] = mariadb ? ['MASTER', 'CHANGE MASTER TO'] : ['SOURCE', 'CHANGE REPLICATION SOURCE TO']
-      const position = op.autoPosition
-        ? mariadb
-          ? ['MASTER_USE_GTID = slave_pos']
-          : ['SOURCE_AUTO_POSITION = 1']
-        : [
-            ...(op.logFile ? [`${prefix}_LOG_FILE = ${mysqlLiteral(op.logFile)}`] : []),
-            ...(op.logPos !== undefined ? [`${prefix}_LOG_POS = ${op.logPos}`] : []),
-          ]
-      const assign = (password: string) =>
-        [
-          `${prefix}_HOST = ${mysqlLiteral(op.host)}`,
-          `${prefix}_PORT = ${op.port}`,
-          `${prefix}_USER = ${mysqlLiteral(op.user)}`,
-          `${prefix}_PASSWORD = ${password}`,
-          ...position,
-        ].join(', ')
-      return [
-        plain('STOP REPLICA'),
-        {
-          sql: `${verb} ${assign(mysqlLiteral(op.password))}`,
-          display: `${verb} ${assign(mysqlLiteral(PASSWORD_MASK))}`,
-        },
-        ...(op.start ? [plain('START REPLICA')] : []),
-      ]
-    }
+    case 'changeSource':
+      return changeSource(mariadb, op)
   }
 }

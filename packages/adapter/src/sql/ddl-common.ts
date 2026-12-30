@@ -44,35 +44,46 @@ function kindOf(i: IndexSpec): 'index' | 'unique' | 'fulltext' | 'spatial' {
  * FULLTEXT or SPATIAL) and prefix lengths. PostgreSQL: any access method, and neither of MySQL's kinds nor prefix
  * lengths — a GIN or GiST index is how it does the same. Kind and method come from closed lists, hence unquoted.
  */
-function indexParts(dialect: Dialect, i: IndexSpec): { keyword: string; method: string; columns: string } {
+function indexParts(dialect: Dialect, i: IndexSpec): IndexParts {
+  return dialect === 'postgres' ? pgIndexParts(i) : mysqlIndexParts(i)
+}
+
+interface IndexParts {
+  keyword: string
+  method: string
+  columns: string
+}
+
+function pgIndexParts(i: IndexSpec): IndexParts {
   const kind = kindOf(i)
-  const id = (s: string) => quoteIdent(dialect, s)
-  if (dialect === 'postgres') {
-    if (kind === 'fulltext' || kind === 'spatial') {
-      throw new AdapterError('UNSUPPORTED', 'PostgreSQL has no FULLTEXT / SPATIAL index: use a GIN or GiST index')
-    }
-    if (i.lengths && Object.keys(i.lengths).length > 0) {
-      throw new AdapterError('UNSUPPORTED', 'PostgreSQL has no prefix length on an index column')
-    }
-    return {
-      keyword: kind === 'unique' ? 'UNIQUE ' : '',
-      method: i.method ? ` USING ${i.method}` : '',
-      columns: i.columns.map(id).join(', '),
-    }
+  if (kind === 'fulltext' || kind === 'spatial') {
+    throw new AdapterError('UNSUPPORTED', 'PostgreSQL has no FULLTEXT / SPATIAL index: use a GIN or GiST index')
   }
-  if (i.online && (kind === 'fulltext' || kind === 'spatial')) {
+  if (i.lengths && Object.keys(i.lengths).length > 0) {
+    throw new AdapterError('UNSUPPORTED', 'PostgreSQL has no prefix length on an index column')
+  }
+  return {
+    keyword: kind === 'unique' ? 'UNIQUE ' : '',
+    method: i.method ? ` USING ${i.method}` : '',
+    columns: i.columns.map((c) => quoteIdent('postgres', c)).join(', '),
+  }
+}
+
+function mysqlIndexParts(i: IndexSpec): IndexParts {
+  const kind = kindOf(i)
+  const special = kind === 'fulltext' || kind === 'spatial'
+  if (i.online && special) {
     throw new AdapterError('UNSUPPORTED', 'MySQL cannot build a FULLTEXT or SPATIAL index without stopping writes')
   }
   if (i.method && i.method !== 'btree' && i.method !== 'hash') {
     throw new AdapterError('UNSUPPORTED', `MySQL has no ${i.method} index`)
   }
-  if (i.method && (kind === 'fulltext' || kind === 'spatial')) {
-    throw new AdapterError('UNSUPPORTED', 'A FULLTEXT or SPATIAL index takes no method')
-  }
+  if (i.method && special) throw new AdapterError('UNSUPPORTED', 'A FULLTEXT or SPATIAL index takes no method')
+  const length = (c: string) => (i.lengths?.[c] ? `(${i.lengths[c]})` : '')
   return {
     keyword: kind === 'index' ? '' : `${kind.toUpperCase()} `,
     method: i.method ? ` USING ${i.method.toUpperCase()}` : '',
-    columns: i.columns.map((c) => `${id(c)}${i.lengths?.[c] ? `(${i.lengths[c]})` : ''}`).join(', '),
+    columns: i.columns.map((c) => `${quoteIdent('mysql', c)}${length(c)}`).join(', '),
   }
 }
 
