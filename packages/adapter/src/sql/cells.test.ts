@@ -141,6 +141,8 @@ describe('cutOnArrival', () => {
     const big = Buffer.alloc(MAX_BINARY_BYTES + 1, 7)
     const cut = cutOnArrival(DISPLAY)(big)
     big.fill(0)
+    // Only the head is held from here on, not the value with a note to cut it later.
+    expect(cut).not.toBeInstanceOf(Uint8Array)
     expect(driverValueToCell(cut)).toEqual({
       $bin: Buffer.alloc(MAX_BINARY_BYTES, 7).toString('base64'),
       size: MAX_BINARY_BYTES + 1,
