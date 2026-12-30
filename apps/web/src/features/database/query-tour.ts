@@ -118,6 +118,165 @@ export interface QueryTourInput {
   rows?: RowEstimates
 }
 
+/** A table as it is said: its name, with its comment where it has one. */
+type Comment = (table: string) => string
+type Intent = NonNullable<ReturnType<typeof keyIntent>>
+type Column = NonNullable<QueryBuilderRequestInput['columns']>[number]
+type Where = NonNullable<QueryBuilderRequestInput['where']>
+/** What a join says: beside its scene, in the summary, and as hints. */
+interface JoinTelling {
+  notes: string[]
+  said: string[]
+  hints: string[]
+}
+interface JoinContext {
+  schemas: ReadonlyMap<string, TableSchema>
+  rows: RowEstimates | undefined
+  /** The tables an outer join may leave all NULL in a row: the one a LEFT JOIN joins, the ones before a RIGHT JOIN. */
+  nullable: ReadonlySet<string>
+  comment: Comment
+}
+
+/** Whether a join along a key can multiply the rows, or always finds its row. */
+function keyJoinNotes(step: QueryJoinStep, relation: RelationDef, intent: Intent, at: JoinContext): string[] {
+  const { comment } = at
+  const child = relation.table
+  const parent = relation.refTable
+  // The table joined is the one that refers: a row of the other may meet many of its rows.
+  if (child === step.table)
+    return [
+      intent.oneToOne ? t.oneToOne(comment(parent), comment(child)) : t.multiplies(comment(parent), comment(child)),
+    ]
+  // A row whose key is NOT NULL always finds its parent, unless the row itself may be NULL by an outer join.
+  const found = step.kind === 'left' && intent.required && !at.nullable.has(child)
+  return [t.atMostOne(comment(child), comment(parent)), ...(found ? [t.leftAlwaysFound(child, parent)] : [])]
+}
+
+/** A join along a foreign key. */
+function keyJoinTelling(step: QueryJoinStep, relation: RelationDef, intent: Intent, at: JoinContext): JoinTelling {
+  const { schemas, rows, comment } = at
+  const child = relation.table
+  const parent = relation.refTable
+  // An index on the key matters where the rows that refer are looked up: when they are the ones joined.
+  // How many rows a missing index reads only where they are looked up (`rows` given then only).
+  const looked = child === step.table
+  const tuning = keyTuning(relation, child, parent, schemas.get(child), schemas.get(parent), looked ? rows : undefined)
+  const unindexed = locale.designReading.unindexed(child, relation.columns.join(', '), parent)
+  return {
+    // How much, by the estimates: the rows of the table that refers per row of the other.
+    notes: [...keyJoinNotes(step, relation, intent, at), ...perRowReading(rows, child, parent, comment)],
+    said: looked && intent.oneToOne === false ? [t.multiplies(comment(parent), comment(child))] : [],
+    hints: tuning.filter((h) => looked || h !== unindexed),
+  }
+}
+
+/** A join spelled out: where the columns looked up have no index. */
+function spelledJoinHints(step: QueryJoinStep, schemas: ReadonlyMap<string, TableSchema>): string[] {
+  // The rows looked up are those of the table joined; in a RIGHT JOIN, those of the tables before it.
+  const looked = (r: Ref) => (step.kind === 'right' ? r.table !== step.table : r.table === step.table)
+  const sides = step.on.flatMap((p) => [p.a, p.b].filter(looked))
+  return unique(sides.map((r) => r.table)).flatMap((table) => {
+    const cols = unique(sides.filter((r) => r.table === table).map((r) => r.column))
+    const schema = schemas.get(table)
+    return schema && !indexed(schema, cols) ? [t.joinUnindexed(table, cols.join(', '))] : []
+  })
+}
+
+/** The diagram as a join is told: the tables so far and their lines, with this one's in front. */
+function joinOverlay(
+  step: QueryJoinStep,
+  before: readonly string[],
+  earlier: readonly (RelationDef | undefined)[],
+  relation: RelationDef | undefined
+) {
+  return overlay({
+    tables: [...before.map((x) => [x, 'index'] as const), [step.table, 'focus']],
+    relations: [
+      ...earlier.flatMap((r) => (r ? [[r, 'index'] as const] : [])),
+      ...(relation ? [[relation, 'focus'] as const] : []),
+    ],
+    flow: relation ? [[relation, 'forward']] : [],
+    columns: step.on.flatMap((p) => [
+      [p.a.table, [p.a.column]],
+      [p.b.table, [p.b.column]],
+    ]),
+  })
+}
+
+/** The conditions that keep rows. */
+function whereScene(where: Where, at: JoinContext): TourScene & { hints: string[] } {
+  const { schemas, nullable } = at
+  const involved = unique(where.flat().map((c) => c.table))
+  const text = where.map((g) => g.map(conditionWords).join(t.and)).join(t.or)
+  // With one group, every condition must hold: a value asked of a table an outer join may leave NULL drops the
+  // rows where it is NULL (every operator but IS NULL is false on NULL).
+  const only = where.length === 1 ? (where[0] ?? []) : []
+  const undone = unique(only.filter((c) => nullable.has(c.table) && c.op !== 'is_null').map((c) => c.table))
+  const hints = unique(
+    where.flat().flatMap((c) => {
+      const schema = schemas.get(c.table)
+      return schema && !indexed(schema, [c.column]) ? [t.whereUnindexed(dotted(c))] : []
+    })
+  )
+  return {
+    title: t.whereTitle,
+    text: t.where(text),
+    frame: involved,
+    overlay: overlay({
+      tables: involved.map((x) => [x, 'focus'] as const),
+      columns: where.flat().map((c) => [c.table, [c.column]] as const),
+    }),
+    pulse: [],
+    notes: undone.map((table) => t.leftToInner(table)),
+    hints,
+  }
+}
+
+/** The columns taken: those shown, or every column of every table. */
+function selectScene(shown: readonly Column[], tables: string[]): TourScene {
+  if (shown.length === 0)
+    return {
+      title: t.selectTitle,
+      text: t.selectAll,
+      frame: tables,
+      overlay: overlay({ tables: tables.map((x) => [x, 'focus'] as const) }),
+      pulse: [],
+    }
+  const involved = unique(shown.map((c) => c.table))
+  return {
+    title: t.selectTitle,
+    text: t.select(t.list(shown.map((c) => (c.alias ? t.alias(dotted(c), c.alias) : dotted(c))))),
+    frame: involved,
+    overlay: overlay({
+      tables: involved.map((x) => [x, 'focus'] as const),
+      columns: shown.map((c) => [c.table, [c.column]] as const),
+    }),
+    pulse: [],
+  }
+}
+
+/** The order. `alone`: the one table of the query, where it is one (with its definition, where known). */
+function orderScene(
+  sorted: readonly Column[],
+  alone: { table: string; schema: TableSchema | undefined } | null
+): TourScene & { hints: string[] } {
+  const involved = unique(sorted.map((c) => c.table))
+  const by = sorted.map((c) => c.column)
+  // One table, sorted by its own columns: an index that starts with them gives the rows already in order.
+  const unindexed = alone?.schema !== undefined && !indexed(alone.schema, by)
+  return {
+    title: t.orderTitle,
+    text: t.order(t.list(sorted.map((c) => (c.sort === 'desc' ? t.desc(dotted(c)) : t.asc(dotted(c)))))),
+    frame: involved,
+    overlay: overlay({
+      tables: involved.map((x) => [x, 'focus'] as const),
+      columns: sorted.map((c) => [c.table, [c.column]] as const),
+    }),
+    pulse: [],
+    hints: alone && unindexed ? [t.orderUnindexed(alone.table, by.join(', '))] : [],
+  }
+}
+
 /**
  * A query of the query tab told in the logical order SQL works it, not the order it is written: the table it
  * starts from, each table joined (and whether that can multiply the rows, or drop them), the conditions that keep
@@ -132,7 +291,7 @@ export function queryTour({ request, joins, schemas, keys, rows }: QueryTourInpu
   const first = tables[0] ?? ''
   const columns = request.columns ?? []
   const where = request.where ?? []
-  const comment = (table: string) => named(table, schemas.get(table)?.comment)
+  const comment: Comment = (table) => named(table, schemas.get(table)?.comment)
   const relations = joins.map((step) => stepRelation(step, keys))
   const drawn = [...keys, ...relations.filter((r): r is RelationDef => r?.name.startsWith(SPELLED) === true)]
   // The columns a scene marks are listed in their boxes.
@@ -167,159 +326,53 @@ export function queryTour({ request, joins, schemas, keys, rows }: QueryTourInpu
   // What the joins say of the rows, gathered for the summary.
   const said: string[] = []
   const hinted: string[] = []
-  // The tables an outer join may leave all NULL in a row: the one a LEFT JOIN joins, the ones before a RIGHT JOIN.
   const nullable = new Set<string>()
+  const at: JoinContext = { schemas, rows, nullable, comment }
   // The rows so far, by the estimates: from the table it starts from, through each join while it can be told.
   const start = rowsOf(rows, first)
   let running: Running | undefined = start ? { n: start.n, atMost: false, counted: start.counted } : undefined
+  const runningNote = () => (running ? [t.runningRows(roughly(running.n), running.atMost, running.counted)] : [])
   joins.forEach((step, i) => {
     const before = [first, ...joins.slice(0, i).map((s) => s.table)]
     const relation = relations[i]
     const on = step.on.map((p) => `${dotted(p.a)} = ${dotted(p.b)}`).join(t.and)
-    const notes: string[] = [step.key ? t.alongKey(step.key.name) : t.spelled]
-    const hints: string[] = []
     const intent = relation && step.key ? keyIntent(relation, schemas.get(relation.table)) : undefined
     running = joinedRows(running, step, relation, intent, rows, nullable)
-    if (relation && step.key && intent) {
-      const child = relation.table
-      const parent = relation.refTable
-      const childSchema = schemas.get(child)
-      // The table joined is the one that refers: a row of the other may meet many of its rows.
-      if (child === step.table)
-        notes.push(
-          intent.oneToOne ? t.oneToOne(comment(parent), comment(child)) : t.multiplies(comment(parent), comment(child))
-        )
-      else {
-        notes.push(t.atMostOne(comment(child), comment(parent)))
-        // A row whose key is NOT NULL always finds its parent, unless the row itself may be NULL by an outer join.
-        if (step.kind === 'left' && intent.required && !nullable.has(child))
-          notes.push(t.leftAlwaysFound(child, parent))
-      }
-      // How much, by the estimates: the rows of the table that refers per row of the other.
-      notes.push(...perRowReading(rows, child, parent, comment))
-      if (child === step.table && intent.oneToOne === false) said.push(t.multiplies(comment(parent), comment(child)))
-      // An index on the key matters where the rows that refer are looked up: when they are the ones joined.
-      // How many rows a missing index reads only where they are looked up (`rows` given then only).
-      const looked = child === step.table
-      const tuning = keyTuning(relation, child, parent, childSchema, schemas.get(parent), looked ? rows : undefined)
-      const unindexed = locale.designReading.unindexed(child, relation.columns.join(', '), parent)
-      hints.push(...tuning.filter((h) => looked || h !== unindexed))
-    } else {
-      // The rows looked up are those of the table joined; in a RIGHT JOIN, those of the tables before it.
-      const looked = (r: Ref) => (step.kind === 'right' ? r.table !== step.table : r.table === step.table)
-      const sides = step.on.flatMap((p) => [p.a, p.b].filter(looked))
-      for (const table of unique(sides.map((r) => r.table))) {
-        const cols = unique(sides.filter((r) => r.table === table).map((r) => r.column))
-        const schema = schemas.get(table)
-        if (schema && !indexed(schema, cols)) hints.push(t.joinUnindexed(table, cols.join(', ')))
-      }
-    }
-    if (running) notes.push(t.runningRows(roughly(running.n), running.atMost, running.counted))
+    const telling: JoinTelling =
+      relation && step.key && intent
+        ? keyJoinTelling(step, relation, intent, at)
+        : { notes: [], said: [], hints: spelledJoinHints(step, schemas) }
+    said.push(...telling.said)
     if (step.kind === 'left') nullable.add(step.table)
     if (step.kind === 'right') for (const x of before) nullable.add(x)
-    hinted.push(...hints)
+    hinted.push(...telling.hints)
     scenes.push({
       title: t.joinTitle(step.kind, step.table),
       text: t.join[step.kind](comment(step.table), on),
       frame: [...before, step.table],
-      overlay: overlay({
-        tables: [...before.map((x) => [x, 'index'] as const), [step.table, 'focus']],
-        relations: [
-          ...relations.slice(0, i).flatMap((r) => (r ? [[r, 'index'] as const] : [])),
-          ...(relation ? [[relation, 'focus'] as const] : []),
-        ],
-        flow: relation ? [[relation, 'forward']] : [],
-        columns: step.on.flatMap((p) => [
-          [p.a.table, [p.a.column]],
-          [p.b.table, [p.b.column]],
-        ]),
-      }),
+      overlay: joinOverlay(step, before, relations.slice(0, i), relation),
       pulse: [step.table],
-      notes,
-      hints,
+      notes: [step.key ? t.alongKey(step.key.name) : t.spelled, ...telling.notes, ...runningNote()],
+      hints: telling.hints,
     })
   })
 
   const whereAt = scenes.length
   if (where.length > 0) {
-    const involved = unique(where.flat().map((c) => c.table))
-    const text = where.map((g) => g.map(conditionWords).join(t.and)).join(t.or)
-    const notes: string[] = []
-    // With one group, every condition must hold: a value asked of a table an outer join may leave NULL drops the
-    // rows where it is NULL (every operator but IS NULL is false on NULL).
-    if (where.length === 1)
-      for (const table of unique(
-        (where[0] ?? []).filter((c) => nullable.has(c.table) && c.op !== 'is_null').map((c) => c.table)
-      ))
-        notes.push(t.leftToInner(table))
-    const hints = unique(
-      where.flat().flatMap((c) => {
-        const schema = schemas.get(c.table)
-        return schema && !indexed(schema, [c.column]) ? [t.whereUnindexed(dotted(c))] : []
-      })
-    )
-    hinted.push(...hints)
-    scenes.push({
-      title: t.whereTitle,
-      text: t.where(text),
-      frame: involved,
-      overlay: overlay({
-        tables: involved.map((x) => [x, 'focus'] as const),
-        columns: where.flat().map((c) => [c.table, [c.column]] as const),
-      }),
-      pulse: [],
-      notes,
-      hints,
-    })
+    const scene = whereScene(where, at)
+    hinted.push(...scene.hints)
+    scenes.push(scene)
   }
 
   const shown = columns.filter((c) => c.show !== false)
-  const involved = unique(shown.map((c) => c.table))
   const selectAt = scenes.length
-  scenes.push({
-    title: t.selectTitle,
-    text:
-      shown.length === 0
-        ? t.selectAll
-        : t.select(t.list(shown.map((c) => (c.alias ? t.alias(dotted(c), c.alias) : dotted(c))))),
-    frame: shown.length === 0 ? tables : involved,
-    overlay:
-      shown.length === 0
-        ? overlay({ tables: tables.map((x) => [x, 'focus'] as const) })
-        : overlay({
-            tables: involved.map((x) => [x, 'focus'] as const),
-            columns: shown.map((c) => [c.table, [c.column]] as const),
-          }),
-    pulse: [],
-  })
+  scenes.push(selectScene(shown, tables))
 
   const sorted = columns.filter((c) => c.sort !== null && c.sort !== undefined)
   if (sorted.length > 0) {
-    const involved = unique(sorted.map((c) => c.table))
-    const hints: string[] = []
-    // One table, sorted by its own columns: an index that starts with them gives the rows already in order.
-    const schema = schemas.get(first)
-    if (
-      tables.length === 1 &&
-      schema &&
-      !indexed(
-        schema,
-        sorted.map((c) => c.column)
-      )
-    )
-      hints.push(t.orderUnindexed(first, sorted.map((c) => c.column).join(', ')))
-    hinted.push(...hints)
-    scenes.push({
-      title: t.orderTitle,
-      text: t.order(t.list(sorted.map((c) => (c.sort === 'desc' ? t.desc(dotted(c)) : t.asc(dotted(c)))))),
-      frame: involved,
-      overlay: overlay({
-        tables: involved.map((x) => [x, 'focus'] as const),
-        columns: sorted.map((c) => [c.table, [c.column]] as const),
-      }),
-      pulse: [],
-      hints,
-    })
+    const scene = orderScene(sorted, tables.length === 1 ? { table: first, schema: schemas.get(first) } : null)
+    hinted.push(...scene.hints)
+    scenes.push(scene)
   }
 
   scenes.push({
@@ -328,10 +381,7 @@ export function queryTour({ request, joins, schemas, keys, rows }: QueryTourInpu
     frame: [],
     overlay: whole(false),
     pulse: [],
-    notes: [
-      ...unique(said),
-      ...(running && joins.length > 0 ? [t.runningRows(roughly(running.n), running.atMost, running.counted)] : []),
-    ],
+    notes: [...unique(said), ...(joins.length > 0 ? runningNote() : [])],
     hints: unique(hinted),
   })
   // Its chapters: the tables and how they join, the conditions, and what comes out (the summary with it).

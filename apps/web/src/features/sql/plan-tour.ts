@@ -101,31 +101,27 @@ function measuredHints(node: PlanNode & { table: string }, totalMs: number | nul
   ]
 }
 
+/** An index tried (once measured) or assumed. One or the other, decided once: the diagram, the notes and the chapter all follow it. */
+type Told = { kind: 'trial'; input: TrialInput } | { kind: 'assumed'; input: AssumedInput } | null
+type Diagram = ReturnType<typeof diagramFor>
+type Step = ReturnType<typeof planSteps>[number]
+/** Each table as last read (its tone and badge): a later read of the same table is lit as it is read then. */
+type Lit = Map<string, readonly [Tone, string]>
+const litTables = (lit: Lit) => [...lit].map(([name, [tone, badge]]) => [name, tone, badge] as const)
+
+function toldOf({ trial, assumed, measuredMs }: PlanTourInput): Told {
+  if (trial && measuredMs !== undefined) return { kind: 'trial', input: trial }
+  return assumed ? { kind: 'assumed', input: assumed } : null
+}
+
 /**
- * A statement's plan told as a presentation, in the order the server runs it: the tables it reads (each lit by how
- * it is read, with the index as its badge), how each is joined to the rows before it, what is done with the rows
- * after, and where a full read is the cost. The counterpart of the query tab's presentation, which tells the logical
- * order; this is the order the server chose. Estimated: the statement is not run. With the tables' estimated rows,
- * each table is said with its size the first time it is read (beside the rows the plan expects from the read: how
- * far it narrows), and a full read whose rows are far from the table's is said as perhaps old statistics.
+ * The diagram of a tour: the tables read (those read before an index tried or assumed too, and every table the
+ * candidates' plans read), with the columns the steps use and those of the indexes, used or not.
  */
-export function planTour({ plan, relations, indexColumns, rows, measuredMs, trial, assumed, compare }: PlanTourInput): {
-  diagram: ReturnType<typeof diagramFor>
-  scenes: TourScene[]
-} {
-  const reads = planReads(plan)
-  const steps = planSteps(reads, indexColumns)
-  // An index tried (once measured) or assumed: the tables read before it are drawn too, and its columns, used or not.
-  // One or the other, decided once: the diagram, the notes and the chapter all follow it.
-  const told: { kind: 'trial'; input: TrialInput } | { kind: 'assumed'; input: AssumedInput } | null =
-    trial && measuredMs !== undefined
-      ? { kind: 'trial', input: trial }
-      : assumed
-        ? { kind: 'assumed', input: assumed }
-        : null
+function tourDiagram(input: PlanTourInput, reads: readonly PlanRead[], steps: readonly Step[], told: Told): Diagram {
+  const { compare } = input
   const compared = told?.input
   const candidates = compare ? compareCandidates(compare) : []
-  const compareSaid = compare ? compareTold(compare) : null
   const tables = unique([
     ...[...reads, ...(compared ? planReads(compared.before.plan) : [])].map((r) => r.node.table),
     // The candidates compared, and every table their plans read.
@@ -139,8 +135,144 @@ export function planTour({ plan, relations, indexColumns, rows, measuredMs, tria
     ...candidates.flatMap((c) => c.columns.map((column) => ({ table: c.table, column }))),
   ]
   for (const c of marked) extra.set(c.table, unique([...(extra.get(c.table) ?? []), c.column]))
-  const diagram = diagramFor(tables, relations, extra)
-  const drawn = diagram.relations
+  return diagramFor(tables, input.relations, extra)
+}
+
+/** What the first scene says beside its text: the index tried or assumed, and the candidates compared. */
+function introNotes(told: Told, compare: CompareInput | undefined): { notes?: string[] } {
+  if (!told && !compare) return {}
+  const said = compare ? compareTold(compare) : null
+  return {
+    notes: [
+      ...(told ? [(told.kind === 'trial' ? t.trialIntro : t.assumedIntro)(told.input.index.name)] : []),
+      ...(said ? [t.compareIntro(said.alone, said.together)] : []),
+    ],
+  }
+}
+
+/** The key between a table and the latest one read before it that a key reaches. */
+function joinKey(drawn: Diagram['relations'], before: readonly string[], table: string) {
+  const between = (other: string) =>
+    drawn.filter((r) => (r.table === table && r.refTable === other) || (r.table === other && r.refTable === table))
+  return [...before].reverse().flatMap((other) => (other === table ? [] : between(other)))[0]
+}
+
+/** How a read is joined to the rows before it. Under Memoize the loop looks up each new value, not each row: said in place of the loop's sentence. */
+function joinNote({ node, join, memoized }: PlanRead): string | null {
+  if (memoized && join === 'loopInner') return t.memoized(node.table)
+  return join ? t.roles[join](node.table) : null
+}
+
+/** A read inside a subquery: one that may run again for each row outside it, or one run once before the rest. */
+const subqueryNote = (kind: PlanRead['subquery']) =>
+  kind === 'perRow' ? t.subquery : kind === 'once' ? t.initPlan : null
+
+/** What is said beside a read. `first`: the table was not read before (its size is said once). */
+function readNotes(r: PlanRead, first: boolean, rows: RowEstimates | undefined): string[] {
+  const { node, join, subquery, repeated } = r
+  const notes = [
+    subqueryNote(subquery),
+    repeated && join !== 'loopInner' ? t.repeated : null,
+    joinNote(r),
+    node.detail ? t.condition(cut(node.detail)) : null,
+    measuredNote(node),
+    ...(first ? rowsReading(rows, node.table) : []),
+  ]
+  return notes.filter((n): n is string => n !== null)
+}
+
+/** The scene of one read: the table lit as it is read, the key it is joined along, its notes and hints. */
+function readScene(
+  r: PlanRead,
+  step: Step | undefined,
+  before: readonly string[],
+  at: { input: PlanTourInput; drawn: Diagram['relations']; lit: Lit; limited: boolean }
+): TourScene & { hints: string[] } {
+  const { node } = r
+  const { rows, measuredMs } = at.input
+  const read = step?.tables?.[0]
+  const key = joinKey(at.drawn, before, node.table)
+  const hints = [
+    ...measuredHints(node, measuredMs),
+    ...[readHint(r), staleHint(r, rows, at.limited)].filter((h): h is string => h !== null),
+  ]
+  if (read) at.lit.set(node.table, [read.tone, read.badge ?? locale.plan.full])
+  return {
+    title: t.readTitle(node.table),
+    text: step?.text ?? '',
+    frame: key ? [key.table, key.refTable] : [node.table],
+    overlay: overlay({
+      tables: litTables(at.lit),
+      relations: key ? [[key, 'focus']] : [],
+      // Along the key, from the table read before to this one.
+      flow: key ? [[key, key.refTable === node.table ? 'forward' : 'back']] : [],
+      columns: (step?.columns ?? []).map((c) => [c.table, [c.column]] as const),
+    }),
+    pulse: [node.table],
+    notes: readNotes(r, !before.includes(node.table), rows),
+    hints,
+  }
+}
+
+const finishHint = (f: Finish) => (f === 'sort' ? [t.sortHint] : f === 'temporary' ? [t.temporaryHint] : [])
+
+/** What is done with the rows after the reads. */
+function finishScene(finishing: readonly Finish[], lit: Lit): TourScene & { hints: string[] } {
+  return {
+    title: t.finishTitle,
+    text: t.finish(finishing.map((f) => t.finishSteps[f])),
+    frame: [],
+    overlay: overlay({ tables: litTables(lit) }),
+    pulse: [],
+    notes: finishing.map((f) => t.finishNotes[f]),
+    hints: finishing.flatMap(finishHint),
+  }
+}
+
+/** Measured: what the run showed against what was expected, with the tables to look at framed. */
+function measuredScene(reads: readonly PlanRead[], measuredMs: number | null | undefined, lit: Lit): TourScene {
+  const off = reads.filter((r) => misestimate(r.node))
+  // The longest of the table reads, named only where the run was long enough for its share to mean anything.
+  const timed = reads.filter((r) => shareOf(r.node, measuredMs) !== null)
+  const heaviest = timed.reduce<PlanRead | null>(
+    (top, r) => ((r.node.actual?.ms ?? 0) > (top?.node.actual?.ms ?? -1) ? r : top),
+    null
+  )
+  const percent = heaviest ? shareOf(heaviest.node, measuredMs) : null
+  const looked = unique([...off.map((r) => r.node.table), ...(heaviest ? [heaviest.node.table] : [])])
+  return {
+    title: t.measuredTitle,
+    text: t.measuredSummary(off.length, MISESTIMATE_RATIO, heaviest?.node.table ?? null, percent),
+    frame: looked,
+    overlay: overlay({ tables: litTables(lit) }),
+    pulse: looked,
+    notes: reads.flatMap((r) => {
+      const note = measuredNote(r.node)
+      return note ? [`${r.node.table}: ${note}`] : []
+    }),
+  }
+}
+
+/** What the plan's numbers are: measured, estimated with an index assumed, or estimated. */
+function numbersNote(measured: boolean, told: Told): string {
+  if (measured) return locale.plan.notesMeasured
+  return told?.kind === 'assumed' ? locale.plan.notesAssumed(told.input.index.name) : locale.plan.notes
+}
+
+/**
+ * A statement's plan told as a presentation, in the order the server runs it: the tables it reads (each lit by how
+ * it is read, with the index as its badge), how each is joined to the rows before it, what is done with the rows
+ * after, and where a full read is the cost. The counterpart of the query tab's presentation, which tells the logical
+ * order; this is the order the server chose. Estimated: the statement is not run. With the tables' estimated rows,
+ * each table is said with its size the first time it is read (beside the rows the plan expects from the read: how
+ * far it narrows), and a full read whose rows are far from the table's is said as perhaps old statistics.
+ */
+export function planTour(input: PlanTourInput): { diagram: Diagram; scenes: TourScene[] } {
+  const { plan, indexColumns, measuredMs, compare } = input
+  const reads = planReads(plan)
+  const steps = planSteps(reads, indexColumns)
+  const told = toldOf(input)
+  const diagram = tourDiagram(input, reads, steps, told)
   const list = reads.map((r) => r.node.table).join(' → ')
   // MySQL 8 does not say which side of its hash join is read first: the order is the plan's, not a claim.
   const order = reads.some((r) => r.join === 'hashBuffer') ? t.orderListed(list) : t.order(list)
@@ -152,112 +284,30 @@ export function planTour({ plan, relations, indexColumns, rows, measuredMs, tria
       title: t.introTitle,
       text: measured ? t.introMeasured(reads.length, order, runTime) : t.intro(reads.length, order),
       frame: [],
-      ...(told || compare
-        ? {
-            notes: [
-              ...(told ? [(told.kind === 'trial' ? t.trialIntro : t.assumedIntro)(told.input.index.name)] : []),
-              ...(compareSaid ? [t.compareIntro(compareSaid.alone, compareSaid.together)] : []),
-            ],
-          }
-        : {}),
+      ...introNotes(told, compare),
       overlay: whole(true),
       pulse: [],
     },
   ]
-  // Each table as last read: a later read of the same table is lit as it is read then.
-  const lit = new Map<string, readonly [Tone, string]>()
+  const lit: Lit = new Map()
   const hinted: string[] = []
-  const limited = isLimited(plan)
+  const at = { input, drawn: diagram.relations, lit, limited: isLimited(plan) }
   reads.forEach((r, i) => {
-    const { node, join, subquery, repeated } = r
-    const step = steps[i]
-    const read = step?.tables?.[0]
     const before = reads.slice(0, i).map((r) => r.node.table)
-    // The key between this table and the latest one read before it that a key reaches.
-    const key = [...before]
-      .reverse()
-      .flatMap((other) =>
-        other === node.table
-          ? []
-          : drawn.filter(
-              (r) =>
-                (r.table === node.table && r.refTable === other) || (r.table === other && r.refTable === node.table)
-            )
-      )[0]
-    const notes = [
-      subquery === 'perRow' ? t.subquery : subquery === 'once' ? t.initPlan : null,
-      repeated && join !== 'loopInner' ? t.repeated : null,
-      // Under Memoize the loop looks up each new value, not each row: said in place of the loop's sentence.
-      r.memoized && join === 'loopInner' ? t.memoized(node.table) : join ? t.roles[join](node.table) : null,
-      node.detail ? t.condition(cut(node.detail)) : null,
-      measuredNote(node),
-      // The table's size, once: the first time it is read.
-      ...(before.includes(node.table) ? [] : rowsReading(rows, node.table)),
-    ]
-    const hints = [
-      ...measuredHints(node, measuredMs),
-      ...[readHint(r), staleHint(r, rows, limited)].filter((h): h is string => h !== null),
-    ]
-    hinted.push(...hints)
-    if (read) lit.set(node.table, [read.tone, read.badge ?? locale.plan.full])
-    scenes.push({
-      title: t.readTitle(node.table),
-      text: step?.text ?? '',
-      frame: key ? [key.table, key.refTable] : [node.table],
-      overlay: overlay({
-        tables: [...lit].map(([name, [tone, badge]]) => [name, tone, badge] as const),
-        relations: key ? [[key, 'focus']] : [],
-        // Along the key, from the table read before to this one.
-        flow: key ? [[key, key.refTable === node.table ? 'forward' : 'back']] : [],
-        columns: (step?.columns ?? []).map((c) => [c.table, [c.column]] as const),
-      }),
-      pulse: [node.table],
-      notes: notes.filter((n): n is string => n !== null),
-      hints,
-    })
+    const scene = readScene(r, steps[i], before, at)
+    hinted.push(...scene.hints)
+    scenes.push(scene)
   })
 
   const finishing = finishes(plan)
-  const all = [...lit].map(([name, [tone, badge]]) => [name, tone, badge] as const)
   const finishAt = scenes.length
   if (finishing.length > 0) {
-    const hints = finishing.flatMap((f) => (f === 'sort' ? [t.sortHint] : f === 'temporary' ? [t.temporaryHint] : []))
-    hinted.push(...hints)
-    scenes.push({
-      title: t.finishTitle,
-      text: t.finish(finishing.map((f) => t.finishSteps[f])),
-      frame: [],
-      overlay: overlay({ tables: all }),
-      pulse: [],
-      notes: finishing.map((f) => t.finishNotes[f]),
-      hints,
-    })
+    const scene = finishScene(finishing, lit)
+    hinted.push(...scene.hints)
+    scenes.push(scene)
   }
-
-  // Measured: what the run showed against what was expected, with the tables to look at framed.
   const measuredAt = scenes.length
-  if (measured) {
-    const off = reads.filter((r) => misestimate(r.node))
-    // The longest of the table reads, named only where the run was long enough for its share to mean anything.
-    const timed = reads.filter((r) => shareOf(r.node, measuredMs) !== null)
-    const heaviest = timed.reduce<PlanRead | null>(
-      (top, r) => ((r.node.actual?.ms ?? 0) > (top?.node.actual?.ms ?? -1) ? r : top),
-      null
-    )
-    const percent = heaviest ? shareOf(heaviest.node, measuredMs) : null
-    const looked = unique([...off.map((r) => r.node.table), ...(heaviest ? [heaviest.node.table] : [])])
-    scenes.push({
-      title: t.measuredTitle,
-      text: t.measuredSummary(off.length, MISESTIMATE_RATIO, heaviest?.node.table ?? null, percent),
-      frame: looked,
-      overlay: overlay({ tables: all }),
-      pulse: looked,
-      notes: reads.flatMap((r) => {
-        const note = measuredNote(r.node)
-        return note ? [`${r.node.table}: ${note}`] : []
-      }),
-    })
-  }
+  if (measured) scenes.push(measuredScene(reads, measuredMs, lit))
 
   // The candidates compared, then the one index tried or assumed (its chapter stays the last, as its intro says).
   const compareAt = scenes.length
@@ -272,16 +322,9 @@ export function planTour({ plan, relations, indexColumns, rows, measuredMs, tria
     title: t.endTitle,
     text: t.end(reads.length, full),
     frame: [],
-    overlay: { ...overlay({ tables: all }), fade: false },
+    overlay: { ...overlay({ tables: litTables(lit) }), fade: false },
     pulse: [],
-    notes: [
-      order,
-      measured
-        ? locale.plan.notesMeasured
-        : told?.kind === 'assumed'
-          ? locale.plan.notesAssumed(told.input.index.name)
-          : locale.plan.notes,
-    ],
+    notes: [order, numbersNote(measured, told)],
     hints: unique(hinted),
   })
   // Its chapters: the reads, and what is done after them (the summary with it).
