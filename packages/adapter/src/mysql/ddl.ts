@@ -19,16 +19,32 @@ function createDatabaseSql(name: string, collation: string | undefined): string 
   return collation ? `CREATE DATABASE ${id(name)} COLLATE ${collation}` : `CREATE DATABASE ${id(name)}`
 }
 
+type Op<K extends DdlOp['op']> = Extract<DdlOp, { op: K }>
+/** One builder per operation: a missing one does not compile. */
+type Builders = { [K in DdlOp['op']]: (ns: Namespace, op: Op<K>) => string[] }
+
+const tableOf = (ns: Namespace, name: string) => quoteTable('mysql', ns, name)
 /**
- * Code as the statement's last part: a trailing `;` would end the statement early (the body of a BEGIN … END
- * block keeps its own).
+ * A builder for an operation on one table. The table's name is quoted before anything else, so a name that cannot
+ * be quoted is what is reported, whatever else is wrong with the operation.
  */
+const onTable =
+  <O extends { table: string }>(build: (t: string, op: O, ns: Namespace) => string[]) =>
+  (ns: Namespace, op: O): string[] =>
+    build(tableOf(ns, op.table), op, ns)
 
 /** `DEFINER = 'user'@'host'` (both parts quoted as literals). */
 const definerClause = (d: { user: string; host: string } | undefined) =>
   d ? `DEFINER = ${mysqlLiteral(d.user)}@${mysqlLiteral(d.host)} ` : ''
 
-function createRoutineSql(ns: Namespace, op: Extract<DdlOp, { op: 'createRoutine' }>): string {
+const routineWord = (kind: 'function' | 'procedure') => (kind === 'function' ? 'FUNCTION' : 'PROCEDURE')
+const objectWord = (kind: string | undefined) =>
+  kind === 'table' ? 'TABLE' : kind === 'sequence' ? 'SEQUENCE' : 'VIEW'
+/** A MySQL collation name begins with its character set: utf8mb4_0900_ai_ci → utf8mb4. */
+const charsetOf = (collation: string) => (collation === 'binary' ? 'binary' : (collation.split('_')[0] ?? collation))
+const noVacuum = () => new AdapterError('UNSUPPORTED', 'MySQL has no VACUUM; use OPTIMIZE TABLE')
+
+function createRoutineSql(ns: Namespace, op: Op<'createRoutine'>): string {
   const params = op.params.map((p) => {
     // MySQL functions take IN parameters only, and do not spell the mode out.
     if (op.kind === 'function' && p.mode !== 'IN') {
@@ -36,7 +52,7 @@ function createRoutineSql(ns: Namespace, op: Extract<DdlOp, { op: 'createRoutine
     }
     return `${op.kind === 'procedure' ? `${p.mode} ` : ''}${id(p.name)} ${p.type}`
   })
-  const head = `CREATE ${definerClause(op.definer)}${op.kind === 'function' ? 'FUNCTION' : 'PROCEDURE'} ${quoteTable('mysql', ns, op.name)}(${params.join(', ')})`
+  const head = `CREATE ${definerClause(op.definer)}${routineWord(op.kind)} ${tableOf(ns, op.name)}(${params.join(', ')})`
   if (op.kind === 'function' && !op.returns) throw new AdapterError('UNSUPPORTED', 'A function needs a return type')
   const traits = [
     ...(op.kind === 'function' ? [`RETURNS ${op.returns}`] : []),
@@ -45,6 +61,8 @@ function createRoutineSql(ns: Namespace, op: Extract<DdlOp, { op: 'createRoutine
     ...(op.dataAccess ? [op.dataAccess] : []),
     ...(op.sqlSecurity ? [`SQL SECURITY ${op.sqlSecurity}`] : []),
   ]
+  // The code is the statement's last part: a trailing `;` would end the statement early (the body of a
+  // BEGIN … END block keeps its own).
   return `${head} ${traits.join(' ')} ${stripTrailingSemicolons(op.body)}`
 }
 
@@ -53,33 +71,53 @@ function position(op: { first?: boolean | undefined; after?: string | undefined 
   return op.first ? ' FIRST' : op.after ? ` AFTER ${id(op.after)}` : ''
 }
 
-function columnDef(c: ColumnSpec): string {
-  // MODIFY COLUMN replaces the whole definition, so anything omitted here is dropped from the column. The
-  // collation and ON UPDATE clauses are schema-validated patterns, hence safe to render unquoted.
-  const parts = [id(c.name), c.dataType]
-  if (c.collation) parts.push(`COLLATE ${c.collation}`)
-  if (c.generated) {
-    // The server computes the value: it takes no default, AUTO_INCREMENT or ON UPDATE. The expression is code,
-    // shown in the preview before it runs.
-    parts.push(`GENERATED ALWAYS AS (${c.generated.expression}) ${c.generated.stored ? 'STORED' : 'VIRTUAL'}`)
+/** What ends every column definition: its comment and its check. */
+function columnTail(c: ColumnSpec): string[] {
+  return [
+    ...(c.comment !== null ? [`COMMENT ${mysqlLiteral(c.comment)}`] : []),
+    // Carried verbatim from the catalog (the form cannot compose one) and shown in the preview before it runs.
+    ...(c.check ? [`CHECK (${c.check})`] : []),
+  ]
+}
+
+/**
+ * A column the server computes: it takes no default, AUTO_INCREMENT or ON UPDATE. The expression is code, shown in
+ * the preview before it runs.
+ */
+function generatedParts(c: ColumnSpec, generated: NonNullable<ColumnSpec['generated']>): string[] {
+  return [
+    `GENERATED ALWAYS AS (${generated.expression}) ${generated.stored ? 'STORED' : 'VIRTUAL'}`,
     // Nullable is the default; MariaDB's grammar has no NULL / NOT NULL for a generated column at all.
-    if (!c.nullable) parts.push('NOT NULL')
-    if (c.comment !== null) parts.push(`COMMENT ${mysqlLiteral(c.comment)}`)
-    if (c.check) parts.push(`CHECK (${c.check})`)
-    return parts.join(' ')
-  }
-  parts.push(c.nullable ? 'NULL' : 'NOT NULL')
+    ...(c.nullable ? [] : ['NOT NULL']),
+  ]
+}
+
+function storedParts(c: ColumnSpec): string[] {
+  const parts = [c.nullable ? 'NULL' : 'NOT NULL']
   if (c.default)
     parts.push(
       `DEFAULT ${c.default.kind === 'literal' ? mysqlLiteral(c.default.value) : defaultExpression(c.default.sql)}`
     )
   if (c.onUpdate) parts.push(`ON UPDATE ${c.onUpdate}`)
   if (c.autoIncrement) parts.push('AUTO_INCREMENT')
-  if (c.comment !== null) parts.push(`COMMENT ${mysqlLiteral(c.comment)}`)
-  // Carried verbatim from the catalog (the form cannot compose one) and shown in the preview before it runs.
-  if (c.check) parts.push(`CHECK (${c.check})`)
-  return parts.join(' ')
+  return parts
 }
+
+function columnDef(c: ColumnSpec): string {
+  // MODIFY COLUMN replaces the whole definition, so anything omitted here is dropped from the column. The
+  // collation and ON UPDATE clauses are schema-validated patterns, hence safe to render unquoted.
+  return [
+    id(c.name),
+    c.dataType,
+    ...(c.collation ? [`COLLATE ${c.collation}`] : []),
+    ...(c.generated ? generatedParts(c, c.generated) : storedParts(c)),
+    ...columnTail(c),
+  ].join(' ')
+}
+
+/** A column redefined in an ALTER TABLE: MODIFY keeps its name, CHANGE gives it another. */
+const redefine = (name: string, column: ColumnSpec) =>
+  name === column.name ? `MODIFY COLUMN ${columnDef(column)}` : `CHANGE COLUMN ${id(name)} ${columnDef(column)}`
 
 /**
  * MySQL accepts a bare expression default only for `CURRENT_TIMESTAMP`; everything else (`uuid()`, `(a + b)`)
@@ -102,414 +140,395 @@ export function mysqlPartitionBound(method: string, description: string | null):
   return method.startsWith('LIST') ? `VALUES IN (${description})` : ''
 }
 
-/** A copy of a database, table by table: the structure, the rows, then what depends on both. */
-function copyDatabaseSql(op: Extract<DdlOp, { op: 'copyDatabase' }>): string[] {
-  if (!op.tables) throw new AdapterError('VALIDATION', 'copyDatabase needs the list of tables to copy')
-  const from = { database: op.name }
-  const to = { database: op.newName }
-  const structure = op.structure !== false
-  if (!structure && !op.withData)
-    throw new AdapterError('VALIDATION', 'Copying neither the structure nor the rows copies nothing')
-  const out = structure ? [createDatabaseSql(op.newName, op.collation)] : []
-  for (const t of op.tables) {
-    const source = quoteTable('mysql', from, t.name)
-    const target = quoteTable('mysql', to, t.name)
-    // LIKE keeps indexes, keys and AUTO_INCREMENT; foreign keys are not copied (as in copyTable).
-    if (structure) out.push(`CREATE TABLE ${target} LIKE ${source}`)
-    if (op.withData && t.columns.length > 0) {
-      const cols = t.columns.map((c) => quoteIdent('mysql', c)).join(', ')
-      out.push(`INSERT INTO ${target} (${cols}) SELECT ${cols} FROM ${source}`)
-    }
+type CopyDatabase = Op<'copyDatabase'>
+type CopiedTable = NonNullable<CopyDatabase['tables']>[number]
+
+/** One table of a copied database: its structure, then its rows. */
+function copiedTableSql(op: CopyDatabase, t: CopiedTable, structure: boolean): string[] {
+  const source = tableOf({ database: op.name }, t.name)
+  const target = tableOf({ database: op.newName }, t.name)
+  const out: string[] = []
+  // LIKE keeps indexes, keys and AUTO_INCREMENT; foreign keys are not copied (as in copyTable).
+  if (structure) out.push(`CREATE TABLE ${target} LIKE ${source}`)
+  if (op.withData && t.columns.length > 0) {
+    const cols = t.columns.map((c) => quoteIdent('mysql', c)).join(', ')
+    out.push(`INSERT INTO ${target} (${cols}) SELECT ${cols} FROM ${source}`)
   }
-  // After the rows, which would set the counter from their maximum: the source's own next value wins.
-  if (op.autoIncrement)
-    for (const t of op.tables)
-      if (t.autoIncrement)
-        out.push(`ALTER TABLE ${quoteTable('mysql', to, t.name)} AUTO_INCREMENT = ${t.autoIncrement}`)
-  // A key that pointed into the source database points at the copy's own table instead.
-  if (op.foreignKeys && structure)
-    for (const t of op.tables)
-      for (const fk of t.foreignKeys ?? [])
-        out.push(
-          addForeignKeySql('mysql', to, {
-            op: 'addForeignKey',
-            table: t.name,
-            ...fk,
-            refDatabase: !fk.refDatabase || fk.refDatabase === op.name ? op.newName : fk.refDatabase,
-          })
-        )
-  if (op.privileges && structure)
-    for (const g of op.grants ?? []) {
-      const privs = g.privileges.filter((p) => /^[A-Z][A-Z ]*$/.test(p) && p !== 'GRANT OPTION')
-      if (privs.length > 0)
-        out.push(
-          `GRANT ${privs.join(', ')} ON ${id(op.newName)}.* TO ${mysqlLiteral(g.user)}@${mysqlLiteral(g.host)}${g.grantable ? ' WITH GRANT OPTION' : ''}`
-        )
-    }
   return out
 }
 
+/** A key that pointed into the source database points at the copy's own table instead. */
+function copiedForeignKeysSql(op: CopyDatabase, t: CopiedTable): string[] {
+  return (t.foreignKeys ?? []).map((fk) =>
+    addForeignKeySql(
+      'mysql',
+      { database: op.newName },
+      {
+        op: 'addForeignKey',
+        table: t.name,
+        ...fk,
+        refDatabase: !fk.refDatabase || fk.refDatabase === op.name ? op.newName : fk.refDatabase,
+      }
+    )
+  )
+}
+
+function copiedGrantsSql(op: CopyDatabase): string[] {
+  return (op.grants ?? []).flatMap((g) => {
+    const privs = g.privileges.filter((p) => /^[A-Z][A-Z ]*$/.test(p) && p !== 'GRANT OPTION')
+    if (privs.length === 0) return []
+    const to = `${mysqlLiteral(g.user)}@${mysqlLiteral(g.host)}`
+    return [`GRANT ${privs.join(', ')} ON ${id(op.newName)}.* TO ${to}${g.grantable ? ' WITH GRANT OPTION' : ''}`]
+  })
+}
+
+/** A copy of a database, table by table: the structure, the rows, then what depends on both. */
+function copyDatabaseSql(op: CopyDatabase): string[] {
+  const tables = op.tables
+  if (!tables) throw new AdapterError('VALIDATION', 'copyDatabase needs the list of tables to copy')
+  const structure = op.structure !== false
+  if (!structure && !op.withData)
+    throw new AdapterError('VALIDATION', 'Copying neither the structure nor the rows copies nothing')
+  const counted = op.autoIncrement ? tables.filter((t) => t.autoIncrement) : []
+  return [
+    ...(structure ? [createDatabaseSql(op.newName, op.collation)] : []),
+    ...tables.flatMap((t) => copiedTableSql(op, t, structure)),
+    // After the rows, which would set the counter from their maximum: the source's own next value wins.
+    ...counted.map(
+      (t) => `ALTER TABLE ${tableOf({ database: op.newName }, t.name)} AUTO_INCREMENT = ${t.autoIncrement}`
+    ),
+    ...(op.foreignKeys && structure ? tables.flatMap((t) => copiedForeignKeysSql(op, t)) : []),
+    ...(op.privileges && structure ? copiedGrantsSql(op) : []),
+  ]
+}
+
+function copyTableSql(t: string, op: Op<'copyTable'>, ns: Namespace): string[] {
+  const into = { database: op.toDatabase ?? ns.database }
+  // Without another database or another name there is nothing to copy into: the server would refuse it later.
+  if (op.newName === op.table && into.database === ns.database)
+    throw new AdapterError('VALIDATION', 'A table cannot be copied onto itself')
+  const target = tableOf(into, op.newName)
+  // Rows only go into a table that is there: dropping it first would leave nothing to insert into.
+  if (op.dropExisting && op.structure === false)
+    throw new AdapterError('VALIDATION', 'A data-only copy cannot drop the table it copies into')
+  const out = op.dropExisting ? [`DROP TABLE IF EXISTS ${target}`] : []
+  // LIKE keeps indexes, keys and AUTO_INCREMENT; foreign keys are added after, when asked for.
+  if (op.structure !== false) out.push(`CREATE TABLE ${target} LIKE ${t}`)
+  if (op.withData) out.push(copyRowsSql(target, t, op.columns))
+  // The keys still point where the source's do, even when the copy is in another database.
+  for (const fk of op.foreignKeys ?? [])
+    out.push(
+      addForeignKeySql('mysql', into, {
+        op: 'addForeignKey',
+        table: op.newName,
+        ...fk,
+        refDatabase: fk.refDatabase ?? ns.database,
+      })
+    )
+  return out
+}
+
+/** Generated columns cannot be inserted, so the caller lists the copyable columns. */
+function copyRowsSql(target: string, source: string, columns: string[] | undefined): string {
+  const cols = columns?.map((c) => quoteIdent('mysql', c)).join(', ')
+  return cols
+    ? `INSERT INTO ${target} (${cols}) SELECT ${cols} FROM ${source}`
+    : `INSERT INTO ${target} SELECT * FROM ${source}`
+}
+
+/** A number or a keyword goes in as itself (`ON`, `1`), anything else as a string literal. */
+function variableValue(value: string | undefined): string {
+  if (value === undefined) return 'DEFAULT'
+  const v = value.trim()
+  return /^-?\d+(\.\d+)?$|^(ON|OFF|TRUE|FALSE|DEFAULT)$/i.test(v) ? v : mysqlLiteral(value)
+}
+
+function eventSchedule(s: Op<'createEvent'>['schedule']): string {
+  if (s.kind === 'at') return `AT ${mysqlLiteral(s.at)}`
+  return [
+    `EVERY ${s.interval} ${s.unit}`,
+    ...(s.starts ? [`STARTS ${mysqlLiteral(s.starts)}`] : []),
+    ...(s.ends ? [`ENDS ${mysqlLiteral(s.ends)}`] : []),
+  ].join(' ')
+}
+
+const onOff = (v: boolean) => (v ? 1 : 0)
+/** engine / collation are schema-validated identifiers (`[A-Za-z0-9_]+`), so they are safe unquoted. */
+function tableOptions(op: Op<'setTableOptions'>): string[] {
+  const options: [string, string | number | undefined][] = [
+    ['COMMENT', op.comment === undefined ? undefined : mysqlLiteral(op.comment ?? '')],
+    ['ENGINE', op.engine],
+    ['COLLATE', op.collation],
+    ['AUTO_INCREMENT', op.autoIncrement],
+    ['ROW_FORMAT', op.rowFormat],
+    ['CHECKSUM', op.checksum === undefined ? undefined : onOff(op.checksum)],
+    ['PACK_KEYS', op.packKeys],
+    ['DELAY_KEY_WRITE', op.delayKeyWrite === undefined ? undefined : onOff(op.delayKeyWrite)],
+    ['TRANSACTIONAL', op.transactional === undefined ? undefined : onOff(op.transactional)],
+    ['PAGE_CHECKSUM', op.pageChecksum === undefined ? undefined : onOff(op.pageChecksum)],
+    ['STATS_PERSISTENT', op.statsPersistent],
+    ['STATS_AUTO_RECALC', op.statsAutoRecalc],
+  ]
+  return options.flatMap(([name, value]) => (value === undefined ? [] : [`${name} = ${value}`]))
+}
+
+function maintainTableSql(t: string, action: Op<'maintainTable'>['action']): string[] {
+  switch (action) {
+    case 'analyze':
+      return [`ANALYZE TABLE ${t}`]
+    case 'optimize':
+      return [`OPTIMIZE TABLE ${t}`]
+    case 'check':
+      return [`CHECK TABLE ${t}`]
+    case 'repair':
+      // MyISAM / ARCHIVE / CSV only; InnoDB answers with a note saying so rather than an error.
+      return [`REPAIR TABLE ${t}`]
+    case 'vacuum':
+      throw noVacuum()
+    case 'checksum':
+      return [`CHECKSUM TABLE ${t}`]
+    case 'flush':
+      // Needs the RELOAD privilege.
+      return [`FLUSH TABLES ${t}`]
+  }
+}
+
+function partitionTableSql(t: string, op: Op<'partitionTable'>): string[] {
+  const by = `PARTITION BY ${op.method.toUpperCase()} (${op.expression})`
+  if (op.method === 'hash' || op.method === 'key')
+    return [`ALTER TABLE ${t} ${by}${op.count ? ` PARTITIONS ${op.count}` : ''}`]
+  if (op.partitions.length === 0) throw new AdapterError('VALIDATION', 'RANGE / LIST partitioning needs its partitions')
+  const parts = op.partitions.map((p) => `  PARTITION ${id(p.name)} ${p.bound}`.trimEnd())
+  return [`ALTER TABLE ${t} ${by} (\n${parts.join(',\n')}\n)`]
+}
+
+function createTableSql(t: string, op: Op<'createTable'>): string[] {
+  // MySQL declares RANGE / LIST partitions with the partitioning itself: partition the table once created.
+  if (op.partitionBy) throw new AdapterError('UNSUPPORTED', 'MySQL: create the table, then partition it')
+  const defs = op.columns.map(columnDef)
+  if (op.primaryKey.length > 0) defs.push(`PRIMARY KEY (${op.primaryKey.map(id).join(', ')})`)
+  // engine / collation are schema-validated identifiers (`[A-Za-z0-9_]+`), so they are safe unquoted.
+  const options = [
+    op.engine ? `ENGINE = ${op.engine}` : '',
+    op.collation ? `COLLATE = ${op.collation}` : '',
+    op.comment ? `COMMENT = ${mysqlLiteral(op.comment)}` : '',
+  ].filter(Boolean)
+  return [`CREATE TABLE ${t} (\n  ${defs.join(',\n  ')}\n)${options.length > 0 ? ` ${options.join(' ')}` : ''}`]
+}
+
+function createViewSql(ns: Namespace, op: Op<'createView'>): string[] {
+  const cols = op.columns && op.columns.length > 0 ? ` (${op.columns.map(id).join(', ')})` : ''
+  const check = op.checkOption ? `\nWITH ${op.checkOption} CHECK OPTION` : ''
+  const head = [
+    op.orReplace ? 'OR REPLACE ' : '',
+    op.algorithm ? `ALGORITHM = ${op.algorithm} ` : '',
+    definerClause(op.definer),
+    op.sqlSecurity ? `SQL SECURITY ${op.sqlSecurity} ` : '',
+  ].join('')
+  return [`CREATE ${head}VIEW ${tableOf(ns, op.name)}${cols} AS ${stripTrailingSemicolons(op.select)}${check}`]
+}
+
+/**
+ * MySQL has no RENAME DATABASE, so the tables move to a new one. The old database is deliberately NOT dropped:
+ * DROP DATABASE would take whatever was not moved with it, and some of that cannot be seen from here — routines and
+ * events the account has no privilege on are invisible to it yet dropped all the same, and a table created between
+ * the preview and the run is not on the list. What is left is for the user to inspect and drop through the
+ * ordinary, confirmed drop.
+ */
+function renameDatabaseSql(op: Op<'renameDatabase'>): string[] {
+  if (!op.tables) throw new AdapterError('VALIDATION', 'renameDatabase needs the list of tables to move')
+  const from = { database: op.name }
+  const to = { database: op.newName }
+  const create = createDatabaseSql(op.newName, op.collation)
+  if (op.tables.length === 0) return [create]
+  // One statement for every table: MySQL applies a multi-table RENAME TABLE atomically, so a failure leaves
+  // nothing half-moved.
+  return [create, `RENAME TABLE ${op.tables.map((t) => `${tableOf(from, t)} TO ${tableOf(to, t)}`).join(', ')}`]
+}
+
+function alterRoutineSql(ns: Namespace, op: Op<'alterRoutine'>): string[] {
+  // Only characteristics: the body and the DEFINER cannot be altered, only replaced.
+  const parts = [
+    ...(op.comment !== undefined ? [`COMMENT ${mysqlLiteral(op.comment)}`] : []),
+    ...(op.dataAccess ? [op.dataAccess] : []),
+    ...(op.sqlSecurity ? [`SQL SECURITY ${op.sqlSecurity}`] : []),
+  ]
+  if (parts.length === 0) throw new AdapterError('VALIDATION', 'No routine characteristic to change')
+  return [`ALTER ${routineWord(op.kind)} ${tableOf(ns, op.name)} ${parts.join(' ')}`]
+}
+
+function createEventSql(ns: Namespace, op: Op<'createEvent'>): string[] {
+  const comment = op.comment ? ` COMMENT ${mysqlLiteral(op.comment)}` : ''
+  return [
+    `CREATE ${definerClause(op.definer)}EVENT ${tableOf(ns, op.name)} ON SCHEDULE ${eventSchedule(op.schedule)} ON COMPLETION ${op.preserve ? 'PRESERVE' : 'NOT PRESERVE'} ${op.enabled ? 'ENABLE' : 'DISABLE'}${comment} DO ${stripTrailingSemicolons(op.body)}`,
+  ]
+}
+
+const dropRoutineSql = (ns: Namespace, kind: 'function' | 'procedure', name: string) =>
+  `DROP ${routineWord(kind)} ${tableOf(ns, name)}`
+const dropTriggerSql = (ns: Namespace, name: string) => `DROP TRIGGER ${tableOf(ns, name)}`
+const dropEventSql = (ns: Namespace, name: string) => `DROP EVENT ${tableOf(ns, name)}`
+function createTriggerSql(ns: Namespace, op: Op<'createTrigger'>): string[] {
+  return [
+    `CREATE ${definerClause(op.definer)}TRIGGER ${tableOf(ns, op.name)} ${op.timing} ${op.event} ON ${tableOf(ns, op.table)} FOR EACH ROW ${stripTrailingSemicolons(op.body)}`,
+  ]
+}
+
+/** Operations on a database, a routine, a trigger, an event or several tables: none is about one table's own name. */
+const BROAD = {
+  createDatabase: (_ns, op) => [createDatabaseSql(op.name, op.collation)],
+  // MySQL: database and schema are the same object.
+  createSchema: (_ns, op) => [`CREATE DATABASE ${id(op.name)}`],
+  dropDatabase: (_ns, op) => [`DROP DATABASE ${id(op.name)}`],
+  setServerVariable: (_ns, op) => [`SET GLOBAL ${op.name} = ${variableValue(op.value)}`],
+  dropDatabases: (_ns, op) => op.names.map((name) => `DROP DATABASE ${id(name)}`),
+  dropRoutine: (ns, op) => [dropRoutineSql(ns, op.kind, op.name)],
+  alterRoutine: alterRoutineSql,
+  dropTrigger: (ns, op) => [dropTriggerSql(ns, op.name)],
+  setDatabaseCollation: (_ns, op) => {
+    const to = `CHARACTER SET ${charsetOf(op.collation)} COLLATE ${op.collation}`
+    const tables = op.applyToTables ? (op.tables ?? []) : []
+    return [
+      `ALTER DATABASE ${id(op.name)} ${to}`,
+      ...tables.map((x) => `ALTER TABLE ${tableOf({ database: op.name }, x)} CONVERT TO ${to}`),
+    ]
+  },
+  renameDatabase: (_ns, op) => renameDatabaseSql(op),
+  copyDatabase: (_ns, op) => copyDatabaseSql(op),
+  replaceInColumn: (ns, op) => {
+    const c = id(op.column)
+    const replaced = `${op.regex ? 'REGEXP_REPLACE' : 'REPLACE'}(${c}, ${mysqlLiteral(op.find)}, ${mysqlLiteral(op.replace)})`
+    // REPLACE matches bytes; `<>` would compare in the column's collation, where a case-only change
+    // (ABC → abc under _ai_ci) is "equal" and the row that changes would be skipped. Compared as bytes.
+    const changes = `CAST(${replaced} AS BINARY) <> CAST(${c} AS BINARY)`
+    return [`UPDATE ${tableOf(ns, op.table)} SET ${c} = ${replaced} WHERE ${changes}`]
+  },
+  splitTable: (ns, op) => splitTableSql('mysql', ns, op),
+  moveRepeatingGroup: (ns, op) => moveRepeatingGroupSql('mysql', ns, op),
+  moveTable: (ns, op) => [`RENAME TABLE ${tableOf(ns, op.table)} TO ${tableOf({ database: op.to }, op.table)}`],
+  createView: createViewSql,
+  createRoutine: (ns, op) => [createRoutineSql(ns, op)],
+  // MySQL has no CREATE OR REPLACE for routines, and DDL commits as it goes: the drop is not undone if the new
+  // definition is refused, which is why the whole script is shown first.
+  replaceRoutine: (ns, { replaces, op: _replace, ...rest }) => [
+    dropRoutineSql(ns, replaces.kind, replaces.name),
+    createRoutineSql(ns, { op: 'createRoutine', ...rest }),
+  ],
+  replaceTrigger: (ns, { replaces, op: _replace, ...rest }) => [
+    dropTriggerSql(ns, replaces.name),
+    ...createTriggerSql(ns, { op: 'createTrigger', ...rest }),
+  ],
+  replaceEvent: (ns, { replaces, op: _replace, ...rest }) => [
+    dropEventSql(ns, replaces),
+    ...createEventSql(ns, { op: 'createEvent', ...rest }),
+  ],
+  createTrigger: createTriggerSql,
+  createEvent: createEventSql,
+  enableEvent: (ns, op) => [`ALTER EVENT ${tableOf(ns, op.name)} ENABLE`],
+  disableEvent: (ns, op) => [`ALTER EVENT ${tableOf(ns, op.name)} DISABLE`],
+  dropEvent: (ns, op) => [dropEventSql(ns, op.name)],
+  dropTables: (ns, op) => [`DROP TABLE ${op.tables.map((x) => tableOf(ns, x)).join(', ')}`],
+  dropObjects: (ns, op) =>
+    dropOrder(op.objects).map((o) => `DROP ${objectWord(o.kind)} IF EXISTS ${tableOf(ns, o.name)}`),
+  truncateTables: (ns, op) => op.tables.map((x) => `TRUNCATE TABLE ${tableOf(ns, x)}`),
+  maintainTables: (ns, op) => {
+    if (op.action === 'vacuum') throw noVacuum()
+    return [`${op.action.toUpperCase()} TABLE ${op.tables.map((x) => tableOf(ns, x)).join(', ')}`]
+  },
+  // One statement: MySQL renames the whole list atomically.
+  renameTables: (ns, op) => [
+    `RENAME TABLE ${op.renames.map((r) => `${tableOf(ns, r.from)} TO ${tableOf(ns, r.to)}`).join(', ')}`,
+  ],
+  copyTables: (ns, op) =>
+    op.tables.flatMap((x) =>
+      ONE_TABLE.copyTable(ns, {
+        op: 'copyTable',
+        table: x,
+        newName: x,
+        withData: op.withData,
+        ...(op.toDatabase ? { toDatabase: op.toDatabase } : {}),
+        ...(op.details?.[x]?.columns ? { columns: op.details[x].columns } : {}),
+      })
+    ),
+} satisfies Partial<Builders>
+
+/** Operations on one table, each given its quoted name. */
+const ONE_TABLE = {
+  createTable: onTable(createTableSql),
+  partitionTable: onTable(partitionTableSql),
+  addPartition: onTable((t, op) => [
+    `ALTER TABLE ${t} ADD PARTITION (PARTITION ${id(op.partition.name)}${op.partition.bound ? ` ${op.partition.bound}` : ''})`,
+  ]),
+  dropPartition: onTable((t, op) => [`ALTER TABLE ${t} DROP PARTITION ${id(op.name)}`]),
+  truncatePartition: onTable((t, op) => [`ALTER TABLE ${t} TRUNCATE PARTITION ${id(op.name)}`]),
+  detachPartition: onTable(() => {
+    throw new AdapterError('UNSUPPORTED', 'MySQL has no DETACH PARTITION')
+  }),
+  removePartitioning: onTable((t) => [`ALTER TABLE ${t} REMOVE PARTITIONING`]),
+  maintainPartition: onTable((t, op) => [`ALTER TABLE ${t} ${op.action.toUpperCase()} PARTITION ${id(op.name)}`]),
+  addColumn: onTable((t, op, ns) => [
+    `ALTER TABLE ${t} ADD COLUMN ${columnDef(op.column)}${position(op)}`,
+    ...columnKeySql('mysql', ns, op),
+  ]),
+  modifyColumn: onTable((t, op) => [`ALTER TABLE ${t} ${redefine(op.name, op.column)}${position(op)}`]),
+  dropColumn: onTable((t, op) => [`ALTER TABLE ${t} DROP COLUMN ${id(op.name)}`]),
+  dropColumns: onTable((t, op) => [`ALTER TABLE ${t} ${op.names.map((n) => `DROP COLUMN ${id(n)}`).join(', ')}`]),
+  // One statement: the table is rebuilt once, and either every change lands or none does.
+  modifyColumns: onTable((t, op) => [
+    `ALTER TABLE ${t} ${op.changes.map((c) => redefine(c.name, c.column)).join(', ')}`,
+  ]),
+  // Each column rewritten in its new place, from its full definition (MODIFY replaces it).
+  reorderColumns: onTable((t, op) => [
+    `ALTER TABLE ${t} ${op.columns
+      .map(
+        (c, i) => `MODIFY COLUMN ${columnDef(c)} ${i === 0 ? 'FIRST' : `AFTER ${id(op.columns[i - 1]?.name ?? '')}`}`
+      )
+      .join(', ')}`,
+  ]),
+  setPrimaryKey: onTable((t, op) => [
+    `ALTER TABLE ${t} ${op.current ? 'DROP PRIMARY KEY, ' : ''}ADD PRIMARY KEY (${op.columns.map(id).join(', ')})`,
+  ]),
+  addIndex: onTable((_t, op, ns) => [createIndexSql('mysql', ns, op)]),
+  // MariaDB's DROP INDEX takes no ALGORITHM / LOCK; ALTER TABLE does on both servers.
+  dropIndex: onTable((t, op) => [
+    op.online
+      ? `ALTER TABLE ${t} DROP INDEX ${id(op.name)}, ALGORITHM=INPLACE, LOCK=NONE`
+      : `DROP INDEX ${id(op.name)} ON ${t}`,
+  ]),
+  renameIndex: onTable((t, op) => [`ALTER TABLE ${t} RENAME INDEX ${id(op.name)} TO ${id(op.newName)}`]),
+  alterIndex: onTable((t, op) => {
+    // One ALTER: the old index is never gone without the new one in place.
+    const primary = op.name === 'PRIMARY'
+    const drop = primary ? 'DROP PRIMARY KEY' : `DROP INDEX ${id(op.name)}`
+    return [`ALTER TABLE ${t} ${drop}, ${mysqlAddIndexClause({ ...op.index, table: op.table }, primary)}`]
+  }),
+  addForeignKey: onTable((_t, op, ns) => [addForeignKeySql('mysql', ns, op)]),
+  dropForeignKey: onTable((t, op) => [`ALTER TABLE ${t} DROP FOREIGN KEY ${id(op.name)}`]),
+  dropTable: onTable((t, op) => [`DROP ${objectWord(op.kind)} ${t}`]),
+  truncateTable: onTable((t) => [`TRUNCATE TABLE ${t}`]),
+  renameTable: onTable((t, op, ns) => [`RENAME TABLE ${t} TO ${tableOf(ns, op.newName)}`]),
+  setTableOptions: onTable((t, op) => {
+    const parts = tableOptions(op)
+    if (parts.length === 0) throw new AdapterError('VALIDATION', 'No table option to change')
+    return [`ALTER TABLE ${t} ${parts.join(', ')}`]
+  }),
+  maintainTable: onTable((t, op) => maintainTableSql(t, op.action)),
+  convertCollation: onTable((t, op) => [
+    `ALTER TABLE ${t} CONVERT TO CHARACTER SET ${charsetOf(op.collation)} COLLATE ${op.collation}`,
+  ]),
+  orderTable: onTable((t, op) => {
+    if (!op.column) throw new AdapterError('VALIDATION', 'MySQL orders a table by a column')
+    return [`ALTER TABLE ${t} ORDER BY ${id(op.column)}${op.desc ? ' DESC' : ''}`]
+  }),
+  copyTable: onTable(copyTableSql),
+} satisfies Partial<Builders>
+
+const BUILDERS: Builders = { ...BROAD, ...ONE_TABLE }
+
 export const mysqlDdl: DdlBuilder = {
   build(ns: Namespace, op: DdlOp): string[] {
-    // Database-level ops have no table; handle them before touching op.table.
-    switch (op.op) {
-      case 'createDatabase':
-        return [createDatabaseSql(op.name, op.collation)]
-      case 'createSchema':
-        // MySQL: database and schema are the same object.
-        return [`CREATE DATABASE ${id(op.name)}`]
-
-      case 'dropDatabase':
-        return [`DROP DATABASE ${id(op.name)}`]
-      case 'setServerVariable':
-        // A number or a keyword goes in as itself (`ON`, `1`), anything else as a string literal.
-        return [
-          `SET GLOBAL ${op.name} = ${
-            op.value === undefined
-              ? 'DEFAULT'
-              : /^-?\d+(\.\d+)?$|^(ON|OFF|TRUE|FALSE|DEFAULT)$/i.test(op.value.trim())
-                ? op.value.trim()
-                : mysqlLiteral(op.value)
-          }`,
-        ]
-      case 'dropDatabases':
-        return op.names.map((name) => `DROP DATABASE ${id(name)}`)
-      case 'dropRoutine':
-        return [`DROP ${op.kind === 'function' ? 'FUNCTION' : 'PROCEDURE'} ${quoteTable('mysql', ns, op.name)}`]
-      case 'alterRoutine': {
-        // Only characteristics: the body and the DEFINER cannot be altered, only replaced.
-        const parts = [
-          ...(op.comment !== undefined ? [`COMMENT ${mysqlLiteral(op.comment)}`] : []),
-          ...(op.dataAccess ? [op.dataAccess] : []),
-          ...(op.sqlSecurity ? [`SQL SECURITY ${op.sqlSecurity}`] : []),
-        ]
-        if (parts.length === 0) throw new AdapterError('VALIDATION', 'No routine characteristic to change')
-        return [
-          `ALTER ${op.kind === 'function' ? 'FUNCTION' : 'PROCEDURE'} ${quoteTable('mysql', ns, op.name)} ${parts.join(' ')}`,
-        ]
-      }
-      case 'dropTrigger':
-        return [`DROP TRIGGER ${quoteTable('mysql', ns, op.name)}`]
-      case 'setDatabaseCollation': {
-        const charset = op.collation === 'binary' ? 'binary' : (op.collation.split('_')[0] ?? op.collation)
-        const into = { database: op.name }
-        return [
-          `ALTER DATABASE ${id(op.name)} CHARACTER SET ${charset} COLLATE ${op.collation}`,
-          ...(op.applyToTables ? (op.tables ?? []) : []).map(
-            (x) =>
-              `ALTER TABLE ${quoteTable('mysql', into, x)} CONVERT TO CHARACTER SET ${charset} COLLATE ${op.collation}`
-          ),
-        ]
-      }
-      case 'renameDatabase': {
-        // MySQL has no RENAME DATABASE, so the tables move to a new one. The old database is deliberately NOT
-        // dropped: DROP DATABASE would take whatever was not moved with it, and some of that cannot be seen from
-        // here — routines and events the account has no privilege on are invisible to it yet dropped all the same,
-        // and a table created between the preview and the run is not on the list. What is left is for the user to
-        // inspect and drop through the ordinary, confirmed drop.
-        if (!op.tables) throw new AdapterError('VALIDATION', 'renameDatabase needs the list of tables to move')
-        const from = { database: op.name }
-        const to = { database: op.newName }
-        return [
-          createDatabaseSql(op.newName, op.collation),
-          // One statement for every table: MySQL applies a multi-table RENAME TABLE atomically, so a failure leaves
-          // nothing half-moved.
-          ...(op.tables.length > 0
-            ? [
-                `RENAME TABLE ${op.tables.map((t) => `${quoteTable('mysql', from, t)} TO ${quoteTable('mysql', to, t)}`).join(', ')}`,
-              ]
-            : []),
-        ]
-      }
-      case 'copyDatabase':
-        return copyDatabaseSql(op)
-      case 'replaceInColumn': {
-        const c = id(op.column)
-        const replaced = `${op.regex ? 'REGEXP_REPLACE' : 'REPLACE'}(${c}, ${mysqlLiteral(op.find)}, ${mysqlLiteral(op.replace)})`
-        // REPLACE matches bytes; `<>` would compare in the column's collation, where a case-only change
-        // (ABC → abc under _ai_ci) is "equal" and the row that changes would be skipped. Compared as bytes.
-        const changes = `CAST(${replaced} AS BINARY) <> CAST(${c} AS BINARY)`
-        return [`UPDATE ${quoteTable('mysql', ns, op.table)} SET ${c} = ${replaced} WHERE ${changes}`]
-      }
-      case 'splitTable':
-        return splitTableSql('mysql', ns, op)
-      case 'moveRepeatingGroup':
-        return moveRepeatingGroupSql('mysql', ns, op)
-      case 'moveTable':
-        return [
-          `RENAME TABLE ${quoteTable('mysql', ns, op.table)} TO ${quoteTable('mysql', { database: op.to }, op.table)}`,
-        ]
-      case 'createView': {
-        const cols = op.columns && op.columns.length > 0 ? ` (${op.columns.map(id).join(', ')})` : ''
-        const check = op.checkOption ? `\nWITH ${op.checkOption} CHECK OPTION` : ''
-        return [
-          `CREATE ${op.orReplace ? 'OR REPLACE ' : ''}${op.algorithm ? `ALGORITHM = ${op.algorithm} ` : ''}${definerClause(op.definer)}${op.sqlSecurity ? `SQL SECURITY ${op.sqlSecurity} ` : ''}VIEW ${quoteTable('mysql', ns, op.name)}${cols} AS ${stripTrailingSemicolons(op.select)}${check}`,
-        ]
-      }
-      case 'createRoutine':
-        return [createRoutineSql(ns, op)]
-      case 'replaceRoutine': {
-        // MySQL has no CREATE OR REPLACE for routines, and DDL commits as it goes: the drop is not undone if the
-        // new definition is refused, which is why the whole script is shown first.
-        const { replaces, op: _replace, ...rest } = op
-        return [
-          ...mysqlDdl.build(ns, { op: 'dropRoutine', kind: replaces.kind, name: replaces.name }),
-          createRoutineSql(ns, { op: 'createRoutine', ...rest }),
-        ]
-      }
-      case 'replaceTrigger': {
-        const { replaces, op: _replace, ...rest } = op
-        return [
-          ...mysqlDdl.build(ns, { op: 'dropTrigger', name: replaces.name, table: replaces.table }),
-          ...mysqlDdl.build(ns, { op: 'createTrigger', ...rest }),
-        ]
-      }
-      case 'replaceEvent': {
-        const { replaces, op: _replace, ...rest } = op
-        return [
-          ...mysqlDdl.build(ns, { op: 'dropEvent', name: replaces }),
-          ...mysqlDdl.build(ns, { op: 'createEvent', ...rest }),
-        ]
-      }
-      case 'createTrigger':
-        return [
-          `CREATE ${definerClause(op.definer)}TRIGGER ${quoteTable('mysql', ns, op.name)} ${op.timing} ${op.event} ON ${quoteTable('mysql', ns, op.table)} FOR EACH ROW ${stripTrailingSemicolons(op.body)}`,
-        ]
-      case 'createEvent': {
-        const s = op.schedule
-        const schedule =
-          s.kind === 'at'
-            ? `AT ${mysqlLiteral(s.at)}`
-            : [
-                `EVERY ${s.interval} ${s.unit}`,
-                ...(s.starts ? [`STARTS ${mysqlLiteral(s.starts)}`] : []),
-                ...(s.ends ? [`ENDS ${mysqlLiteral(s.ends)}`] : []),
-              ].join(' ')
-        const comment = op.comment ? ` COMMENT ${mysqlLiteral(op.comment)}` : ''
-        return [
-          `CREATE ${definerClause(op.definer)}EVENT ${quoteTable('mysql', ns, op.name)} ON SCHEDULE ${schedule} ON COMPLETION ${op.preserve ? 'PRESERVE' : 'NOT PRESERVE'} ${op.enabled ? 'ENABLE' : 'DISABLE'}${comment} DO ${stripTrailingSemicolons(op.body)}`,
-        ]
-      }
-      case 'enableEvent':
-        return [`ALTER EVENT ${quoteTable('mysql', ns, op.name)} ENABLE`]
-      case 'disableEvent':
-        return [`ALTER EVENT ${quoteTable('mysql', ns, op.name)} DISABLE`]
-      case 'dropEvent':
-        return [`DROP EVENT ${quoteTable('mysql', ns, op.name)}`]
-      case 'dropTables':
-        return [`DROP TABLE ${op.tables.map((x) => quoteTable('mysql', ns, x)).join(', ')}`]
-      case 'dropObjects':
-        return dropOrder(op.objects).map(
-          (o) =>
-            `DROP ${o.kind === 'table' ? 'TABLE' : o.kind === 'sequence' ? 'SEQUENCE' : 'VIEW'} IF EXISTS ${quoteTable('mysql', ns, o.name)}`
-        )
-      case 'truncateTables':
-        return op.tables.map((x) => `TRUNCATE TABLE ${quoteTable('mysql', ns, x)}`)
-      case 'maintainTables': {
-        if (op.action === 'vacuum') throw new AdapterError('UNSUPPORTED', 'MySQL has no VACUUM; use OPTIMIZE TABLE')
-        const list = op.tables.map((x) => quoteTable('mysql', ns, x)).join(', ')
-        return [`${op.action.toUpperCase()} TABLE ${list}`]
-      }
-      case 'renameTables':
-        // One statement: MySQL renames the whole list atomically.
-        return [
-          `RENAME TABLE ${op.renames.map((r) => `${quoteTable('mysql', ns, r.from)} TO ${quoteTable('mysql', ns, r.to)}`).join(', ')}`,
-        ]
-      case 'copyTables':
-        return op.tables.flatMap((x) =>
-          mysqlDdl.build(ns, {
-            op: 'copyTable',
-            table: x,
-            newName: x,
-            withData: op.withData,
-            ...(op.toDatabase ? { toDatabase: op.toDatabase } : {}),
-            ...(op.details?.[x]?.columns ? { columns: op.details[x].columns } : {}),
-          })
-        )
-      default:
-        break
-    }
-    const t = quoteTable('mysql', ns, op.table)
-    switch (op.op) {
-      case 'createTable': {
-        // MySQL declares RANGE / LIST partitions with the partitioning itself: partition the table once created.
-        if (op.partitionBy) throw new AdapterError('UNSUPPORTED', 'MySQL: create the table, then partition it')
-        const defs = op.columns.map(columnDef)
-        if (op.primaryKey.length > 0) defs.push(`PRIMARY KEY (${op.primaryKey.map(id).join(', ')})`)
-        // engine / collation are schema-validated identifiers (`[A-Za-z0-9_]+`), so they are safe unquoted.
-        const options = [
-          op.engine ? `ENGINE = ${op.engine}` : '',
-          op.collation ? `COLLATE = ${op.collation}` : '',
-          op.comment ? `COMMENT = ${mysqlLiteral(op.comment)}` : '',
-        ].filter(Boolean)
-        return [`CREATE TABLE ${t} (\n  ${defs.join(',\n  ')}\n)${options.length > 0 ? ` ${options.join(' ')}` : ''}`]
-      }
-      case 'partitionTable': {
-        const by = `PARTITION BY ${op.method.toUpperCase()} (${op.expression})`
-        if (op.method === 'hash' || op.method === 'key')
-          return [`ALTER TABLE ${t} ${by}${op.count ? ` PARTITIONS ${op.count}` : ''}`]
-        if (op.partitions.length === 0)
-          throw new AdapterError('VALIDATION', 'RANGE / LIST partitioning needs its partitions')
-        const parts = op.partitions.map((p) => `  PARTITION ${id(p.name)} ${p.bound}`.trimEnd())
-        return [`ALTER TABLE ${t} ${by} (\n${parts.join(',\n')}\n)`]
-      }
-      case 'addPartition':
-        return [
-          `ALTER TABLE ${t} ADD PARTITION (PARTITION ${id(op.partition.name)}${op.partition.bound ? ` ${op.partition.bound}` : ''})`,
-        ]
-      case 'dropPartition':
-        return [`ALTER TABLE ${t} DROP PARTITION ${id(op.name)}`]
-      case 'truncatePartition':
-        return [`ALTER TABLE ${t} TRUNCATE PARTITION ${id(op.name)}`]
-      case 'detachPartition':
-        throw new AdapterError('UNSUPPORTED', 'MySQL has no DETACH PARTITION')
-      case 'removePartitioning':
-        return [`ALTER TABLE ${t} REMOVE PARTITIONING`]
-      case 'maintainPartition':
-        return [`ALTER TABLE ${t} ${op.action.toUpperCase()} PARTITION ${id(op.name)}`]
-      case 'addColumn':
-        return [`ALTER TABLE ${t} ADD COLUMN ${columnDef(op.column)}${position(op)}`, ...columnKeySql('mysql', ns, op)]
-      case 'modifyColumn':
-        return [
-          op.name === op.column.name
-            ? `ALTER TABLE ${t} MODIFY COLUMN ${columnDef(op.column)}${position(op)}`
-            : `ALTER TABLE ${t} CHANGE COLUMN ${id(op.name)} ${columnDef(op.column)}${position(op)}`,
-        ]
-      case 'dropColumn':
-        return [`ALTER TABLE ${t} DROP COLUMN ${id(op.name)}`]
-      case 'dropColumns':
-        return [`ALTER TABLE ${t} ${op.names.map((n) => `DROP COLUMN ${id(n)}`).join(', ')}`]
-      case 'modifyColumns':
-        // One statement: the table is rebuilt once, and either every change lands or none does.
-        return [
-          `ALTER TABLE ${t} ${op.changes
-            .map((c) =>
-              c.name === c.column.name
-                ? `MODIFY COLUMN ${columnDef(c.column)}`
-                : `CHANGE COLUMN ${id(c.name)} ${columnDef(c.column)}`
-            )
-            .join(', ')}`,
-        ]
-      case 'reorderColumns':
-        // Each column rewritten in its new place, from its full definition (MODIFY replaces it).
-        return [
-          `ALTER TABLE ${t} ${op.columns
-            .map(
-              (c, i) =>
-                `MODIFY COLUMN ${columnDef(c)} ${i === 0 ? 'FIRST' : `AFTER ${id(op.columns[i - 1]?.name ?? '')}`}`
-            )
-            .join(', ')}`,
-        ]
-      case 'setPrimaryKey':
-        return [
-          `ALTER TABLE ${t} ${op.current ? 'DROP PRIMARY KEY, ' : ''}ADD PRIMARY KEY (${op.columns.map(id).join(', ')})`,
-        ]
-      case 'addIndex':
-        return [createIndexSql('mysql', ns, op)]
-      case 'dropIndex':
-        // MariaDB's DROP INDEX takes no ALGORITHM / LOCK; ALTER TABLE does on both servers.
-        return [
-          op.online
-            ? `ALTER TABLE ${t} DROP INDEX ${id(op.name)}, ALGORITHM=INPLACE, LOCK=NONE`
-            : `DROP INDEX ${id(op.name)} ON ${t}`,
-        ]
-      case 'renameIndex':
-        return [`ALTER TABLE ${t} RENAME INDEX ${id(op.name)} TO ${id(op.newName)}`]
-      case 'alterIndex': {
-        // One ALTER: the old index is never gone without the new one in place.
-        const primary = op.name === 'PRIMARY'
-        const drop = primary ? 'DROP PRIMARY KEY' : `DROP INDEX ${id(op.name)}`
-        return [`ALTER TABLE ${t} ${drop}, ${mysqlAddIndexClause({ ...op.index, table: op.table }, primary)}`]
-      }
-      case 'addForeignKey':
-        return [addForeignKeySql('mysql', ns, op)]
-      case 'dropForeignKey':
-        return [`ALTER TABLE ${t} DROP FOREIGN KEY ${id(op.name)}`]
-      case 'dropTable':
-        return [`DROP ${op.kind === 'table' ? 'TABLE' : op.kind === 'sequence' ? 'SEQUENCE' : 'VIEW'} ${t}`]
-      case 'truncateTable':
-        return [`TRUNCATE TABLE ${t}`]
-      case 'renameTable':
-        return [`RENAME TABLE ${t} TO ${quoteTable('mysql', ns, op.newName)}`]
-      case 'setTableOptions': {
-        // engine / collation are schema-validated identifiers (`[A-Za-z0-9_]+`), so they are safe unquoted.
-        const parts: string[] = []
-        if (op.comment !== undefined) parts.push(`COMMENT = ${mysqlLiteral(op.comment ?? '')}`)
-        if (op.engine !== undefined) parts.push(`ENGINE = ${op.engine}`)
-        if (op.collation !== undefined) parts.push(`COLLATE = ${op.collation}`)
-        if (op.autoIncrement !== undefined) parts.push(`AUTO_INCREMENT = ${op.autoIncrement}`)
-        if (op.rowFormat !== undefined) parts.push(`ROW_FORMAT = ${op.rowFormat}`)
-        if (op.checksum !== undefined) parts.push(`CHECKSUM = ${op.checksum ? 1 : 0}`)
-        if (op.packKeys !== undefined) parts.push(`PACK_KEYS = ${op.packKeys}`)
-        if (op.delayKeyWrite !== undefined) parts.push(`DELAY_KEY_WRITE = ${op.delayKeyWrite ? 1 : 0}`)
-        if (op.transactional !== undefined) parts.push(`TRANSACTIONAL = ${op.transactional ? 1 : 0}`)
-        if (op.pageChecksum !== undefined) parts.push(`PAGE_CHECKSUM = ${op.pageChecksum ? 1 : 0}`)
-        if (op.statsPersistent !== undefined) parts.push(`STATS_PERSISTENT = ${op.statsPersistent}`)
-        if (op.statsAutoRecalc !== undefined) parts.push(`STATS_AUTO_RECALC = ${op.statsAutoRecalc}`)
-        if (parts.length === 0) throw new AdapterError('VALIDATION', 'No table option to change')
-        return [`ALTER TABLE ${t} ${parts.join(', ')}`]
-      }
-      case 'maintainTable':
-        switch (op.action) {
-          case 'analyze':
-            return [`ANALYZE TABLE ${t}`]
-          case 'optimize':
-            return [`OPTIMIZE TABLE ${t}`]
-          case 'check':
-            return [`CHECK TABLE ${t}`]
-          case 'repair':
-            // MyISAM / ARCHIVE / CSV only; InnoDB answers with a note saying so rather than an error.
-            return [`REPAIR TABLE ${t}`]
-          case 'vacuum':
-            throw new AdapterError('UNSUPPORTED', 'MySQL has no VACUUM; use OPTIMIZE TABLE')
-          case 'checksum':
-            return [`CHECKSUM TABLE ${t}`]
-          case 'flush':
-            // Needs the RELOAD privilege.
-            return [`FLUSH TABLES ${t}`]
-        }
-        break
-      case 'convertCollation': {
-        // A MySQL collation name begins with its character set: utf8mb4_0900_ai_ci → utf8mb4.
-        const charset = op.collation === 'binary' ? 'binary' : (op.collation.split('_')[0] ?? op.collation)
-        return [`ALTER TABLE ${t} CONVERT TO CHARACTER SET ${charset} COLLATE ${op.collation}`]
-      }
-      case 'orderTable':
-        if (!op.column) throw new AdapterError('VALIDATION', 'MySQL orders a table by a column')
-        return [`ALTER TABLE ${t} ORDER BY ${id(op.column)}${op.desc ? ' DESC' : ''}`]
-      case 'copyTable': {
-        const into = { database: op.toDatabase ?? ns.database }
-        // Without another database or another name there is nothing to copy into: the server would refuse it later.
-        if (op.newName === op.table && into.database === ns.database)
-          throw new AdapterError('VALIDATION', 'A table cannot be copied onto itself')
-        const target = quoteTable('mysql', into, op.newName)
-        // Rows only go into a table that is there: dropping it first would leave nothing to insert into.
-        if (op.dropExisting && op.structure === false)
-          throw new AdapterError('VALIDATION', 'A data-only copy cannot drop the table it copies into')
-        const out = op.dropExisting ? [`DROP TABLE IF EXISTS ${target}`] : []
-        // LIKE keeps indexes, keys and AUTO_INCREMENT; foreign keys are added after, when asked for.
-        if (op.structure !== false) out.push(`CREATE TABLE ${target} LIKE ${t}`)
-        if (op.withData) {
-          // Generated columns cannot be inserted, so the caller lists the copyable columns.
-          const cols = op.columns?.map((c) => quoteIdent('mysql', c)).join(', ')
-          out.push(
-            cols
-              ? `INSERT INTO ${target} (${cols}) SELECT ${cols} FROM ${t}`
-              : `INSERT INTO ${target} SELECT * FROM ${t}`
-          )
-        }
-        // The keys still point where the source's do, even when the copy is in another database.
-        for (const fk of op.foreignKeys ?? [])
-          out.push(
-            addForeignKeySql('mysql', into, {
-              op: 'addForeignKey',
-              table: op.newName,
-              ...fk,
-              refDatabase: fk.refDatabase ?? ns.database,
-            })
-          )
-        return out
-      }
-    }
+    // Each builder takes the operation of its own name: the lookup by `op.op` is what pairs them.
+    const build = BUILDERS[op.op] as (ns: Namespace, op: DdlOp) => string[]
+    return build(ns, op)
   },
 }

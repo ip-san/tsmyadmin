@@ -401,10 +401,6 @@
       "worst": 24,
       "excess": 9
     },
-    "packages/adapter/src/mysql/ddl.ts": {
-      "worst": 161,
-      "excess": 175
-    },
     "packages/adapter/src/mysql/errors.ts": {
       "worst": 18,
       "excess": 3
