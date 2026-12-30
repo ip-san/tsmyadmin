@@ -18,6 +18,13 @@ export interface QueryOptions {
    * result says so (`cutShort`): each value is already cut to `binaryLimit`, so it is the rows that give way.
    */
   resultBinaryLimit?: number
+  /**
+   * A name for a statement asked again and again with other parameters (the catalog read behind every page of
+   * rows). PostgreSQL keeps it prepared on the connection under that name, which saves planning it each time: for
+   * the statement that describes a table that was most of its cost. A constant, never text from a request; a
+   * dialect that gains nothing ignores it.
+   */
+  prepared?: string
 }
 
 /** Export reads: whole values, whatever their size. */

@@ -52,6 +52,8 @@ MySQL の DELIMITER 切り替え（`packages/shared/src/sql-script.ts`）で本�
 
 `executeSql`（実体は `sql-console.ts` の `ScriptRunner.execute`）はユーザー SQL の後に `finally` で `ROLLBACK` → `Conn.reset()`（MySQL: `COM_RESET_CONNECTION` + `SET NAMES utf8mb4`、PostgreSQL: `DISCARD ALL`）を必ず行う。ただしキャンセルされた実行だけは例外で、`reset()` せず `discard()` して接続を捨てる（飛んでいる KILL / cancel シグナルが次の借り手に当たらないようにするため）。`ROLLBACK` と `reset()` の最中にキャンセルが来た場合に備え、`reset()` のあとにもう一度確かめて捨てる（確認から返却までの間に I/O を挟まないこと。キャンセル側は信号を送る前に専用の接続を開くので、それ以降に来たキャンセルは終わった実行を見て何も送らない）。セッション変数・ロール・ユーザー変数・一時テーブルがプールの次の借り手に漏れてはならない（conformance の「does not leak session state」が検証）。
 
+PostgreSQL は、表の構造を読む文（`PG_DESCRIBE_TABLE`）を、接続ごとに名前付きの準備済み文として持つ（`QueryOptions.prepared`。実行より計画づくりのほうが長く、表を開くたびに払っていたため）。名前は `tsmyadmin_<名前>_<リセットの回数>` で、`reset()`（`DISCARD ALL` は準備済みの文も消す）のたびに変わる。サーバーが名前を拒んだ接続（文を保てないプーラー越しなど。SQLSTATE 26000 / 42P05）は、それ以降は名前なしで送る。`prepared` に渡すのは定数だけで、何度も同じ文を別の引数で送るものに限る（MySQL は無視する）。
+
 `base.ts` は接続ごとに statement timeout をキャッシュし（`appliedTimeout`、`Conn.id` がキー）、方言は現在の DB / `search_path` をキャッシュする（`Conn.forget()` で破棄）。方言実装の契約: `id` はチェックアウト間で安定していること（mysql2 の promise ラッパーは毎回新しいオブジェクトなので、MySQL は `conn.connection`（コア接続）をキーにする）、`reset()` は失敗時に接続を破棄対象にすること、ユーザー SQL の前に `forgetSessionState` が呼ばれることを前提にキャッシュを持つこと。
 
 ## MariaDB

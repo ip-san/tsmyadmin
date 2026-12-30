@@ -174,7 +174,8 @@ type Rows = (string | number | boolean | null)[][]
 
 async function describeParts(conn: Conn, ns: Namespace, table: string): Promise<[Rows, Rows, Rows, Rows, Rows]> {
   const params = [ns.schema ?? 'public', table, SEP, quoteTable('postgres', ns, table)]
-  const res = await conn.query(PG_DESCRIBE_TABLE, params).catch((err: unknown) => {
+  // Kept prepared: planning this statement took longer than running it, on every page of rows.
+  const res = await conn.query(PG_DESCRIBE_TABLE, params, { prepared: 'describe' }).catch((err: unknown) => {
     // undefined_table / invalid_schema_name: the regclass of a table that is not there.
     if (err instanceof AdapterError && /^(42P01|3F000)$/.test(err.nativeCode ?? '')) throw tableNotFound(ns, table)
     throw err
