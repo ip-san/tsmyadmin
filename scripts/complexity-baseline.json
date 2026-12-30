@@ -273,10 +273,6 @@
       "worst": 26,
       "excess": 11
     },
-    "packages/adapter/src/sql/literal.ts": {
-      "worst": 18,
-      "excess": 3
-    },
     "packages/adapter/src/sql/split.ts": {
       "worst": 45,
       "excess": 38
