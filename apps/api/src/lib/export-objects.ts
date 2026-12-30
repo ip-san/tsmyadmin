@@ -64,45 +64,59 @@ export async function collectRoutines(
   stripDefiner: boolean,
   relationBound: Map<string, string[]>
 ): Promise<Routines> {
-  const x = adapter.exporter
   const seen = new Set<string>()
   const out: Routines = { early: [], late: new Map(), skipped: [] }
   for (const r of await adapter.listRoutines(ns)) {
     if (seen.has(`${r.kind}:${r.name}`)) continue
     seen.add(`${r.kind}:${r.name}`)
-    let def: string | null
-    try {
-      def = await adapter.routineDefinition(ns, r.name, r.kind)
-    } catch (err) {
-      // Dropped between the listing and the SHOW CREATE: named in the dump rather than aborting the download.
-      if (err instanceof AdapterError && err.code === 'NOT_FOUND') def = null
-      else throw err
-    }
-    if (def === null) {
-      out.skipped.push(`${r.kind} ${r.name}`)
-      continue
-    }
-    if (!capabilities(adapter.dialect).routineOverloads) {
-      out.early.push({ ...x.routine(ns, r.kind, r.name, def, stripDefiner), sqlMode: r.sqlMode })
-      continue
-    }
-    // Overloads arrive as one statement each; the body style is decided per overload. A COMMENT ON that follows
-    // an overload stays with it.
-    let last: ProgramStatement | null = null
-    for (const { sql } of splitStatements(def, 'postgres')) {
-      if (/^COMMENT\s+ON\s/i.test(sql) && last) {
-        last.sql += `;\n${sql}`
-        continue
-      }
-      last = x.routine(ns, r.kind, r.name, sql, stripDefiner)
-      if (isSqlStandardBody(sql) || signatureUses(sql, relationBound.get(r.name) ?? [])) {
-        const group = out.late.get(r.name) ?? []
-        group.push(last)
-        out.late.set(r.name, group)
-      } else out.early.push(last)
-    }
+    const def = await readableDefinition(adapter, ns, r)
+    if (def === null) out.skipped.push(`${r.kind} ${r.name}`)
+    else if (!capabilities(adapter.dialect).routineOverloads)
+      out.early.push({ ...adapter.exporter.routine(ns, r.kind, r.name, def, stripDefiner), sqlMode: r.sqlMode })
+    else placeOverloads(out, adapter, ns, r, def, stripDefiner, relationBound.get(r.name) ?? [])
   }
   return out
+}
+
+type ListedRoutine = Awaited<ReturnType<DatabaseAdapter['listRoutines']>>[number]
+
+/** A routine's definition, or null when it was dropped between the listing and the SHOW CREATE. */
+async function readableDefinition(adapter: DatabaseAdapter, ns: Namespace, r: ListedRoutine): Promise<string | null> {
+  try {
+    return await adapter.routineDefinition(ns, r.name, r.kind)
+  } catch (err) {
+    // Named in the dump rather than aborting the download.
+    if (err instanceof AdapterError && err.code === 'NOT_FOUND') return null
+    throw err
+  }
+}
+
+/**
+ * The overloads of one PostgreSQL routine, each before or after the tables. They arrive as one statement each; the
+ * body style is decided per overload. A COMMENT ON that follows an overload stays with it.
+ */
+function placeOverloads(
+  out: Routines,
+  adapter: DatabaseAdapter,
+  ns: Namespace,
+  r: ListedRoutine,
+  def: string,
+  stripDefiner: boolean,
+  relations: string[]
+): void {
+  let last: ProgramStatement | null = null
+  for (const { sql } of splitStatements(def, 'postgres')) {
+    if (/^COMMENT\s+ON\s/i.test(sql) && last) {
+      last.sql += `;\n${sql}`
+      continue
+    }
+    last = adapter.exporter.routine(ns, r.kind, r.name, sql, stripDefiner)
+    if (isSqlStandardBody(sql) || signatureUses(sql, relations)) {
+      const group = out.late.get(r.name) ?? []
+      group.push(last)
+      out.late.set(r.name, group)
+    } else out.early.push(last)
+  }
 }
 
 /**
@@ -213,6 +227,42 @@ export function orderObjects(objects: LateObject[], catalog: ObjectDependency[] 
   return out
 }
 
+/**
+ * What a dump does with one of its objects as a view: nothing (a table or a sequence, or a plain view in a data-only
+ * dump), write it as a table of its own, only refresh it (a materialized view in a data-only dump, in dependency
+ * order), or create it.
+ */
+function viewPart(info: TableInfo, q: ExportQuery): 'none' | 'table' | 'refresh' | 'create' {
+  if (info.kind === 'table' || info.kind === 'sequence') return 'none'
+  if (q.viewsAsTables === '1' && (info.kind === 'view' || info.kind === 'materialized_view')) return 'table'
+  if (q.structure === '1') return 'create'
+  return info.kind === 'materialized_view' ? 'refresh' : 'none'
+}
+
+/** The statements that create a view, or null when the account may not read its definition. */
+async function viewStatements(
+  adapter: DatabaseAdapter,
+  ns: Namespace,
+  table: string,
+  info: TableInfo,
+  q: ExportQuery
+): Promise<string[] | null> {
+  let created: string[]
+  try {
+    created = await adapter.showCreateTable(ns, table)
+  } catch (err) {
+    // SHOW VIEW privilege missing: named in the dump (like routines) instead of failing the download.
+    if (err instanceof AdapterError && err.code === 'PERMISSION_DENIED') return null
+    throw err
+  }
+  const statements = created.map((stmt) => (q.stripDefiner === '1' ? adapter.exporter.withoutDefiner(stmt) : stmt))
+  // Like pg_dump: a materialized view is created empty and refreshed once its sources hold their rows, so a
+  // structure-only dump followed by a data-only one does not leave it stale.
+  if (info.kind === 'materialized_view' && capabilities(adapter.dialect).dump.materializedViews && statements[0])
+    statements[0] = `${statements[0]}\nWITH NO DATA`
+  return statements
+}
+
 /** The views of a dump, as text for after the tables; `viewTables` are those written as tables of their own instead. */
 export async function collectViews(
   adapter: DatabaseAdapter,
@@ -229,32 +279,16 @@ export async function collectViews(
   // Views written as tables of their own (their columns, and their rows as data).
   const viewTables = new Set<string>()
   for (const [table, info] of infos) {
-    if (info.kind === 'table' || info.kind === 'sequence') continue
-    if (q.viewsAsTables === '1' && (info.kind === 'view' || info.kind === 'materialized_view')) {
-      viewTables.add(table)
+    const part = viewPart(info, q)
+    if (part === 'table') viewTables.add(table)
+    // Listed without text: the refresh below goes by it.
+    else if (part === 'refresh') late.push({ kind: 'view', name: table, statements: [], text: '' })
+    if (part !== 'create') continue
+    const statements = await viewStatements(adapter, ns, table, info, q)
+    if (statements === null) {
+      unreadableViews.push(table)
       continue
     }
-    // A data-only dump still refreshes its materialized views, in dependency order: listed without text.
-    if (!structure) {
-      if (info.kind === 'materialized_view') late.push({ kind: 'view', name: table, statements: [], text: '' })
-      continue
-    }
-    let created: string[]
-    try {
-      created = await adapter.showCreateTable(ns, table)
-    } catch (err) {
-      // SHOW VIEW privilege missing: named in the dump (like routines) instead of failing the download.
-      if (err instanceof AdapterError && err.code === 'PERMISSION_DENIED') {
-        unreadableViews.push(table)
-        continue
-      }
-      throw err
-    }
-    const statements = created.map((stmt) => (q.stripDefiner === '1' ? adapter.exporter.withoutDefiner(stmt) : stmt))
-    // Like pg_dump: a materialized view is created empty and refreshed once its sources hold their rows (below),
-    // so a structure-only dump followed by a data-only one does not leave it stale.
-    if (info.kind === 'materialized_view' && dump.materializedViews && statements[0])
-      statements[0] = `${statements[0]}\nWITH NO DATA`
     const all = drops && !dump.dropsInOneSection ? [adapter.exporter.dropIfExists(ns, info), ...statements] : statements
     late.push({
       kind: 'view',
@@ -343,10 +377,9 @@ export async function sequenceSections(
     if (opts.structure) {
       text += opts.heading(`Sequence: ${commentText(table)}`)
       if (opts.drops) text += `${adapter.exporter.dropIfExists(ns, info)};\n`
-      for (const stmt of statements) {
-        if (SEQUENCE_OWNER.test(stmt)) ownership.push(stmt)
-        else if (!SEQUENCE_VALUE.test(stmt)) text += `${opts.ifNotExists ? ifNotExists(stmt) : stmt};\n\n`
-      }
+      ownership.push(...statements.filter((stmt) => SEQUENCE_OWNER.test(stmt)))
+      const structure = statements.filter((stmt) => !SEQUENCE_OWNER.test(stmt) && !SEQUENCE_VALUE.test(stmt))
+      text += structure.map((stmt) => `${opts.ifNotExists ? ifNotExists(stmt) : stmt};\n\n`).join('')
     }
     if (opts.data) positions.push(...statements.filter((s) => SEQUENCE_VALUE.test(s)))
   }
