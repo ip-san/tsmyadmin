@@ -84,7 +84,7 @@ export function mapMysqlError(err: unknown, mariadb: boolean): AdapterError {
   if (err instanceof AdapterError) return err
   const tls = tlsError(err)
   if (tls) return tls
-  const e = err as DriverError
+  const e = (err ?? {}) as DriverError
   const code = nativeCodeOf(e, mariadb)
   const detail = wordingOf(e, err)
   const kind = kindOf(code, e.fatal === true)
