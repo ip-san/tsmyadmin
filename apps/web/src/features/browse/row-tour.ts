@@ -110,6 +110,20 @@ function linkOf(from: RowNode, to: RowNode, label: string): Link | undefined {
     : undefined
 }
 
+/** Box names are the boxes' keys: two rows that read the same (no key, the same values) are told apart by a number. */
+function boxNames(nodes: readonly RowNode[]): Map<string, string> {
+  const nameOf = new Map<string, string>()
+  const taken = new Set<string>()
+  for (const n of nodes) {
+    const base = rowLabel(n).label
+    let name = base
+    for (let i = 2; taken.has(name); i++) name = `${base} (${i})`
+    taken.add(name)
+    nameOf.set(n.id, name)
+  }
+  return nameOf
+}
+
 /**
  * A row and the rows its foreign keys join it to, told so that it is understood more with each scene: the row, the
  * rows it refers to (the value that matches, marked on both), the rows that refer to it, the rows those refer to,
@@ -128,16 +142,7 @@ export function rowTour(
   if (!root) return undefined
   const ids = [rootId, ...[...graph.nodes.keys()].filter((id) => id !== rootId)].slice(0, ROWS_DRAWN)
   const nodes = ids.flatMap((id) => graph.nodes.get(id) ?? [])
-  // Box names are the boxes' keys: two rows that read the same (no key, the same values) are told apart.
-  const nameOf = new Map<string, string>()
-  const taken = new Set<string>()
-  for (const n of nodes) {
-    const base = rowLabel(n).label
-    let name = base
-    for (let i = 2; taken.has(name); i++) name = `${base} (${i})`
-    taken.add(name)
-    nameOf.set(n.id, name)
-  }
+  const nameOf = boxNames(nodes)
   // A key whose columns are not known on either side is not drawn: its line would start at a value that is not it.
   const links = graph.arrows.flatMap((a) => {
     const from = graph.nodes.get(a.from)

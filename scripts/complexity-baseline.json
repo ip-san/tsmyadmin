@@ -65,10 +65,6 @@
       "worst": 33,
       "excess": 24
     },
-    "apps/web/src/components/schema-diagram/layout.ts": {
-      "worst": 25,
-      "excess": 10
-    },
     "apps/web/src/components/schema-diagram/SchemaDiagram.tsx": {
       "worst": 23,
       "excess": 17
@@ -92,10 +88,6 @@
     "apps/web/src/features/browse/GisView.tsx": {
       "worst": 25,
       "excess": 11
-    },
-    "apps/web/src/features/browse/row-tour.ts": {
-      "worst": 17,
-      "excess": 2
     },
     "apps/web/src/features/browse/RowsGrid.tsx": {
       "worst": 22,
@@ -276,14 +268,6 @@
     "packages/adapter/src/base.ts": {
       "worst": 24,
       "excess": 9
-    },
-    "packages/adapter/src/mysql/scan.ts": {
-      "worst": 17,
-      "excess": 2
-    },
-    "packages/adapter/src/mysql/server.ts": {
-      "worst": 16,
-      "excess": 1
     },
     "packages/adapter/src/sql-console.ts": {
       "worst": 26,

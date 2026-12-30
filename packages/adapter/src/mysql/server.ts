@@ -476,25 +476,30 @@ export async function mysqlTableUsage(conn: Conn, database: string): Promise<Tab
     if (isDenied(err)) return none('denied')
     throw err
   }
+  const { tables, indexes } = usageOf(rows)
+  return { status: 'ok', unit: 'rows', since: await mysqlStartedAt(conn), tables, indexes }
+}
+
+/**
+ * The reads of each table and index, from rows of table, index (NULL for reads without one), reads and NON_UNIQUE
+ * (NULL for an index the catalog does not list: read as not unique).
+ */
+function usageOf(rows: unknown[][]): Pick<TableUsageReport, 'tables' | 'indexes'> {
   const tables = new Map<string, { table: string; fullReads: number; indexReads: number }>()
   const indexes: TableUsageReport['indexes'] = []
   for (const r of rows) {
     const table = str(r[0])
     const reads = Number(r[2] ?? 0)
     const t = tables.get(table) ?? { table, fullReads: 0, indexReads: 0 }
-    if (r[1] === null || r[1] === undefined) t.fullReads += reads
-    else {
-      t.indexReads += reads
-      indexes.push({
-        table,
-        index: str(r[1]),
-        reads,
-        unique: r[3] !== null && r[3] !== undefined && Number(r[3]) === 0,
-      })
-    }
     tables.set(table, t)
+    if (r[1] === null || r[1] === undefined) {
+      t.fullReads += reads
+      continue
+    }
+    t.indexReads += reads
+    indexes.push({ table, index: str(r[1]), reads, unique: r[3] !== null && r[3] !== undefined && Number(r[3]) === 0 })
   }
-  return { status: 'ok', unit: 'rows', since: await mysqlStartedAt(conn), tables: [...tables.values()], indexes }
+  return { tables: [...tables.values()], indexes }
 }
 
 /** Unknown (null) when the server will not say: the counts are there all the same. */
