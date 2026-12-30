@@ -128,19 +128,10 @@ export function displayText(t: ColumnTransform, cell: Cell): string | null {
   if (typeof cell === 'object') return null
   const text = String(cell)
   switch (t.kind) {
-    case 'substring': {
-      const chars = Array.from(text)
-      const start = t.start ?? 0
-      const length = t.length ?? chars.length
-      const part = chars.slice(start, start + length).join('')
-      return start + length < chars.length ? `${part}…` : part
-    }
-    case 'boolean': {
-      const word = text.trim().toLowerCase()
-      if (TRUE_WORDS.has(word)) return t.trueText || locale.common.yes
-      if (FALSE_WORDS.has(word)) return t.falseText || locale.common.no
-      return null
-    }
+    case 'substring':
+      return substring(t, text)
+    case 'boolean':
+      return booleanWord(t, text)
     case 'date':
       return formatDate(text, t.format ?? 'YYYY-MM-DD')
     case 'ipv4':
@@ -152,6 +143,23 @@ export function displayText(t: ColumnTransform, cell: Cell): string | null {
   }
 }
 
+/** A part of the text, counted in characters (not UTF-16 units), with `…` where more follows. */
+function substring(t: ColumnTransform, text: string): string {
+  const chars = Array.from(text)
+  const start = t.start ?? 0
+  const length = t.length ?? chars.length
+  const part = chars.slice(start, start + length).join('')
+  return start + length < chars.length ? `${part}…` : part
+}
+
+/** A yes/no value as the words chosen for it; null for a value that is neither. */
+function booleanWord(t: ColumnTransform, text: string): string | null {
+  const word = text.trim().toLowerCase()
+  if (TRUE_WORDS.has(word)) return t.trueText || locale.common.yes
+  if (FALSE_WORDS.has(word)) return t.falseText || locale.common.no
+  return null
+}
+
 /** What is said about a value the input transformation refuses, in the interface's language; '' when it is fine. */
 export function inputMessage(t: ColumnTransform, text: string): string {
   const problem = inputProblem(t, text)
@@ -161,28 +169,42 @@ export function inputMessage(t: ColumnTransform, text: string): string {
   return problem === 'json' ? locale.rows.invalidJson : locale.rows.invalidXml
 }
 
+/** Whether the text matches the pattern; a pattern that is no regular expression refuses nothing. */
+function matchesPattern(pattern: string, text: string): boolean {
+  try {
+    return new RegExp(pattern).test(text)
+  } catch {
+    return true
+  }
+}
+
+function parsesAsJson(text: string): boolean {
+  try {
+    JSON.parse(text)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function parsesAsXml(text: string): boolean {
+  const doc = new DOMParser().parseFromString(text, 'application/xml')
+  return doc.getElementsByTagName('parsererror').length === 0
+}
+
 /** What is wrong with a value typed into a form, by the column's input transformation: null when nothing is. */
 export function inputProblem(t: ColumnTransform, text: string): 'pattern' | 'json' | 'xml' | 'ipv4' | null {
   if (text === '') return null
-  if (t.kind === 'pattern') {
-    try {
-      return new RegExp(t.pattern ?? '').test(text) ? null : 'pattern'
-    } catch {
+  switch (t.kind) {
+    case 'pattern':
+      return matchesPattern(t.pattern ?? '', text) ? null : 'pattern'
+    case 'ipv4-to-int':
+      return ipv4ToInt(text) === null ? 'ipv4' : null
+    case 'json-input':
+      return parsesAsJson(text) ? null : 'json'
+    case 'xml-input':
+      return parsesAsXml(text) ? null : 'xml'
+    default:
       return null
-    }
   }
-  if (t.kind === 'ipv4-to-int') return ipv4ToInt(text) === null ? 'ipv4' : null
-  if (t.kind === 'json-input') {
-    try {
-      JSON.parse(text)
-      return null
-    } catch {
-      return 'json'
-    }
-  }
-  if (t.kind === 'xml-input') {
-    const doc = new DOMParser().parseFromString(text, 'application/xml')
-    return doc.getElementsByTagName('parsererror').length > 0 ? 'xml' : null
-  }
-  return null
 }

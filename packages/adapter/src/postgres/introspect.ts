@@ -83,23 +83,35 @@ export async function pgListTables(conn: Conn, ns: Namespace): Promise<TableInfo
       [ns.schema ?? 'public']
     )
   )
-  return r.rows.map((row) => {
-    const kind = str(row[1])
-    const est = Number(row[2])
-    return {
-      name: str(row[0]),
-      kind: kind === 'v' ? 'view' : kind === 'm' ? 'materialized_view' : kind === 'S' ? 'sequence' : 'table',
-      // A plain view has no rows of its own (reltuples is 0, not an estimate).
-      rowEstimate: kind !== 'v' && Number.isFinite(est) && est >= 0 ? Math.round(est) : null,
-      engine: null,
-      comment: strOrNull(row[3]),
-      sizeBytes: row[4] === null || row[4] === undefined ? null : Number(row[4]),
-      inherits: list(row[5]),
-      ...(typeof row[6] === 'string' && typeof row[7] === 'string'
-        ? { ownedBy: { table: row[6], column: row[7] } }
-        : {}),
-    }
-  })
+  return r.rows.map(tableRow)
+}
+
+/** What pg_class calls the kinds that are not a table (`r`, `p` and `f` are listed as one). */
+const RELATION_KINDS = new Map<string, TableInfo['kind']>([
+  ['v', 'view'],
+  ['m', 'materialized_view'],
+  ['S', 'sequence'],
+])
+
+/**
+ * One row of the table list. Columns: name, relkind, estimated rows, comment, size, the tables it inherits from, and
+ * for a sequence the table and column that own it.
+ */
+function tableRow(row: unknown[]): TableInfo {
+  const kind = str(row[1])
+  const est = Number(row[2])
+  const owned = typeof row[6] === 'string' && typeof row[7] === 'string' ? { table: row[6], column: row[7] } : null
+  return {
+    name: str(row[0]),
+    kind: RELATION_KINDS.get(kind) ?? 'table',
+    // A plain view has no rows of its own (reltuples is 0, not an estimate).
+    rowEstimate: kind !== 'v' && Number.isFinite(est) && est >= 0 ? Math.round(est) : null,
+    engine: null,
+    comment: strOrNull(row[3]),
+    sizeBytes: row[4] === null || row[4] === undefined ? null : Number(row[4]),
+    inherits: list(row[5]),
+    ...(owned ? { ownedBy: owned } : {}),
+  }
 }
 
 /**

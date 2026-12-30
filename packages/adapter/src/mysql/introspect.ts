@@ -151,17 +151,24 @@ function unquoteMariaDefault(quoted: string): string {
   let out = ''
   for (let i = 0; i < body.length; i++) {
     const c = body[i] as string
-    if (c === "'" && body[i + 1] === "'") {
+    const next = body[i + 1]
+    if (c === "'" && next === "'") {
       out += "'"
       i++
-    } else if (c === '\\') {
-      const next = body[i + 1]
-      out += next === 'n' ? '\n' : next === 'r' ? '\r' : next === '0' ? '\0' : (next ?? '\\')
-      if (next !== undefined) i++
+    } else if (c === '\\' && next !== undefined) {
+      out += MARIA_ESCAPES.get(next) ?? next
+      i++
     } else out += c
   }
   return out
 }
+
+/** What follows a backslash in a MariaDB default, where it is not the character itself. */
+const MARIA_ESCAPES = new Map([
+  ['n', '\n'],
+  ['r', '\r'],
+  ['0', '\0'],
+])
 
 /**
  * MariaDB (10.2.7+) reports `COLUMN_DEFAULT` in its own format: a literal is quoted (`'abc'`), "no default" is
@@ -261,6 +268,77 @@ export async function mysqlListIndexComments(conn: Conn, ns: Namespace): Promise
   }))
 }
 
+/**
+ * Rows of STATISTICS, one per indexed column in order, as indexes: the primary key first, the others by name.
+ * Columns: index, NON_UNIQUE, (unused), column, type, SUB_PART, EXPRESSION, comment.
+ */
+function groupIndexes(rows: unknown[][]): IndexDef[] {
+  const indexMap = new Map<string, IndexDef>()
+  for (const row of rows) {
+    const name = str(row[0])
+    const entry = indexMap.get(name) ?? {
+      name,
+      unique: num(row[1]) === 0,
+      primary: name === 'PRIMARY',
+      predicate: null,
+      definition: null,
+      columns: [],
+      type: strOrNull(row[4]),
+      lengths: {},
+      // An index without one says '' (MySQL keeps no NULL here).
+      comment: strOrNull(row[7]) || null,
+    }
+    // SUB_PART is the prefix length of a column indexed by its first N characters; EXPRESSION a functional part.
+    if (row[3] !== null && row[5] !== null) entry.lengths[str(row[3])] = num(row[5]) ?? 0
+    entry.columns.push(row[3] === null ? `(${str(row[6])})` : str(row[3]))
+    indexMap.set(name, entry)
+  }
+  return [...indexMap.values()].sort((a, b) => (a.primary ? -1 : b.primary ? 1 : a.name.localeCompare(b.name)))
+}
+
+/**
+ * Rows of KEY_COLUMN_USAGE for the keys that refer to a table, one per key column in order, as keys. Columns:
+ * constraint, holding schema, holding table, column, referenced column.
+ */
+function groupReferencingKeys(rows: unknown[][]): Map<string, ReferencingKeyDef> {
+  const refMap = new Map<string, ReferencingKeyDef>()
+  for (const row of rows) {
+    const key = `${str(row[1])}.${str(row[2])}.${str(row[0])}`
+    const entry = refMap.get(key) ?? {
+      name: str(row[0]),
+      fromNamespace: { database: str(row[1]) },
+      fromTable: str(row[2]),
+      fromColumns: [],
+      columns: [],
+    }
+    entry.fromColumns.push(str(row[3]))
+    entry.columns.push(str(row[4]))
+    refMap.set(key, entry)
+  }
+  return refMap
+}
+
+/**
+ * One row of information_schema.COLUMNS as a column. Columns: name, type, IS_NULLABLE, default, EXTRA, comment,
+ * collation, COLUMN_KEY, GENERATION_EXPRESSION. `checks` are MariaDB's column-level CHECKs, by column.
+ */
+function columnOf(row: unknown[], checks: ReadonlyMap<string, string>, mariadb: boolean): ColumnDef {
+  const extra = str(row[4])
+  const { text, expr } = normaliseDefault(strOrNull(row[3]), extra, str(row[1]), mariadb)
+  return {
+    name: str(row[0]),
+    dataType: str(row[1]),
+    nullable: str(row[2]) === 'YES',
+    default: text,
+    defaultIsExpression: expr,
+    extra,
+    comment: strOrNull(row[5]) || null,
+    collation: strOrNull(row[6]),
+    check: checks.get(str(row[0])) ?? null,
+    generated: generatedOf(extra, strOrNull(row[8]), mariadb),
+  }
+}
+
 export async function mysqlDescribeTable(
   conn: Conn,
   ns: Namespace,
@@ -294,45 +372,10 @@ export async function mysqlDescribeTable(
     )
     for (const row of rows.rows) checks.set(str(row[0]), str(row[1]))
   }
-  const columns: ColumnDef[] = cols.rows.map((row) => {
-    const extra = str(row[4])
-    const { text, expr } = normaliseDefault(strOrNull(row[3]), extra, str(row[1]), mariadb)
-    return {
-      name: str(row[0]),
-      dataType: str(row[1]),
-      nullable: str(row[2]) === 'YES',
-      default: text,
-      defaultIsExpression: expr,
-      extra,
-      comment: strOrNull(row[5]) || null,
-      collation: strOrNull(row[6]),
-      check: checks.get(str(row[0])) ?? null,
-      generated: generatedOf(extra, strOrNull(row[8]), mariadb),
-    }
-  })
+  const columns: ColumnDef[] = cols.rows.map((row) => columnOf(row, checks, mariadb))
 
   const idx = firstResult(await queryIndexes(conn, ns, table))
-  const indexMap = new Map<string, IndexDef>()
-  for (const row of idx.rows) {
-    const name = str(row[0])
-    const entry = indexMap.get(name) ?? {
-      name,
-      unique: num(row[1]) === 0,
-      primary: name === 'PRIMARY',
-      predicate: null,
-      definition: null,
-      columns: [],
-      type: strOrNull(row[4]),
-      lengths: {},
-      // An index without one says '' (MySQL keeps no NULL here).
-      comment: strOrNull(row[7]) || null,
-    }
-    // SUB_PART is the prefix length of a column indexed by its first N characters; EXPRESSION a functional part.
-    if (row[3] !== null && row[5] !== null) entry.lengths[str(row[3])] = num(row[5]) ?? 0
-    entry.columns.push(row[3] === null ? `(${str(row[6])})` : str(row[3]))
-    indexMap.set(name, entry)
-  }
-  const indexes = [...indexMap.values()].sort((a, b) => (a.primary ? -1 : b.primary ? 1 : a.name.localeCompare(b.name)))
+  const indexes = groupIndexes(idx.rows)
   const primaryKey = indexes.find((i) => i.primary)?.columns ?? []
 
   const fk = firstResult(
@@ -356,20 +399,7 @@ export async function mysqlDescribeTable(
       [ns.database, table]
     )
   )
-  const refMap = new Map<string, ReferencingKeyDef>()
-  for (const row of refs.rows) {
-    const key = `${str(row[1])}.${str(row[2])}.${str(row[0])}`
-    const entry = refMap.get(key) ?? {
-      name: str(row[0]),
-      fromNamespace: { database: str(row[1]) },
-      fromTable: str(row[2]),
-      fromColumns: [],
-      columns: [],
-    }
-    entry.fromColumns.push(str(row[3]))
-    entry.columns.push(str(row[4]))
-    refMap.set(key, entry)
-  }
+  const refMap = groupReferencingKeys(refs.rows)
 
   return {
     name: table,

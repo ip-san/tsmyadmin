@@ -80,9 +80,10 @@ export function describeConnectionLoss(env: ConformanceEnv): void {
         for (const id of ids) await env.db.killProcess(id, 'connection').catch(() => undefined)
 
         // Straight away, with no pause for the socket close to arrive: this is the race that sends a request to a
-        // dead connection. Several requests in a row, so each of the dead ones is met.
+        // dead connection. Several requests in a row, so each of the dead ones is met: each can fail one request
+        // (it is dropped then), so three more than there were connections leaves three that must succeed.
         const outcomes: string[] = []
-        for (let i = 0; i < 6; i++) {
+        for (let i = 0; i < ids.size + 3; i++) {
           outcomes.push(
             await victim.listTables(ns).then(
               () => 'ok',

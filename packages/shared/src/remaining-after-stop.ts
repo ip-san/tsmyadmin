@@ -15,22 +15,29 @@ const CONCURRENT_BUILD = /^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\b/i
  * same statement fail, so the operation is previewed again (which drops that index first) rather than its rest run.
  */
 export function remainingAfterStop(sql: readonly string[], results: readonly StatementResult[]): string[] | null {
-  let resume = 0
-  for (const r of results) {
-    const at = r.statement
-    if (at === undefined || sql[at]?.trim() !== r.sql.trim()) return null
-    if (r.kind === 'error') {
-      // Cut short on its COMMIT, a transaction may have committed before the stop reached it: not known.
-      if (END.test(sql[at] ?? '') || CONCURRENT_BUILD.test(sql[at] ?? '')) return null
-      resume = at
-      break
-    }
-    resume = Math.max(resume, at + 1)
-  }
+  const resume = resumeAt(sql, results)
+  if (resume === null) return null
   let open: number | null = null
   for (const [i, s] of sql.slice(0, resume).entries()) {
     if (BEGIN.test(s)) open = i
     else if (END.test(s)) open = null
   }
   return sql.slice(open ?? resume)
+}
+
+/** The statement to go on from: the one the stop cut short, or the one after the last that ended. Null when not known. */
+function resumeAt(sql: readonly string[], results: readonly StatementResult[]): number | null {
+  let resume = 0
+  for (const r of results) {
+    const at = r.statement
+    if (at === undefined || sql[at]?.trim() !== r.sql.trim()) return null
+    if (r.kind !== 'error') {
+      resume = Math.max(resume, at + 1)
+      continue
+    }
+    // Cut short on its COMMIT, a transaction may have committed before the stop reached it: not known.
+    const cut = sql[at] ?? ''
+    return END.test(cut) || CONCURRENT_BUILD.test(cut) ? null : at
+  }
+  return resume
 }

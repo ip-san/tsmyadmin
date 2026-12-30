@@ -8,6 +8,17 @@ import { AdapterError } from '../types.ts'
  * (`numeric(10,2)`). Null when a parameter has no name (the create form needs one) or carries a default.
  */
 function parseArguments(list: string): RoutineDetail['params'] | null {
+  const params: RoutineDetail['params'] = []
+  for (const part of splitArguments(list)) {
+    const param = parameterOf(part)
+    if (param === null) return null
+    params.push(param)
+  }
+  return params
+}
+
+/** The parts of an argument list, cut at the commas outside parentheses; blank ones kept, but for a blank last one. */
+function splitArguments(list: string): string[] {
   const parts: string[] = []
   let depth = 0
   let current = ''
@@ -20,17 +31,17 @@ function parseArguments(list: string): RoutineDetail['params'] | null {
     } else current += ch
   }
   if (current.trim() !== '') parts.push(current.trim())
-  const params: RoutineDetail['params'] = []
-  for (const part of parts) {
-    if (/\sDEFAULT\s/i.test(part) || /^VARIADIC\s/i.test(part)) return null
-    const m = /^(?:(IN|OUT|INOUT)\s+)?("(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)\s+(.+)$/i.exec(part)
-    if (!m) return null
-    const name = (m[2] as string).startsWith('"')
-      ? (m[2] as string).slice(1, -1).replaceAll('""', '"')
-      : (m[2] as string)
-    params.push({ mode: (m[1] ?? 'IN').toUpperCase() as 'IN' | 'OUT' | 'INOUT', name, type: m[3] as string })
-  }
-  return params
+  return parts
+}
+
+/** One argument as `[mode] name type`; null for what the create form cannot say (no name, a default, VARIADIC). */
+function parameterOf(part: string): RoutineDetail['params'][number] | null {
+  if (/\sDEFAULT\s/i.test(part) || /^VARIADIC\s/i.test(part)) return null
+  const m = /^(?:(IN|OUT|INOUT)\s+)?("(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)\s+(.+)$/i.exec(part)
+  if (!m) return null
+  const written = m[2] as string
+  const name = written.startsWith('"') ? written.slice(1, -1).replaceAll('""', '"') : written
+  return { mode: (m[1] ?? 'IN').toUpperCase() as 'IN' | 'OUT' | 'INOUT', name, type: m[3] as string }
 }
 
 /**

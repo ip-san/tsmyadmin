@@ -52,35 +52,45 @@ function pgRoutineSignature(statement: string): string | null {
   // two quoted parts side by side: allowed inside one as well, the ways to read it would double with each.
   const m = /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:FUNCTION|PROCEDURE)\s+((?:"[^"]*"|[^\s("])+)\(/i.exec(statement)
   if (!m) return null
-  // Argument list up to the matching parenthesis, split at top-level commas; DEFAULT expressions are not part
-  // of a signature.
+  // DEFAULT expressions are not part of a signature.
+  const args = argumentList(statement.slice(m[0].length))
+  if (args === null) return null
+  const identity = args.map((a) => a.replace(/\s+DEFAULT\s[\s\S]*$/i, '').trim()).filter((a) => a.length > 0)
+  return `${m[1]}(${identity.join(', ')})`
+}
+
+/** How far a bracket moves the nesting depth. */
+const DEPTH = new Map([
+  ['(', 1],
+  ['[', 1],
+  [')', -1],
+  [']', -1],
+])
+
+/**
+ * The arguments that follow an opening parenthesis, up to the one that matches it, split at top-level commas; null
+ * when it never closes. Brackets and commas inside a quoted name or string are text.
+ */
+function argumentList(text: string): string[] | null {
   const args: string[] = []
   let depth = 1
   let quote: string | null = null
   let current = ''
-  let closed = false
-  for (const ch of statement.slice(m[0].length)) {
-    if (quote) {
+  for (const ch of text) {
+    if (quote !== null) {
       current += ch
-      if (ch === quote) quote = null
+      quote = ch === quote ? null : quote
       continue
     }
     if (ch === "'" || ch === '"') quote = ch
-    else if (ch === '(' || ch === '[') depth++
-    else if (ch === ')' || ch === ']') depth--
-    if (depth === 0) {
-      closed = true
-      break
-    }
+    else depth += DEPTH.get(ch) ?? 0
+    if (depth === 0) return [...args, current]
     if (ch === ',' && depth === 1) {
       args.push(current)
       current = ''
     } else current += ch
   }
-  if (!closed) return null
-  if (current.trim().length > 0) args.push(current)
-  const identity = args.map((a) => a.replace(/\s+DEFAULT\s[\s\S]*$/i, '').trim()).filter((a) => a.length > 0)
-  return `${m[1]}(${identity.join(', ')})`
+  return null
 }
 
 const id = (name: string) => quoteIdent('postgres', name)

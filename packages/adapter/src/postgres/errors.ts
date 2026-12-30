@@ -21,6 +21,14 @@ const CONNECTION_CODES = new Set([
   '53300',
 ])
 
+function kindOf(code: string, message: string): AdapterErrorCode {
+  if (AUTH_CODES.has(code)) return 'AUTH_FAILED'
+  if (CONNECTION_CODES.has(code) || (code === 'UNKNOWN' && CONNECTION_MESSAGES.test(message)))
+    return 'CONNECTION_FAILED'
+  if (PERMISSION_CODES.has(code)) return 'PERMISSION_DENIED'
+  return NOT_FOUND_CODES.has(code) ? 'NOT_FOUND' : 'QUERY_FAILED'
+}
+
 /** A failure of the driver or the server, as the error the API answers with. */
 export function mapPgError(err: unknown): AdapterError {
   if (err instanceof AdapterError) return err
@@ -31,12 +39,7 @@ export function mapPgError(err: unknown): AdapterError {
   if (e.code === undefined && e.message === 'timeout exceeded when trying to connect') return poolBusyError()
   const code = typeof e.code === 'string' ? e.code : 'UNKNOWN'
   const message = typeof e.message === 'string' ? e.message : String(err)
-  let kind: AdapterErrorCode = 'QUERY_FAILED'
-  if (AUTH_CODES.has(code)) kind = 'AUTH_FAILED'
-  else if (CONNECTION_CODES.has(code) || (code === 'UNKNOWN' && CONNECTION_MESSAGES.test(message)))
-    kind = 'CONNECTION_FAILED'
-  else if (PERMISSION_CODES.has(code)) kind = 'PERMISSION_DENIED'
-  else if (NOT_FOUND_CODES.has(code)) kind = 'NOT_FOUND'
+  const kind = kindOf(code, message)
   const extra = [e.detail, e.hint].filter((x): x is string => typeof x === 'string' && x.length > 0)
   const detail = extra.length > 0 ? `${message} (${extra.join('; ')})` : message
   const position = Number(e.position)
