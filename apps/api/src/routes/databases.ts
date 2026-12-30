@@ -73,26 +73,47 @@ const MYSQL_IMPLICIT_COMMIT = /^\s*(?:CREATE|ALTER|DROP|RENAME|TRUNCATE)\b/i
  * transactional like any other.
  */
 export function executed(results: readonly StatementResult[], dialect: Dialect): string[] {
+  const implicitCommit = !capabilities(dialect).transactionalDdl
   const seen = new Set<number>()
   const kept: string[] = []
   let pending: string[] | null = null
-  results.forEach((r, i) => {
+  for (const [i, r] of results.entries()) {
     const at = r.statement ?? i
-    if (r.kind === 'error' || seen.has(at)) return
+    if (r.kind === 'error' || seen.has(at)) continue
     seen.add(at)
-    if (SAVEPOINT.test(r.sql)) return
-    if (BEGIN.test(r.sql)) pending = []
-    else if (COMMIT.test(r.sql)) {
-      kept.push(...(pending ?? []))
-      pending = null
-    } else if (ROLLBACK.test(r.sql)) pending = null
-    else if (pending !== null && !capabilities(dialect).transactionalDdl && MYSQL_IMPLICIT_COMMIT.test(r.sql)) {
-      kept.push(...pending, r.sql)
-      pending = null
-    } else if (pending !== null) pending.push(r.sql)
-    else kept.push(r.sql)
-  })
+    pending = afterStatement(r.sql, pending, kept, implicitCommit)
+  }
   return kept
+}
+
+/**
+ * What one statement that ran does to the statements kept and to the open transaction (`pending`: its statements so
+ * far, null outside one): returns the transaction after it. `implicitCommit` says that a definition statement
+ * commits the transaction it runs in.
+ */
+function afterStatement(
+  sql: string,
+  pending: string[] | null,
+  kept: string[],
+  implicitCommit: boolean
+): string[] | null {
+  if (SAVEPOINT.test(sql)) return pending
+  if (BEGIN.test(sql)) return []
+  if (COMMIT.test(sql)) {
+    kept.push(...(pending ?? []))
+    return null
+  }
+  if (ROLLBACK.test(sql)) return null
+  if (pending === null) {
+    kept.push(sql)
+    return null
+  }
+  if (implicitCommit && MYSQL_IMPLICIT_COMMIT.test(sql)) {
+    kept.push(...pending, sql)
+    return null
+  }
+  pending.push(sql)
+  return pending
 }
 
 export function databaseRoutes(cfg: SessionConfig, logger?: Logger) {
