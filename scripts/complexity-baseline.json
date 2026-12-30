@@ -89,10 +89,6 @@
       "worst": 25,
       "excess": 11
     },
-    "apps/web/src/features/browse/row-tour.ts": {
-      "worst": 17,
-      "excess": 2
-    },
     "apps/web/src/features/browse/RowsGrid.tsx": {
       "worst": 22,
       "excess": 7
