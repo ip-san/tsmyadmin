@@ -13,10 +13,6 @@ import { pgDescribeTable } from './introspect.ts'
  * parts `TableSchema` does not carry, `pgCreateStatements` writes them out.
  */
 const id = (s: string) => quoteIdent('postgres', s)
-/** Separators for string_agg results (never part of a name or a statement): between entries, and inside one. */
-const SEP = String.fromCharCode(31)
-const FIELD_SEP = String.fromCharCode(30)
-
 /** Index entries are real column names (from pg_attribute, unquoted) or expressions (from pg_get_indexdef). */
 const indexCol = (columns: Set<string>) => (c: string) => (columns.has(c) ? id(c) : c)
 
@@ -75,6 +71,24 @@ const IDENTITY_MAX = new Set(['32767', '2147483647', '9223372036854775807'])
 
 /** A catalog text, or null where it is empty or absent. */
 const text = (v: unknown): string | null => (typeof v === 'string' && v.length > 0 ? v : null)
+
+/**
+ * What the catalog gave as a JSON array (`json_agg(…)::text`). JSON, not a separator character: an index definition,
+ * a constraint's name and a comment may hold any character but NUL, so whatever separates two of them can also be
+ * inside one — and a definition cut in two would be written out as two statements.
+ */
+function jsonList(v: unknown): unknown[] {
+  if (typeof v !== 'string' || v === '') return []
+  const parsed: unknown = JSON.parse(v)
+  return Array.isArray(parsed) ? parsed : []
+}
+
+/** `[[name, text], …]`; anything else in the list is left out. */
+function namedTexts(v: unknown): [string, string][] {
+  return jsonList(v).flatMap((x): [string, string][] =>
+    Array.isArray(x) && typeof x[0] === 'string' && typeof x[1] === 'string' ? [[x[0], x[1]]] : []
+  )
+}
 
 async function tableConstraints(conn: Conn, regclass: string): Promise<PgTableCatalog['constraints']> {
   const con = firstResult(
@@ -139,14 +153,13 @@ async function tablePartitions(conn: Conn, regclass: string): Promise<PgTableCat
          SELECT c.relname, p.relname, pg_get_expr(c.relpartbound, c.oid), pg_get_partkeydef(c.oid),
                 cn.nspname, pn.nspname,
                 c.relpersistence, ${STORAGE_SQL}, obj_description(c.oid, 'pg_class'),
-                (SELECT string_agg(pg_get_indexdef(i.indexrelid), $2 ORDER BY ic.relname)
+                (SELECT json_agg(pg_get_indexdef(i.indexrelid) ORDER BY ic.relname)::text
                    FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
                    WHERE i.indrelid = c.oid AND i.indisvalid
                      AND NOT EXISTS (SELECT 1 FROM pg_inherits ih WHERE ih.inhrelid = i.indexrelid)
                      AND NOT EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid = i.indexrelid AND k.conrelid = c.oid)),
-                (SELECT string_agg(k.conname || $3 || pg_get_constraintdef(k.oid, false), $2 ORDER BY k.conname)
+                (SELECT json_agg(json_build_array(k.conname, pg_get_constraintdef(k.oid, false)) ORDER BY k.conname)::text
                    FROM pg_constraint k WHERE k.conrelid = c.oid AND k.conislocal AND k.contype IN ('p', 'c', 'u', 'x', 'f')),
-                -- JSON, not the separators: a comment is free text.
                 (SELECT json_agg(json_build_array(ic.relname, obj_description(i.indexrelid, 'pg_class')) ORDER BY ic.relname)::text
                    FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
                    WHERE i.indrelid = c.oid AND i.indisvalid AND obj_description(i.indexrelid, 'pg_class') <> ''
@@ -154,10 +167,9 @@ async function tablePartitions(conn: Conn, regclass: string): Promise<PgTableCat
          FROM tree JOIN pg_class c ON c.oid = tree.inhrelid JOIN pg_class p ON p.oid = tree.inhparent
          JOIN pg_namespace cn ON cn.oid = c.relnamespace JOIN pg_namespace pn ON pn.oid = p.relnamespace
          WHERE c.relispartition ORDER BY tree.depth, c.relname`,
-      [regclass, SEP, FIELD_SEP]
+      [regclass]
     )
   )
-  const split = (v: unknown) => text(v)?.split(SEP) ?? []
   return parts.rows.map((row) => ({
     name: String(row[0] ?? ''),
     parent: String(row[1] ?? ''),
@@ -168,12 +180,9 @@ async function tablePartitions(conn: Conn, regclass: string): Promise<PgTableCat
     unlogged: String(row[6]) === 'u',
     storage: text(row[7]),
     comment: text(row[8]),
-    indexes: split(row[9]),
-    indexComments: typeof row[11] === 'string' ? indexComments(row[11]) : [],
-    constraints: split(row[10]).map((c) => {
-      const at = c.indexOf(FIELD_SEP)
-      return { name: c.slice(0, at), definition: c.slice(at + 1) }
-    }),
+    indexes: jsonList(row[9]).filter((x): x is string => typeof x === 'string'),
+    indexComments: namedTexts(row[11]).map(([name, comment]) => ({ name, comment })),
+    constraints: namedTexts(row[10]).map(([name, definition]) => ({ name, definition })),
   }))
 }
 
@@ -225,16 +234,6 @@ export async function pgTableCatalog(conn: Conn, regclass: string): Promise<PgTa
     partitions,
     localColumns,
   }
-}
-
-/** `[[name, comment], …]` as the catalog's JSON prints it; anything else is no comment. */
-function indexComments(json: string): { name: string; comment: string }[] {
-  const parsed: unknown = JSON.parse(json)
-  return Array.isArray(parsed)
-    ? parsed.flatMap((x) =>
-        Array.isArray(x) && typeof x[0] === 'string' && typeof x[1] === 'string' ? [{ name: x[0], comment: x[1] }] : []
-      )
-    : []
 }
 
 /** Longest name PostgreSQL keeps (NAMEDATALEN - 1), in bytes. */

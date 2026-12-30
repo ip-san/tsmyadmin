@@ -18,6 +18,9 @@ import {
  * mutation testing the readers with the integration tests on).
  */
 
+/** A list of names as the catalog gives it: a JSON array, as text. */
+const names = (...list: string[]) => JSON.stringify(list)
+/** A character that used to separate the names: part of a name now, like any other. */
 const SEP = String.fromCharCode(31)
 const ns: Namespace = { database: 'db', schema: 'app' }
 
@@ -44,8 +47,8 @@ describe('pgListTables', () => {
     ['t', 'r', 10, null, 8192, null, null, null].map((v, i) => (extra[i] === undefined ? v : extra[i]))
 
   it('asks about the schema, the public one when none is named, and the separator for the parents', async () => {
-    expect((await list([], ns)).asked[0]?.params).toEqual(['app', SEP])
-    expect((await list([], { database: 'db' })).asked[0]?.params).toEqual(['public', SEP])
+    expect((await list([], ns)).asked[0]?.params).toEqual(['app'])
+    expect((await list([], { database: 'db' })).asked[0]?.params).toEqual(['public'])
   })
 
   it('reads the kind of each relation: a table, partitioned table or foreign table is a table', async () => {
@@ -90,7 +93,7 @@ describe('pgListTables', () => {
 
   it('splits the parents of an inheritance child at the separator, and has none when there are none', async () => {
     const { tables } = await list([
-      row(['a', 'r', 1, null, 1, `p${SEP}q`]),
+      row(['a', 'r', 1, null, 1, names('p', 'q')]),
       row(['b', 'r', 1, null, 1, null]),
       row(['c', 'r', 1, null, 1, '']),
     ])
@@ -113,7 +116,9 @@ describe('pgListTables', () => {
 
 describe('pgListForeignKeys', () => {
   const key = (extra: unknown[] = []) =>
-    ['fk', 'other', 'p', 'a', 'c', `x${SEP}y`, `i${SEP}j`, 't'].map((v, i) => (extra[i] === undefined ? v : extra[i]))
+    ['fk', 'other', 'p', 'a', 'c', names('x', 'y'), names('i', 'j'), 't'].map((v, i) =>
+      extra[i] === undefined ? v : extra[i]
+    )
   const list = async (data: unknown[][], space = ns) => {
     const { conn, asked } = scripted([[/JOIN pg_class c ON c\.oid = con\.conrelid/, rows(data)]])
     return { keys: await pgListForeignKeys(conn, space), asked }
@@ -133,8 +138,8 @@ describe('pgListForeignKeys', () => {
         onDelete: 'CASCADE',
       },
     ])
-    expect(asked[0]?.params).toEqual(['app', SEP])
-    expect((await list([], { database: 'db' })).asked[0]?.params).toEqual(['public', SEP])
+    expect(asked[0]?.params).toEqual(['app'])
+    expect((await list([], { database: 'db' })).asked[0]?.params).toEqual(['public'])
   })
 
   it('words each action code, an unknown one as none, and an absent table as empty', async () => {
@@ -192,9 +197,9 @@ describe('pgDescribeTable', () => {
 
   it('asks everything in one statement: about the table by schema and name, and by its quoted name', async () => {
     const { asked } = await describe1()
-    expect(asked.map((q) => q.params)).toEqual([['app', 't', SEP, '"app"."t"']])
+    expect(asked.map((q) => q.params)).toEqual([['app', 't', '"app"."t"']])
     // The four parts after the first are about that table.
-    expect(asked[0]?.text.match(/\$4::regclass/g)).toHaveLength(4)
+    expect(asked[0]?.text.match(/\$3::regclass/g)).toHaveLength(4)
   })
 
   it('reads the kind, comment, estimate, partitioning, children and parents of the relation', async () => {
@@ -205,7 +210,7 @@ describe('pgDescribeTable', () => {
     expect((await kind('S')).kind).toBe('sequence')
     expect(await kind('p')).toMatchObject({ kind: 'table', partitioned: true })
     expect((await kind('r')).partitioned).toBe(false)
-    const { table } = await describe1({ info: [['r', 'about', 3.6, 't', `p${SEP}q`]] })
+    const { table } = await describe1({ info: [['r', 'about', 3.6, 't', names('p', 'q')]] })
     expect(table).toMatchObject({
       name: 't',
       comment: 'about',
@@ -326,10 +331,10 @@ describe('pgDescribeTable', () => {
   it('reads the indexes, the primary key being the columns of the primary index', async () => {
     const { table } = await describe1({
       idx: [
-        ['t_pkey', 't', 't', 'btree', `a${SEP}b`, null, 'CREATE UNIQUE INDEX t_pkey ...', 't', null],
-        ['t_x', 'f', 'f', 'gin', 'c', 'c > 0', 'CREATE INDEX t_x ...', 't', 'tried'],
+        ['t_pkey', 't', 't', 'btree', names(`a${SEP}b`, 'b'), null, 'CREATE UNIQUE INDEX t_pkey ...', 't', null],
+        ['t_x', 'f', 'f', 'gin', names('c'), 'c > 0', 'CREATE INDEX t_x ...', 't', 'tried'],
         // Left by a concurrent build that failed: named apart, never an index to read through.
-        ['t_left', 't', 'f', 'btree', 'd', null, 'CREATE UNIQUE INDEX t_left ...', 'f'],
+        ['t_left', 't', 'f', 'btree', names('d'), null, 'CREATE UNIQUE INDEX t_left ...', 'f'],
       ],
     })
     expect(table.indexes).toEqual([
@@ -337,7 +342,8 @@ describe('pgDescribeTable', () => {
         name: 't_pkey',
         unique: true,
         primary: true,
-        columns: ['a', 'b'],
+        // A name is read whole, whatever characters it holds.
+        columns: [`a${SEP}b`, 'b'],
         type: 'btree',
         predicate: null,
         lengths: {},
@@ -357,16 +363,16 @@ describe('pgDescribeTable', () => {
       },
     ])
     expect(table.unusableIndexes).toEqual(['t_left'])
-    expect(table.primaryKey).toEqual(['a', 'b'])
-    const plain = (await describe1({ idx: [['i', 'f', 'f', 'btree', 'c', null, 'D', 't']] })).table
+    expect(table.primaryKey).toEqual([`a${SEP}b`, 'b'])
+    const plain = (await describe1({ idx: [['i', 'f', 'f', 'btree', names('c'), null, 'D', 't']] })).table
     expect(plain.primaryKey).toEqual([])
     expect(plain).not.toHaveProperty('unusableIndexes')
   })
 
   it('reads the foreign keys without their holding table, and the keys that point at the table', async () => {
     const { table } = await describe1({
-      fk: [['fk', 'other', 'p', 'r', 'n', `x${SEP}y`, `i${SEP}j`, null]],
-      refs: [['rk', 'src', 's', `a${SEP}b`, `c${SEP}d`]],
+      fk: [['fk', 'other', 'p', 'r', 'n', names('x', 'y'), names('i', 'j'), null]],
+      refs: [['rk', 'src', 's', names('a', 'b'), names('c', 'd')]],
     })
     expect(table.foreignKeys).toEqual([
       {
@@ -540,7 +546,7 @@ describe('the questions the PostgreSQL readers ask, and the rows that come back 
   it('asks every query of a table about that table: by its quoted name, and the public schema when none is named', async () => {
     const s = scripted([described()])
     await pgDescribeTable(s.conn, noSchema, 't')
-    expect(s.asked.map((q) => q.params)).toEqual([['public', 't', SEP, '"public"."t"']])
+    expect(s.asked.map((q) => q.params)).toEqual([['public', 't', '"public"."t"']])
   })
 
   it('reads a row that is shorter than the query, an absent value as none', async () => {
@@ -586,6 +592,6 @@ describe('the questions the PostgreSQL readers ask, and the rows that come back 
   it('asks about the keys of the schema in the public schema when none is named', async () => {
     const s = scripted([[/JOIN pg_class c ON c\.oid = con\.conrelid/, rows([])]])
     await pgListForeignKeys(s.conn, noSchema)
-    expect(s.asked[0]?.params).toEqual(['public', SEP])
+    expect(s.asked[0]?.params).toEqual(['public'])
   })
 })
