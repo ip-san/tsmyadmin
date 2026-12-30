@@ -33,10 +33,6 @@
       "worst": 35,
       "excess": 20
     },
-    "apps/web/src/components/cells/transform-text.ts": {
-      "worst": 17,
-      "excess": 3
-    },
     "apps/web/src/components/cells/TransformedCell.tsx": {
       "worst": 18,
       "excess": 3
@@ -76,10 +72,6 @@
     "apps/web/src/components/schema-diagram/layout.ts": {
       "worst": 25,
       "excess": 10
-    },
-    "apps/web/src/components/schema-diagram/neighbourhood.ts": {
-      "worst": 17,
-      "excess": 2
     },
     "apps/web/src/components/schema-diagram/SchemaDiagram.tsx": {
       "worst": 23,
@@ -225,10 +217,6 @@
       "worst": 29,
       "excess": 14
     },
-    "apps/web/src/features/sql/plan-index.ts": {
-      "worst": 17,
-      "excess": 3
-    },
     "apps/web/src/features/sql/PlanStory.tsx": {
       "worst": 32,
       "excess": 17
@@ -297,21 +285,9 @@
       "worst": 24,
       "excess": 9
     },
-    "packages/adapter/src/mysql/errors.ts": {
-      "worst": 18,
-      "excess": 3
-    },
-    "packages/adapter/src/mysql/introspect.ts": {
-      "worst": 23,
-      "excess": 12
-    },
     "packages/adapter/src/mysql/prepare-ddl.ts": {
       "worst": 16,
       "excess": 1
-    },
-    "packages/adapter/src/mysql/program-detail.ts": {
-      "worst": 18,
-      "excess": 4
     },
     "packages/adapter/src/mysql/scan.ts": {
       "worst": 17,
@@ -324,22 +300,6 @@
     "packages/adapter/src/mysql/values.ts": {
       "worst": 16,
       "excess": 1
-    },
-    "packages/adapter/src/postgres/errors.ts": {
-      "worst": 16,
-      "excess": 1
-    },
-    "packages/adapter/src/postgres/export.ts": {
-      "worst": 24,
-      "excess": 9
-    },
-    "packages/adapter/src/postgres/introspect.ts": {
-      "worst": 18,
-      "excess": 3
-    },
-    "packages/adapter/src/postgres/program-detail.ts": {
-      "worst": 19,
-      "excess": 4
     },
     "packages/adapter/src/postgres/routines.ts": {
       "worst": 16,
@@ -364,14 +324,6 @@
     "packages/shared/src/csv.ts": {
       "worst": 61,
       "excess": 46
-    },
-    "packages/shared/src/infer-type.ts": {
-      "worst": 18,
-      "excess": 3
-    },
-    "packages/shared/src/remaining-after-stop.ts": {
-      "worst": 18,
-      "excess": 3
     },
     "packages/shared/src/schemas/ddl.ts": {
       "worst": 16,

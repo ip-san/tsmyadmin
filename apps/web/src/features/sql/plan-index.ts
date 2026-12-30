@@ -64,23 +64,28 @@ const opCondition = (op: string) => (op.includes('(') ? op.slice(op.indexOf('(')
  */
 function conditions(plan: PlanNode, read: PlanRead): { texts: string[]; reason: IndexCandidate['reason'] } {
   const texts = read.node.detail ? [read.node.detail] : []
-  let reason: IndexCandidate['reason'] = perRow(read) ? 'perRow' : 'filter'
   for (const up of ancestors(plan, read.path)) {
     if (up.access !== null) break
-    const own = [opCondition(up.op), up.detail].filter((t): t is string => !!t)
-    if (up.children.length > 1) {
-      const rows = read.node.estRows
-      const wasteful = rows !== null && up.estRows !== null && rows >= JOIN_WASTE && up.estRows * JOIN_WASTE <= rows
-      if (perRow(read)) texts.push(...own)
-      else if (wasteful) {
-        texts.push(...own)
-        reason = 'waste'
-      }
-      break
-    }
-    if (/^filter\b/i.test(up.op)) texts.push(...own)
+    if (up.children.length > 1) return underJoin(read, up, texts)
+    if (/^filter\b/i.test(up.op)) texts.push(...ownConditions(up))
   }
-  return { texts, reason }
+  return { texts, reason: perRow(read) ? 'perRow' : 'filter' }
+}
+
+/** What a step says of the rows it keeps: the condition in its name, and its detail. */
+const ownConditions = (step: PlanNode) => [opCondition(step.op), step.detail].filter((t): t is string => !!t)
+
+/** A read under a join: the join's condition bears on it where it is looked up per row, or where the join wastes it. */
+function underJoin(read: PlanRead, join: PlanNode, texts: string[]): ReturnType<typeof conditions> {
+  if (perRow(read)) return { texts: [...texts, ...ownConditions(join)], reason: 'perRow' }
+  if (wasteful(read, join)) return { texts: [...texts, ...ownConditions(join)], reason: 'waste' }
+  return { texts, reason: 'filter' }
+}
+
+/** Whether a join keeps few of the many rows a read brings to it. */
+function wasteful(read: PlanRead, join: PlanNode): boolean {
+  const rows = read.node.estRows
+  return rows !== null && join.estRows !== null && rows >= JOIN_WASTE && join.estRows * JOIN_WASTE <= rows
 }
 
 /** What a condition does with a column: finds rows equal to a value, a range of them, or nothing an index helps. */
@@ -113,22 +118,28 @@ export function conditionColumns(
     const column = own.get((parts.at(-1) ?? '').toLowerCase())
     const qualifier = parts.at(-2)?.toLowerCase()
     if (!column || (qualifier !== undefined && !names.has(qualifier))) continue
-    const rawBefore = clean.slice(0, m.index)
-    const rawAfter = clean.slice(m.index + m[0].length)
-    // A function's name (`date(…)`) or a type before a value (`DATE '2020-01-01'`) is no column.
-    if (/^\s*\(/.test(rawAfter) || rawAfter.trimStart().startsWith(VALUE)) continue
-    const before = rawBefore.replace(/[\s()]+$/, '')
-    const after = rawAfter.replace(/^[\s)]+/, '')
-    // Inside a function (`lower((name)::text)`) or a sum (`id + 1`): a plain index on the column does not find it.
-    const opener = rawBefore.replace(/[\s(]+$/, '')
-    const wrapped = /\(\s*$/.test(rawBefore) && /[A-Za-z_]\w*$/.test(opener) && !KEYWORDS.test(opener)
-    const computed = /^[-+*/%|]/.test(after) || /[-+*/%|]$/.test(before)
-    const use = ored || wrapped || computed ? 'none' : howUsed(before, after)
+    const use = columnUse(clean.slice(0, m.index), clean.slice(m.index + m[0].length), ored)
+    if (use === null) continue
     // A column said twice is as good as its best use.
     const was = out.get(column)
     if (was === undefined || rank(use) < rank(was)) out.set(column, use)
   }
   return [...out].map(([column, use]) => ({ column, use }))
+}
+
+/**
+ * What a condition does with the name that stands between `rawBefore` and `rawAfter`; null where the name is no
+ * column: a function's name (`date(…)`) or a type before a value (`DATE '2020-01-01'`).
+ */
+function columnUse(rawBefore: string, rawAfter: string, ored: boolean): Use | null {
+  if (/^\s*\(/.test(rawAfter) || rawAfter.trimStart().startsWith(VALUE)) return null
+  const before = rawBefore.replace(/[\s()]+$/, '')
+  const after = rawAfter.replace(/^[\s)]+/, '')
+  // Inside a function (`lower((name)::text)`) or a sum (`id + 1`): a plain index on the column does not find it.
+  const opener = rawBefore.replace(/[\s(]+$/, '')
+  const wrapped = /\(\s*$/.test(rawBefore) && /[A-Za-z_]\w*$/.test(opener) && !KEYWORDS.test(opener)
+  const computed = /^[-+*/%|]/.test(after) || /[-+*/%|]$/.test(before)
+  return ored || wrapped || computed ? 'none' : howUsed(before, after)
 }
 
 /** Where a value was, and a pattern starting with a wildcard: marks no name can be. */

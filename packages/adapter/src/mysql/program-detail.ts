@@ -12,20 +12,10 @@ import { mysqlRoutineDefinition, showCreateProgram } from './routines.ts'
  */
 function afterOutsideQuotes(text: string, pattern: RegExp): string | null {
   const re = new RegExp(pattern.source, `${pattern.flags.replace('g', '')}y`)
-  let quote: string | null = null
   for (let i = 0; i < text.length; i++) {
     const ch = text[i] as string
-    if (quote) {
-      // A backslash escapes the next character in a string; a doubled quote is one quote. Backticks only double.
-      if (ch === '\\' && quote !== '`') i++
-      else if (ch === quote) {
-        if (text[i + 1] === quote) i++
-        else quote = null
-      }
-      continue
-    }
     if (ch === "'" || ch === '"' || ch === '`') {
-      quote = ch
+      i = quotedEnd(text, i, ch)
       continue
     }
     re.lastIndex = i
@@ -33,6 +23,20 @@ function afterOutsideQuotes(text: string, pattern: RegExp): string | null {
     if (m) return text.slice(i + m[0].length)
   }
   return null
+}
+
+/**
+ * Where the quoted text that opens at `start` closes; the end of the text when it never does. A backslash escapes the
+ * next character in a string; a doubled quote is one quote. Backticks only double.
+ */
+function quotedEnd(text: string, start: number, quote: string): number {
+  for (let i = start + 1; i < text.length; i++) {
+    const ch = text[i]
+    if (ch === '\\' && quote !== '`') i++
+    else if (ch === quote && text[i + 1] === quote) i++
+    else if (ch === quote) return i
+  }
+  return text.length
 }
 
 /** `user@host` as the catalog prints a DEFINER; the host is what follows the last `@`. */
@@ -125,6 +129,36 @@ export async function mysqlTriggerDetail(
   return { name, table, timing, event: event as 'INSERT' | 'UPDATE' | 'DELETE', body, ...(definer ? { definer } : {}) }
 }
 
+/** A moment as the catalog prints one; anything else (NULL, a fraction of a second) is not one the form takes. */
+function moment(v: unknown): string | undefined {
+  const text = strOrNull(v)
+  return text && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(text) ? text : undefined
+}
+
+/**
+ * When an event runs, from its row of information_schema.EVENTS (EVENT_TYPE, EXECUTE_AT, INTERVAL_VALUE,
+ * INTERVAL_FIELD, STARTS, ENDS first); null for a schedule the form cannot say.
+ */
+function eventSchedule(row: readonly unknown[]): EventDetail['schedule'] | null {
+  if (str(row[0]) === 'ONE TIME') {
+    const at = moment(row[1])
+    return at ? { kind: 'at', at } : null
+  }
+  const unit = str(row[3])
+  const interval = Number(str(row[2]))
+  if (!(EVENT_INTERVAL_UNITS as readonly string[]).includes(unit) || !Number.isInteger(interval) || interval < 1)
+    return null
+  const starts = moment(row[4])
+  const ends = moment(row[5])
+  return {
+    kind: 'every',
+    interval,
+    unit: unit as (typeof EVENT_INTERVAL_UNITS)[number],
+    ...(starts ? { starts } : {}),
+    ...(ends ? { ends } : {}),
+  }
+}
+
 /**
  * An event as the create form takes it. An interval the form has no unit for (`DAY_HOUR`) or an event with no
  * schedule the statement gives back is null: it is edited in the SQL tab.
@@ -143,30 +177,8 @@ export async function mysqlEventDetail(conn: Conn, ns: Namespace, name: string):
   if (shown === null) return null
   const body = afterOutsideQuotes(shown, /\sDO\s/i)?.trim()
   if (!body) return null
-  const moment = (v: unknown) => {
-    const text = strOrNull(v)
-    return text && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(text) ? text : undefined
-  }
-  let schedule: EventDetail['schedule']
-  if (str(row[0]) === 'ONE TIME') {
-    const at = moment(row[1])
-    if (!at) return null
-    schedule = { kind: 'at', at }
-  } else {
-    const unit = str(row[3])
-    const interval = Number(str(row[2]))
-    if (!(EVENT_INTERVAL_UNITS as readonly string[]).includes(unit) || !Number.isInteger(interval) || interval < 1)
-      return null
-    const starts = moment(row[4])
-    const ends = moment(row[5])
-    schedule = {
-      kind: 'every',
-      interval,
-      unit: unit as (typeof EVENT_INTERVAL_UNITS)[number],
-      ...(starts ? { starts } : {}),
-      ...(ends ? { ends } : {}),
-    }
-  }
+  const schedule = eventSchedule(row)
+  if (schedule === null) return null
   const definer = definerOf(strOrNull(row[9]))
   return {
     name,

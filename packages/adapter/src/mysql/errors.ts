@@ -50,6 +50,31 @@ const MARIADB_ERRNO_NAMES: Record<number, string> = {
   4091: 'ER_UNKNOWN_SEQUENCES',
 }
 
+type DriverError = { code?: unknown; sqlMessage?: unknown; message?: unknown; errno?: unknown; fatal?: unknown }
+
+/**
+ * The server's name for the error. mysql2 names errno values after MySQL 8; a MariaDB-only number (1969, 4000+) needs
+ * its own name.
+ */
+function nativeCodeOf(e: DriverError, mariadb: boolean): string {
+  const mariadbNumber = mariadb && typeof e.errno === 'number' && (e.errno >= 4000 || e.errno in MARIADB_ERRNO_NAMES)
+  if (typeof e.code === 'string' && !mariadbNumber) return e.code
+  return typeof e.errno === 'number' ? (MARIADB_ERRNO_NAMES[e.errno] ?? `ER_${e.errno}`) : 'UNKNOWN'
+}
+
+function kindOf(code: string, fatal: boolean): AdapterErrorCode {
+  if (AUTH_CODES.has(code)) return 'AUTH_FAILED'
+  if (CONNECTION_CODES.has(code) || LOST_CONNECTION_CODES.has(code) || fatal) return 'CONNECTION_FAILED'
+  if (PERMISSION_CODES.has(code)) return 'PERMISSION_DENIED'
+  return NOT_FOUND_CODES.has(code) ? 'NOT_FOUND' : 'QUERY_FAILED'
+}
+
+/** The server's own wording, or the driver's where the server said nothing. */
+function wordingOf(e: DriverError, err: unknown): string {
+  if (typeof e.sqlMessage === 'string') return e.sqlMessage
+  return typeof e.message === 'string' ? e.message : String(err)
+}
+
 /**
  * A driver error as an AdapterError: what kind it is (a wrong login, a server that cannot be reached, a missing object,
  * a missing privilege, or an ordinary failed query) and the server's own wording. `mariadb` says whether the server is
@@ -59,22 +84,9 @@ export function mapMysqlError(err: unknown, mariadb: boolean): AdapterError {
   if (err instanceof AdapterError) return err
   const tls = tlsError(err)
   if (tls) return tls
-  const e = err as { code?: unknown; sqlMessage?: unknown; message?: unknown; errno?: unknown }
-  // mysql2 names errno values after MySQL 8; a MariaDB-only number (1969, 4000+) needs its own name.
-  const mariadbNumber = mariadb && typeof e.errno === 'number' && (e.errno >= 4000 || e.errno in MARIADB_ERRNO_NAMES)
-  const code =
-    typeof e.code === 'string' && !mariadbNumber
-      ? e.code
-      : typeof e.errno === 'number'
-        ? (MARIADB_ERRNO_NAMES[e.errno] ?? `ER_${e.errno}`)
-        : 'UNKNOWN'
-  const detail =
-    typeof e.sqlMessage === 'string' ? e.sqlMessage : typeof e.message === 'string' ? e.message : String(err)
-  let kind: AdapterErrorCode = 'QUERY_FAILED'
-  if (AUTH_CODES.has(code)) kind = 'AUTH_FAILED'
-  else if (CONNECTION_CODES.has(code) || LOST_CONNECTION_CODES.has(code) || (e as { fatal?: boolean }).fatal === true)
-    kind = 'CONNECTION_FAILED'
-  else if (PERMISSION_CODES.has(code)) kind = 'PERMISSION_DENIED'
-  else if (NOT_FOUND_CODES.has(code)) kind = 'NOT_FOUND'
+  const e = err as DriverError
+  const code = nativeCodeOf(e, mariadb)
+  const detail = wordingOf(e, err)
+  const kind = kindOf(code, e.fatal === true)
   return new AdapterError(kind, `${code}: ${detail}`, detail, code === 'UNKNOWN' ? {} : { nativeCode: code })
 }

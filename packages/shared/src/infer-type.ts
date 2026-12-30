@@ -116,11 +116,8 @@ export class TypeInference {
     if (this.values === 0) return { type: 'varchar', dataType: 'VARCHAR(255)' }
     if (this.ints && this.int32) return { type: 'int', dataType: 'INT' }
     if (this.ints && this.int64) return { type: 'bigint', dataType: 'BIGINT' }
-    if (this.decimals && !this.ints) {
-      const precision = this.maxInt + this.maxScale
-      if (precision <= MAX_PRECISION && this.maxScale > 0 && this.maxScale <= MAX_SCALE)
-        return { type: 'decimal', dataType: `DECIMAL(${precision},${this.maxScale})` }
-    }
+    const decimal = this.decimalType()
+    if (decimal) return { type: 'decimal', dataType: decimal }
     if (this.dates) return { type: 'date', dataType: 'DATE' }
     if (this.datetimes) {
       // MySQL's DATETIME rounds away fractional seconds unless it is told to keep them.
@@ -129,6 +126,14 @@ export class TypeInference {
     }
     if (this.maxLength <= VARCHAR_LENGTH) return { type: 'varchar', dataType: 'VARCHAR(255)' }
     return { type: 'text', dataType: dialect === 'mysql' ? this.mysqlText() : 'TEXT' }
+  }
+
+  /** `DECIMAL(p,s)` for numbers with a fraction that fit one; null for anything else (whole numbers too wide included). */
+  private decimalType(): string | null {
+    if (!this.decimals || this.ints) return null
+    const precision = this.maxInt + this.maxScale
+    const fits = precision <= MAX_PRECISION && this.maxScale > 0 && this.maxScale <= MAX_SCALE
+    return fits ? `DECIMAL(${precision},${this.maxScale})` : null
   }
 
   /** MySQL sizes TEXT in bytes (a multi-byte character takes up to four). */
