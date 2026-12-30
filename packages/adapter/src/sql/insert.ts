@@ -82,6 +82,27 @@ interface RowsToInsert {
   toAdapterError: (err: unknown) => AdapterError
 }
 
+/**
+ * The error of a statement, with the rows of the file it is about. MySQL names the failing row of the statement;
+ * PostgreSQL does not — the batch is the best it gets.
+ */
+function withRows(e: AdapterError, offset: number, count: number): AdapterError {
+  const at = /\bat row (\d+)/i.exec(e.detail ?? e.message)
+  return new AdapterError(e.code, e.message, e.detail, {
+    ...(e.nativeCode ? { nativeCode: e.nativeCode } : {}),
+    ...(e.position ? { position: e.position } : {}),
+    rows: at ? [offset + Number(at[1]) - 1, offset + Number(at[1]) - 1] : [offset, offset + count - 1],
+  })
+}
+
+/** Adds what INSERT IGNORE let pass in the last statement, besides the duplicate keys, up to the most that are kept. */
+async function addWarnings(conn: Conn, warnings: string[]): Promise<void> {
+  for (const w of firstResult(await conn.query('SHOW WARNINGS')).rows) {
+    // 1062 is the duplicate key itself, which is what was asked to be left out.
+    if (Number(w[1]) !== DUPLICATE_ENTRY && warnings.length < MAX_INSERT_WARNINGS) warnings.push(String(w[2]))
+  }
+}
+
 /** Sends the rows, a chunk at a time, on a connection whose transaction the caller has opened. */
 export async function insertRowsOn(
   conn: Conn,
@@ -107,21 +128,9 @@ export async function insertRowsOn(
     try {
       const r = firstResult(await conn.query(statement.head + values + statement.tail, params.values))
       affected += r.affectedRows
-      if (statement.warns) {
-        for (const w of firstResult(await conn.query('SHOW WARNINGS')).rows) {
-          // 1062 is the duplicate key itself, which is what was asked to be left out.
-          if (Number(w[1]) !== DUPLICATE_ENTRY && warnings.length < MAX_INSERT_WARNINGS) warnings.push(String(w[2]))
-        }
-      }
+      if (statement.warns) await addWarnings(conn, warnings)
     } catch (err) {
-      const e = err instanceof AdapterError ? err : toAdapterError(err)
-      // MySQL names the failing row of the statement; PostgreSQL does not — the batch is the best it gets.
-      const at = /\bat row (\d+)/i.exec(e.detail ?? e.message)
-      throw new AdapterError(e.code, e.message, e.detail, {
-        ...(e.nativeCode ? { nativeCode: e.nativeCode } : {}),
-        ...(e.position ? { position: e.position } : {}),
-        rows: at ? [offset + Number(at[1]) - 1, offset + Number(at[1]) - 1] : [offset, offset + batch.length - 1],
-      })
+      throw withRows(err instanceof AdapterError ? err : toAdapterError(err), offset, batch.length)
     }
     offset += batch.length
   }
