@@ -153,10 +153,6 @@
       "worst": 24,
       "excess": 9
     },
-    "apps/web/src/features/browse/wkt.ts": {
-      "worst": 43,
-      "excess": 28
-    },
     "apps/web/src/features/database/DatabaseListPage.tsx": {
       "worst": 21,
       "excess": 6
@@ -228,10 +224,6 @@
     "apps/web/src/features/rows/ZoomPlot.tsx": {
       "worst": 21,
       "excess": 6
-    },
-    "apps/web/src/features/server/advisor.ts": {
-      "worst": 73,
-      "excess": 58
     },
     "apps/web/src/features/server/KeyValueTable.tsx": {
       "worst": 19,
@@ -305,10 +297,6 @@
       "worst": 27,
       "excess": 12
     },
-    "apps/web/src/features/sql/variables.ts": {
-      "worst": 47,
-      "excess": 32
-    },
     "apps/web/src/features/structure/ColumnsTable.tsx": {
       "worst": 29,
       "excess": 14
@@ -345,10 +333,6 @@
       "worst": 19,
       "excess": 4
     },
-    "apps/web/src/features/users/table-access.ts": {
-      "worst": 40,
-      "excess": 49
-    },
     "apps/web/src/features/users/UsersPage.tsx": {
       "worst": 17,
       "excess": 2
@@ -376,10 +360,6 @@
     "apps/web/src/lib/routine-call.ts": {
       "worst": 20,
       "excess": 5
-    },
-    "apps/web/src/lib/sql-format.ts": {
-      "worst": 53,
-      "excess": 42
     },
     "e2e/global-teardown.ts": {
       "worst": 28,

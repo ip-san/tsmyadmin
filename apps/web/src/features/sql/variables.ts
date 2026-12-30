@@ -18,6 +18,43 @@ const identifier = (name: string, dialect: Dialect) => {
   return quoteIdentifier(dialect, name)
 }
 
+/** What one place of the statement writes, how many characters it read, and the quote that is open after it. */
+interface Piece {
+  text: string
+  length: number
+  /** The quote character we are inside of, or '' for code. */
+  inside: string
+}
+/** A `[NAME]` that is known here. */
+interface Found {
+  name: string
+  value: string
+  length: number
+}
+type Find = (at: number) => Found | null
+
+/** A place in code: a quote opens a literal, and a name stands as an identifier (or, for the user and host, as it is). */
+function codePiece(sql: string, i: number, find: Find, dialect: Dialect): Piece {
+  const ch = sql[i] as string
+  if (ch === "'" || ch === '"' || ch === '`') return { text: ch, length: 1, inside: ch }
+  const found = ch === '[' ? find(i) : null
+  if (!found) return { text: ch, length: 1, inside: '' }
+  const asIdentifier = found.name === 'DB' || found.name === 'SCHEMA'
+  return { text: asIdentifier ? identifier(found.value, dialect) : found.value, length: found.length, inside: '' }
+}
+
+/** A place inside a literal: doubling and backslashes end it only on a lone quote, and a name is written into the text. */
+function literalPiece(sql: string, i: number, find: Find, inside: string): Piece {
+  const ch = sql[i] as string
+  if (ch === '\\' && inside !== '`') return { text: ch + (sql[i + 1] ?? ''), length: 2, inside }
+  if (ch === inside) {
+    return sql[i + 1] === inside ? { text: ch + ch, length: 2, inside } : { text: ch, length: 1, inside: '' }
+  }
+  const found = ch === '[' ? find(i) : null
+  if (!found) return { text: ch, length: 1, inside }
+  return { text: found.value.replaceAll(inside, inside + inside), length: found.length, inside }
+}
+
 /**
  * `[DB]`, `[SCHEMA]`, `[USER]` and `[HOST]` replaced by where the statement is loaded, so one bookmark serves every
  * database. Where the name stands as an identifier (`[DB].orders`) it is quoted the way the server wants unless it is
@@ -32,43 +69,19 @@ export function expandVariables(sql: string, context: BookmarkContext): string {
     USER: context.user,
     HOST: context.host,
   }
+  const find: Find = (at) => {
+    const m = VARIABLE.exec(sql.slice(at))
+    const name = m?.[1]
+    const value = name === undefined ? undefined : values[name]
+    return m && name !== undefined && value !== undefined ? { name, value, length: m[0].length } : null
+  }
   let out = ''
-  // The quote character we are inside of, or '' for code. Doubling and backslashes end a literal only on a lone quote.
   let inside = ''
-  for (let i = 0; i < sql.length; i++) {
-    const ch = sql[i] as string
-    if (inside === '') {
-      if (ch === "'" || ch === '"' || ch === '`') inside = ch
-      else if (ch === '[') {
-        const m = VARIABLE.exec(sql.slice(i))
-        const value = m ? values[m[1] as string] : undefined
-        if (m && value !== undefined) {
-          out += m[1] === 'DB' || m[1] === 'SCHEMA' ? identifier(value, context.dialect) : value
-          i += m[0].length - 1
-          continue
-        }
-      }
-    } else if (ch === '\\' && inside !== '`') {
-      out += ch + (sql[i + 1] ?? '')
-      i++
-      continue
-    } else if (ch === inside) {
-      if (sql[i + 1] === inside) {
-        out += ch + ch
-        i++
-        continue
-      }
-      inside = ''
-    } else if (ch === '[') {
-      const m = VARIABLE.exec(sql.slice(i))
-      const value = m ? values[m[1] as string] : undefined
-      if (m && value !== undefined) {
-        out += inside === '`' ? value.replaceAll('`', '``') : value.replaceAll(inside, inside + inside)
-        i += m[0].length - 1
-        continue
-      }
-    }
-    out += ch
+  for (let i = 0; i < sql.length; ) {
+    const piece = inside === '' ? codePiece(sql, i, find, context.dialect) : literalPiece(sql, i, find, inside)
+    out += piece.text
+    i += piece.length
+    inside = piece.inside
   }
   return out
 }
