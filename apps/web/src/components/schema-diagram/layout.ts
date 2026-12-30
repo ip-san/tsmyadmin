@@ -184,6 +184,55 @@ export function layeredLayout(
 /** Names in reading order: session 9 before session 10. */
 const byName = (a: string, b: string) => a.localeCompare(b, 'en', { numeric: true })
 
+/** Tarjan's search for strongly connected components, keeping the ones that hold a cycle. */
+class CycleSearch {
+  readonly groups: string[][] = []
+  private readonly next: ReadonlyMap<string, string[]>
+  private readonly index = new Map<string, number>()
+  private readonly low = new Map<string, number>()
+  private readonly stack: string[] = []
+  private readonly onStack = new Set<string>()
+
+  constructor(next: ReadonlyMap<string, string[]>) {
+    this.next = next
+  }
+
+  visited(id: string): boolean {
+    return this.index.has(id)
+  }
+
+  visit(id: string): void {
+    this.index.set(id, this.index.size)
+    this.low.set(id, this.index.get(id) ?? 0)
+    this.stack.push(id)
+    this.onStack.add(id)
+    for (const to of this.next.get(id) ?? []) {
+      if (!this.index.has(to)) {
+        this.visit(to)
+        this.lower(id, this.low.get(to) ?? 0)
+      } else if (this.onStack.has(to)) this.lower(id, this.index.get(to) ?? 0)
+    }
+    if (this.low.get(id) !== this.index.get(id)) return
+    const group = this.popThrough(id)
+    if (group.length > 1 || (this.next.get(id) ?? []).includes(id)) this.groups.push(group.sort(byName))
+  }
+
+  private lower(id: string, to: number): void {
+    this.low.set(id, Math.min(this.low.get(id) ?? 0, to))
+  }
+
+  /** Takes the nodes off the stack down to `id`, itself included: the group `id` is the root of. */
+  private popThrough(id: string): string[] {
+    const group: string[] = []
+    for (let member = this.stack.pop(); member !== undefined; member = this.stack.pop()) {
+      this.onStack.delete(member)
+      group.push(member)
+      if (member === id) break
+    }
+    return group
+  }
+}
+
 /**
  * The groups of nodes that reach each other along the arrows (the strongly connected components with more than one
  * node, and a node with an arrow to itself), each group's names sorted, the groups in the order their first node is
@@ -193,32 +242,9 @@ const byName = (a: string, b: string) => a.localeCompare(b, 'en', { numeric: tru
 export function cyclicGroups(ids: readonly string[], edges: readonly GraphEdge[]): string[][] {
   const next = new Map<string, string[]>()
   for (const e of edges) next.set(e.from, [...(next.get(e.from) ?? []), e.to])
-  const index = new Map<string, number>()
-  const low = new Map<string, number>()
-  const stack: string[] = []
-  const onStack = new Set<string>()
-  const groups: string[][] = []
-  const visit = (id: string) => {
-    index.set(id, index.size)
-    low.set(id, index.get(id) ?? 0)
-    stack.push(id)
-    onStack.add(id)
-    for (const to of next.get(id) ?? []) {
-      if (!index.has(to)) {
-        visit(to)
-        low.set(id, Math.min(low.get(id) ?? 0, low.get(to) ?? 0))
-      } else if (onStack.has(to)) low.set(id, Math.min(low.get(id) ?? 0, index.get(to) ?? 0))
-    }
-    if (low.get(id) !== index.get(id)) return
-    const group: string[] = []
-    for (let member = stack.pop(); member !== undefined; member = stack.pop()) {
-      onStack.delete(member)
-      group.push(member)
-      if (member === id) break
-    }
-    if (group.length > 1 || (next.get(id) ?? []).includes(id)) groups.push(group.sort(byName))
-  }
-  for (const id of ids) if (!index.has(id)) visit(id)
+  const search = new CycleSearch(next)
+  for (const id of ids) if (!search.visited(id)) search.visit(id)
+  const groups = search.groups
   const order = new Map(ids.map((id, i) => [id, i]))
   const first = (g: string[]) => Math.min(...g.map((id) => order.get(id) ?? Number.MAX_SAFE_INTEGER))
   return groups.sort((a, b) => first(a) - first(b))

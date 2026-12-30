@@ -115,12 +115,26 @@ export function mysqlScanPlan(
   }
 }
 
+/** The statement of one batch: after the last row read, in key order, a batch long (a key-less table is read whole). */
+function batchSql(plan: ScanPlan, last: Cell[] | null, params: Params): string {
+  const where = last ? keysetWhere(plan, last, params) : ''
+  const limit = plan.single ? '' : ` LIMIT ${params.add(plan.batchSize)}`
+  return `SELECT ${plan.columns.join(', ')} FROM ${plan.tableSql}${where}${plan.orderBy}${limit}`
+}
+
+/** `WHERE (keys) > (the last row's)`: where the next batch of a keyset scan starts. */
+function keysetWhere(plan: ScanPlan, lastRow: Cell[], params: Params): string {
+  const { keyIndexes, keyTypes, keyExprs } = plan
+  const lastKey = keyIndexes.map((i, k) => keyParam(params.add(toDbValue(lastRow[i] ?? null)), keyTypes[k] ?? ''))
+  return ` WHERE (${keyExprs.join(', ')}) > (${lastKey.join(', ')})`
+}
+
 /**
  * The batches of a scan on a borrowed connection. With `utc`, times are read as UTC (for a dump restored under a
  * session that reads them so); the caller resets the session afterwards, since the setting would outlive the scan.
  */
 export async function* mysqlScanRows(conn: Conn, plan: ScanPlan, utc: boolean): AsyncIterable<RowBatch> {
-  const { columns, tableSql, keyIndexes, keyTypes, keyExprs, orderBy, single, batchSize } = plan
+  const { columns, tableSql, single, batchSize } = plan
   if (utc) await conn.query("SET SESSION time_zone = '+00:00'")
   if (single && conn.stream) {
     // Streamed rows arrive one at a time, so a key-less table of any size costs one batch of memory.
@@ -129,27 +143,12 @@ export async function* mysqlScanRows(conn: Conn, plan: ScanPlan, utc: boolean): 
     return
   }
   let last: Cell[] | null = null
-  let first = true
-  for (;;) {
+  for (let first = true; ; first = false) {
     const params = new Params('mysql')
-    let where = ''
-    if (last) {
-      const lastRow = last
-      const lastKey = keyIndexes.map((i, k) => keyParam(params.add(toDbValue(lastRow[i] ?? null)), keyTypes[k] ?? ''))
-      where = ` WHERE (${keyExprs.join(', ')}) > (${lastKey.join(', ')})`
-    }
-    const limit = single ? '' : ` LIMIT ${params.add(batchSize)}`
     // Exports must carry whole binaries; the display cap only applies to browsing.
-    const r = firstResult(
-      await conn.query(
-        `SELECT ${columns.join(', ')} FROM ${tableSql}${where}${orderBy}${limit}`,
-        params.values,
-        UNCAPPED
-      )
-    )
+    const r = firstResult(await conn.query(batchSql(plan, last, params), params.values, UNCAPPED))
     // An empty table still yields one batch so callers learn the column list.
     if (r.rows.length > 0 || first) yield { columns: r.columns, rows: r.rows }
-    first = false
     if (single || r.rows.length < batchSize) return
     last = r.rows[r.rows.length - 1] ?? null
   }
