@@ -76,28 +76,31 @@ export async function pgListTriggers(conn: Conn, ns: Namespace, table?: string):
       ? await conn.query(`${TRIGGER_SELECT} AND c.relname = $2${TRIGGER_ORDER}`, [schema, table])
       : await conn.query(`${TRIGGER_SELECT}${TRIGGER_ORDER}`, [schema])
   )
-  return r.rows.map((row) => {
-    // tgtype bits: 1 row, 2 before, 4 insert, 8 delete, 16 update, 32 truncate, 64 instead
-    const type = Number(row[2])
-    const events = [
-      type & 4 ? 'INSERT' : null,
-      type & 8 ? 'DELETE' : null,
-      type & 16 ? 'UPDATE' : null,
-      type & 32 ? 'TRUNCATE' : null,
-    ].filter((x): x is string => !!x)
-    return {
-      name: str(row[0]),
-      table: str(row[1]),
-      timing: type & 64 ? 'INSTEAD OF' : type & 2 ? 'BEFORE' : 'AFTER',
-      events: events.join(','),
-      orientation: type & 1 ? 'ROW' : 'STATEMENT',
-      definition: strOrNull(row[3]),
-      sqlMode: null,
-      definer: null,
-      // 'D' = disabled; 'O' fires on the origin, 'A' always, 'R' on replicas only.
-      fireMode: FIRE_MODES[str(row[4])] ?? 'origin',
-    }
-  })
+  return r.rows.map(triggerRow)
+}
+
+/** One pg_trigger row as a trigger. Columns: name, table, tgtype, definition, tgenabled. */
+function triggerRow(row: unknown[]): TriggerInfo {
+  // tgtype bits: 1 row, 2 before, 4 insert, 8 delete, 16 update, 32 truncate, 64 instead
+  const type = Number(row[2])
+  const events = [
+    type & 4 ? 'INSERT' : null,
+    type & 8 ? 'DELETE' : null,
+    type & 16 ? 'UPDATE' : null,
+    type & 32 ? 'TRUNCATE' : null,
+  ].filter((x): x is string => !!x)
+  return {
+    name: str(row[0]),
+    table: str(row[1]),
+    timing: type & 64 ? 'INSTEAD OF' : type & 2 ? 'BEFORE' : 'AFTER',
+    events: events.join(','),
+    orientation: type & 1 ? 'ROW' : 'STATEMENT',
+    definition: strOrNull(row[3]),
+    sqlMode: null,
+    definer: null,
+    // 'D' = disabled; 'O' fires on the origin, 'A' always, 'R' on replicas only.
+    fireMode: FIRE_MODES[str(row[4])] ?? 'origin',
+  }
 }
 
 /**

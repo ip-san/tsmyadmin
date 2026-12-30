@@ -45,23 +45,24 @@ function mysqlTypeName(field: FieldPacket): string {
   if (flags & ENUM_FLAG) return 'enum'
   if (flags & SET_FLAG) return 'set'
   switch (type) {
+    // One wire type for a text and its binary twin: the character set says which.
     case 249:
     case 250:
     case 251:
-    case 252: {
-      const base = TYPE_NAMES[type] ?? 'blob'
-      return binary ? base : base.replace('blob', 'text')
-    }
+    case 252:
+      return blobOrText(TYPE_NAMES[type] ?? 'blob', binary)
     case 253:
       return binary ? 'varbinary' : 'varchar'
     case 254:
       return binary ? 'binary' : 'char'
-    default: {
-      const name = TYPE_NAMES[type] ?? `type${type}`
-      return flags & UNSIGNED_FLAG && UNSIGNED_TYPES.has(name) ? `${name} unsigned` : name
-    }
+    default:
+      return plainTypeName(TYPE_NAMES[type] ?? `type${type}`, flags)
   }
 }
+
+const blobOrText = (blob: string, binary: boolean) => (binary ? blob : blob.replace('blob', 'text'))
+const plainTypeName = (name: string, flags: number) =>
+  flags & UNSIGNED_FLAG && UNSIGNED_TYPES.has(name) ? `${name} unsigned` : name
 
 /** Types that carry an UNSIGNED qualifier in MySQL's own type syntax. */
 const UNSIGNED_TYPES = new Set(['tinyint', 'smallint', 'int', 'mediumint', 'bigint', 'decimal', 'float', 'double'])

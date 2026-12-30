@@ -48,6 +48,39 @@ export async function mysqlPrepareDdl(adapter: DatabaseAdapter, ns: Namespace, o
 }
 
 /**
+ * MySQL moves only tables. Views and routines would stay behind in the old database — views still pointing at
+ * tables that have moved — and a table with a trigger cannot be moved at all, so such a database is refused.
+ * This is not what keeps data safe (the old database is never dropped, and objects the account cannot see are
+ * not listed here); it keeps a rename from quietly leaving a half-working database behind.
+ */
+async function refuseLeftBehind(
+  adapter: DatabaseAdapter,
+  database: string,
+  objects: Awaited<ReturnType<DatabaseAdapter['listTables']>>
+): Promise<void> {
+  const ns = { database }
+  const [triggers, routines, events] = await Promise.all([
+    adapter.listTriggers(ns),
+    adapter.listRoutines(ns),
+    adapter.listEvents(ns),
+  ])
+  const count = (kinds: string[]) => objects.filter((t) => kinds.includes(t.kind)).length
+  const blockers = [
+    [count(['view', 'materialized_view']), 'views'],
+    // MariaDB sequences: listed alongside tables, but not moved by RENAME TABLE here.
+    [count(['sequence']), 'sequences'],
+    [triggers.length, 'triggers'],
+    [routines.length, 'routines'],
+    [events.length, 'events'],
+  ].filter(([n]) => (n as number) > 0)
+  if (blockers.length > 0)
+    throw new AdapterError(
+      'VALIDATION',
+      `"${database}" cannot be renamed while it has ${blockers.map(([n, what]) => `${n} ${what}`).join(', ')}: MySQL renames a database by moving its tables, and these would be left behind`
+    )
+}
+
+/**
  * Checks a rename or copy of a whole database and fills in what only the server can know.
  *
  * `tables` and `collation` are always replaced, never taken from the request, so a stale page or a hand-written
@@ -61,29 +94,7 @@ async function prepareDatabaseOp(adapter: DatabaseAdapter, op: DatabaseOp): Prom
   const collation = source.collation ?? undefined
 
   if (op.op === 'renameDatabase') {
-    // MySQL moves only tables. Views and routines would stay behind in the old database — views still pointing at
-    // tables that have moved — and a table with a trigger cannot be moved at all, so such a database is refused.
-    // This is not what keeps data safe (the old database is never dropped, and objects the account cannot see are
-    // not listed here); it keeps a rename from quietly leaving a half-working database behind.
-    const [triggers, routines, events] = await Promise.all([
-      adapter.listTriggers(ns),
-      adapter.listRoutines(ns),
-      adapter.listEvents(ns),
-    ])
-    const count = (kinds: string[]) => objects.filter((t) => kinds.includes(t.kind)).length
-    const blockers = [
-      [count(['view', 'materialized_view']), 'views'],
-      // MariaDB sequences: listed alongside tables, but not moved by RENAME TABLE here.
-      [count(['sequence']), 'sequences'],
-      [triggers.length, 'triggers'],
-      [routines.length, 'routines'],
-      [events.length, 'events'],
-    ].filter(([n]) => (n as number) > 0)
-    if (blockers.length > 0)
-      throw new AdapterError(
-        'VALIDATION',
-        `"${op.name}" cannot be renamed while it has ${blockers.map(([n, what]) => `${n} ${what}`).join(', ')}: MySQL renames a database by moving its tables, and these would be left behind`
-      )
+    await refuseLeftBehind(adapter, op.name, objects)
     return { ...op, tables: baseTables, ...(collation ? { collation } : { collation: undefined }) }
   }
 
