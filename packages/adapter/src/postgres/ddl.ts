@@ -13,7 +13,26 @@ import { quoteIdent, quoteTable } from '../sql/quote.ts'
 import { AdapterError, type DdlBuilder } from '../types.ts'
 import { pgAdvanceSequence } from './export.ts'
 
+type Op<K extends DdlOp['op']> = Extract<DdlOp, { op: K }>
+/** One builder per operation: a missing one does not compile. */
+type Builders = { [K in DdlOp['op']]: (ns: Namespace, op: Op<K>) => string[] }
+
 const id = (s: string) => quoteIdent('postgres', s)
+const tableOf = (ns: Namespace, name: string) => quoteTable('postgres', ns, name)
+/**
+ * A builder for an operation on one table. The table's name and its schema's are quoted before anything else, so a
+ * name that cannot be quoted is what is reported, whatever else is wrong with the operation.
+ */
+const onTable =
+  <O extends { table: string }>(build: (t: string, op: O, ns: Namespace, schema: string) => string[]) =>
+  (ns: Namespace, op: O): string[] => {
+    const t = tableOf(ns, op.table)
+    return build(t, op, ns, id(ns.schema ?? 'public'))
+  }
+const routineWord = (kind: 'function' | 'procedure') => (kind === 'function' ? 'FUNCTION' : 'PROCEDURE')
+const noEvents = (): never => {
+  throw new AdapterError('UNSUPPORTED', 'PostgreSQL has no event scheduler')
+}
 const PG_DROP_KEYWORD = {
   table: 'TABLE',
   view: 'VIEW',
@@ -120,18 +139,16 @@ const normalizedParams = (list: string) =>
     .join(',')
 
 /** The function a replaced trigger runs, redefined under the name the trigger gave it (see createTrigger). */
-function replacementTriggerFunction(ns: Namespace, op: Extract<DdlOp, { op: 'createTrigger' }>): string {
+function replacementTriggerFunction(ns: Namespace, op: Op<'createTrigger'>): string {
   const fn = quoteTable('postgres', ns, `${op.name}_fn`)
   return `CREATE OR REPLACE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS ${dollarQuoted(op.body)}`
 }
 
-function createRoutineSql(ns: Namespace, op: Extract<DdlOp, { op: 'createRoutine' }>, orReplace = false): string[] {
+function createRoutineSql(ns: Namespace, op: Op<'createRoutine'>, orReplace = false): string[] {
   onlyMysql('DEFINER', op.definer)
   onlyMysql('A data-access characteristic', op.dataAccess)
-  const kind = op.kind === 'function' ? 'FUNCTION' : 'PROCEDURE'
-  const signature = `${quoteTable('postgres', ns, op.name)}(${op.params
-    .map((p) => `${p.mode} ${id(p.name)} ${p.type}`)
-    .join(', ')})`
+  const kind = routineWord(op.kind)
+  const signature = `${tableOf(ns, op.name)}(${op.params.map((p) => `${p.mode} ${id(p.name)} ${p.type}`).join(', ')})`
   if (op.kind === 'function' && !op.returns) throw new AdapterError('UNSUPPORTED', 'A function needs a return type')
   const returns = op.kind === 'function' ? ` RETURNS ${op.returns}` : ''
   // The language is schema-validated as an identifier, hence safe unquoted.
@@ -149,426 +166,460 @@ function inTransaction(statements: string[]): string[] {
   return statements.length > 1 ? ['BEGIN', ...statements, 'COMMIT'] : statements
 }
 
+/**
+ * With the current definition known, only what changed is emitted: an ALTER TYPE rewrites the table and a DROP
+ * DEFAULT the user never asked for is exactly what a reviewing DBA refuses to run.
+ */
+function typeChange(t: string, col: string, c: ColumnSpec, prev: ColumnSpec | undefined): string[] {
+  if (prev !== undefined && prev.dataType === c.dataType && (prev.collation ?? null) === c.collation) return []
+  // A change of type with no implicit conversion (text to integer, say) needs the cast spelled out; when the
+  // type is unchanged (only the collation) there is nothing to convert.
+  const using = prev !== undefined && prev.dataType !== c.dataType ? ` USING ${col}::${c.dataType}` : ''
+  const collate = c.collation ? ` COLLATE ${id(c.collation)}` : ''
+  return [`ALTER TABLE ${t} ALTER COLUMN ${col} TYPE ${c.dataType}${collate}${using}`]
+}
+
+function defaultChange(t: string, col: string, c: ColumnSpec, prev: ColumnSpec | undefined): string[] {
+  // A serial / identity column keeps its generator: touching DEFAULT would drop nextval() or fail on an
+  // identity column. Turning a plain column into an identity one is left to hand-written SQL.
+  if (c.autoIncrement || c.generated) return []
+  if (prev !== undefined && defaultSql(prev) === defaultSql(c)) return []
+  const def = defaultSql(c)
+  return [`ALTER TABLE ${t} ALTER COLUMN ${col} ${def ? `SET DEFAULT ${def}` : 'DROP DEFAULT'}`]
+}
+
+function commentChange(t: string, col: string, c: ColumnSpec, prev: ColumnSpec | undefined): string[] {
+  if (c.comment === null) return prev?.comment != null ? [`COMMENT ON COLUMN ${t}.${col} IS NULL`] : []
+  if (prev !== undefined && prev.comment === c.comment) return []
+  return [`COMMENT ON COLUMN ${t}.${col} IS ${pgLiteral(c.comment)}`]
+}
+
 /** The changes to one column of `t` (quoted), one statement each. */
-function modifyColumnSql(t: string, op: Extract<DdlOp, { op: 'modifyColumn' }>): string[] {
+function modifyColumnSql(t: string, op: Op<'modifyColumn'>): string[] {
   const c = op.column
   const prev = op.previous
   if (op.first || op.after) throw new AdapterError('UNSUPPORTED', 'PostgreSQL cannot reorder columns')
-  const out: string[] = []
-  if (op.name !== c.name) out.push(`ALTER TABLE ${t} RENAME COLUMN ${id(op.name)} TO ${id(c.name)}`)
+  const rename = op.name !== c.name ? [`ALTER TABLE ${t} RENAME COLUMN ${id(op.name)} TO ${id(c.name)}`] : []
   const col = id(c.name)
   const generated = generatedChange(t, col, prev === undefined ? undefined : prev.generated, c.generated)
-  // With the current definition known, only what changed is emitted: an ALTER TYPE rewrites the table
-  // and a DROP DEFAULT the user never asked for is exactly what a reviewing DBA refuses to run.
-  if (prev === undefined || prev.dataType !== c.dataType || (prev.collation ?? null) !== c.collation) {
-    // A change of type with no implicit conversion (text to integer, say) needs the cast spelled out; when the
-    // type is unchanged (only the collation) there is nothing to convert.
-    const using = prev !== undefined && prev.dataType !== c.dataType ? ` USING ${col}::${c.dataType}` : ''
-    out.push(
-      `ALTER TABLE ${t} ALTER COLUMN ${col} TYPE ${c.dataType}${c.collation ? ` COLLATE ${id(c.collation)}` : ''}${using}`
+  const nullable =
+    prev === undefined || prev.nullable !== c.nullable
+      ? [`ALTER TABLE ${t} ALTER COLUMN ${col} ${c.nullable ? 'DROP NOT NULL' : 'SET NOT NULL'}`]
+      : []
+  return [
+    ...rename,
+    ...typeChange(t, col, c, prev),
+    ...generated,
+    ...nullable,
+    ...defaultChange(t, col, c, prev),
+    ...commentChange(t, col, c, prev),
+  ]
+}
+
+const dropRoutineSql = (ns: Namespace, kind: 'function' | 'procedure', name: string, parameters: string | undefined) =>
+  // A PostgreSQL routine is known by its parameter list: two may share a name.
+  `DROP ${routineWord(kind)} ${tableOf(ns, name)}(${parameters ?? ''})`
+const dropTriggerSql = (ns: Namespace, name: string, table: string) =>
+  `DROP TRIGGER ${id(name)} ON ${tableOf(ns, table)}`
+
+function alterRoutineSql(ns: Namespace, op: Op<'alterRoutine'>): string[] {
+  onlyMysql('A data-access characteristic', op.dataAccess)
+  const kind = routineWord(op.kind)
+  const signature = `${tableOf(ns, op.name)}(${op.parameters ?? ''})`
+  const out = [
+    ...(op.sqlSecurity ? [`ALTER ${kind} ${signature} SECURITY ${op.sqlSecurity}`] : []),
+    ...(op.comment !== undefined
+      ? [`COMMENT ON ${kind} ${signature} IS ${op.comment === '' ? 'NULL' : pgLiteral(op.comment)}`]
+      : []),
+  ]
+  if (out.length === 0) throw new AdapterError('VALIDATION', 'No routine characteristic to change')
+  return inTransaction(out)
+}
+
+function replaceRoutineSql(ns: Namespace, { replaces, op: _replace, ...rest }: Op<'replaceRoutine'>): string[] {
+  const create = { op: 'createRoutine' as const, ...rest }
+  const params = create.params.map((p) => `${p.mode} ${id(p.name)} ${p.type}`).join(', ')
+  // The same name and parameters: replaced in place, which keeps the privileges. Otherwise the old overload is
+  // dropped and this created, in one transaction so a refused definition leaves the old one as it was.
+  const inPlace =
+    replaces.kind === create.kind &&
+    replaces.name === create.name &&
+    normalizedParams(replaces.parameters ?? '') === normalizedParams(params.replaceAll('"', ''))
+  if (inPlace) return inTransaction(createRoutineSql(ns, create, true))
+  return inTransaction([
+    dropRoutineSql(ns, replaces.kind, replaces.name, replaces.parameters),
+    ...createRoutineSql(ns, create),
+  ])
+}
+
+function replaceTriggerSql(ns: Namespace, op: Op<'replaceTrigger'>): string[] {
+  onlyMysql('DEFINER', op.definer)
+  const { replaces, op: _replace, ...rest } = op
+  const create = { op: 'createTrigger' as const, ...rest }
+  return inTransaction([
+    dropTriggerSql(ns, replaces.name, replaces.table),
+    // A renamed trigger leaves its old function behind; one shared with another trigger stays (and refuses).
+    ...(replaces.name !== create.name ? [`DROP FUNCTION IF EXISTS ${tableOf(ns, `${replaces.name}_fn`)}()`] : []),
+    replacementTriggerFunction(ns, create),
+    `CREATE TRIGGER ${id(create.name)} ${create.timing} ${create.event} ON ${tableOf(ns, create.table)} FOR EACH ROW EXECUTE FUNCTION ${tableOf(ns, `${create.name}_fn`)}()`,
+  ])
+}
+
+function createViewSql(ns: Namespace, op: Op<'createView'>): string[] {
+  onlyMysql('ALGORITHM', op.algorithm)
+  onlyMysql('DEFINER', op.definer)
+  onlyMysql('SQL SECURITY', op.sqlSecurity)
+  const cols = op.columns && op.columns.length > 0 ? ` (${op.columns.map(id).join(', ')})` : ''
+  const check = op.checkOption ? `\nWITH ${op.checkOption} CHECK OPTION` : ''
+  return [
+    `CREATE ${op.orReplace ? 'OR REPLACE ' : ''}VIEW ${tableOf(ns, op.name)}${cols} AS ${stripTrailingSemicolons(op.select)}${check}`,
+  ]
+}
+
+function maintainTablesSql(ns: Namespace, op: Op<'maintainTables'>): string[] {
+  const list = op.tables.map((x) => tableOf(ns, x)).join(', ')
+  switch (op.action) {
+    case 'analyze':
+      return [`ANALYZE ${list}`]
+    case 'vacuum':
+      return [`VACUUM (ANALYZE) ${list}`]
+    case 'optimize':
+      return [`VACUUM (FULL, ANALYZE) ${list}`]
+    default:
+      throw new AdapterError('UNSUPPORTED', `PostgreSQL has no ${op.action.toUpperCase()} TABLE`)
+  }
+}
+
+function maintainTableSql(t: string, action: Op<'maintainTable'>['action']): string[] {
+  switch (action) {
+    case 'analyze':
+      return [`ANALYZE ${t}`]
+    case 'vacuum':
+      return [`VACUUM (ANALYZE) ${t}`]
+    case 'optimize':
+      return [`VACUUM (FULL, ANALYZE) ${t}`]
+    case 'check':
+      throw new AdapterError('UNSUPPORTED', 'PostgreSQL has no CHECK TABLE')
+    case 'repair':
+      throw new AdapterError('UNSUPPORTED', 'PostgreSQL has no REPAIR TABLE')
+    case 'checksum':
+    case 'flush':
+      throw new AdapterError('UNSUPPORTED', `PostgreSQL has no ${action.toUpperCase()} TABLE`)
+  }
+}
+
+function createTableSql(t: string, op: Op<'createTable'>): string[] {
+  const defs = op.columns.map(columnDef)
+  if (op.primaryKey.length > 0) defs.push(`PRIMARY KEY (${op.primaryKey.map(id).join(', ')})`)
+  if (op.partitionBy?.method === 'key') throw new AdapterError('UNSUPPORTED', 'PostgreSQL has no KEY partitioning')
+  if (op.engine || op.collation)
+    throw new AdapterError('UNSUPPORTED', 'PostgreSQL tables have no engine or collation option')
+  const by = op.partitionBy ? ` PARTITION BY ${op.partitionBy.method.toUpperCase()} (${op.partitionBy.expression})` : ''
+  return [
+    `CREATE TABLE ${t} (\n  ${defs.join(',\n  ')}\n)${by}`,
+    ...(op.comment ? [`COMMENT ON TABLE ${t} IS ${pgLiteral(op.comment)}`] : []),
+    ...op.columns.flatMap((c) => commentSql(t, c)),
+  ]
+}
+
+function addIndexSql(op: Op<'addIndex'>, ns: Namespace, schema: string): string[] {
+  // An unusable index of the name (a build cut short) is dropped first: the name is free again. IF EXISTS: one
+  // dropped between the preview and the run is not a failure.
+  const leftover = op.replacesUnusable
+    ? [`DROP INDEX ${op.online ? 'CONCURRENTLY ' : ''}IF EXISTS ${schema}.${id(op.name)}`]
+    : []
+  const statements = [...leftover, createIndexSql('postgres', ns, op), ...pgIndexCommentSql(ns, op)]
+  // With its comment, all or nothing: an index made but not marked could not be told apart. CONCURRENTLY cannot
+  // run in a transaction, so there the comment follows it on its own (it fails only where the index is gone).
+  // The leftover dropped and the index made together too: a build that fails does not leave the name empty.
+  return (op.comment || leftover.length > 0) && !op.online ? inTransaction(statements) : statements
+}
+
+/** The options of a table that only MySQL has. */
+const MYSQL_TABLE_OPTIONS = [
+  'engine',
+  'collation',
+  'autoIncrement',
+  'rowFormat',
+  'checksum',
+  'packKeys',
+  'delayKeyWrite',
+  'transactional',
+  'pageChecksum',
+  'statsPersistent',
+  'statsAutoRecalc',
+] as const
+
+function setTableOptionsSql(t: string, op: Op<'setTableOptions'>): string[] {
+  if (MYSQL_TABLE_OPTIONS.some((name) => op[name] !== undefined)) {
+    throw new AdapterError(
+      'UNSUPPORTED',
+      'PostgreSQL tables have no engine, collation, AUTO_INCREMENT, row format or checksum option'
     )
   }
-  out.push(...generated)
-  if (prev === undefined || prev.nullable !== c.nullable) {
-    out.push(`ALTER TABLE ${t} ALTER COLUMN ${col} ${c.nullable ? 'DROP NOT NULL' : 'SET NOT NULL'}`)
-  }
-  // A serial / identity column keeps its generator: touching DEFAULT would drop nextval() or fail on an
-  // identity column. Turning a plain column into an identity one is left to hand-written SQL.
-  if (!c.autoIncrement && !c.generated && (prev === undefined || defaultSql(prev) !== defaultSql(c))) {
-    const def = defaultSql(c)
-    out.push(`ALTER TABLE ${t} ALTER COLUMN ${col} ${def ? `SET DEFAULT ${def}` : 'DROP DEFAULT'}`)
-  }
-  if (c.comment !== null && (prev === undefined || prev.comment !== c.comment)) {
-    out.push(`COMMENT ON COLUMN ${t}.${col} IS ${pgLiteral(c.comment)}`)
-  } else if (c.comment === null && prev?.comment != null) {
-    out.push(`COMMENT ON COLUMN ${t}.${col} IS NULL`)
-  }
-  return out
+  if (op.comment === undefined) throw new AdapterError('VALIDATION', 'No table option to change')
+  return [`COMMENT ON TABLE ${t} IS ${op.comment === null ? 'NULL' : pgLiteral(op.comment)}`]
 }
+
+function convertCollationSql(t: string, op: Op<'convertCollation'>): string[] {
+  // Each text column keeps its type and takes the collation, all in one ALTER.
+  const cols = op.columns ?? []
+  if (cols.length === 0) throw new AdapterError('VALIDATION', 'No text column to change')
+  const collation = id(op.collation)
+  return [
+    `ALTER TABLE ${t} ${cols.map((c) => `ALTER COLUMN ${id(c.name)} TYPE ${c.dataType} COLLATE ${collation}`).join(', ')}`,
+  ]
+}
+
+/**
+ * LIKE copies a serial column's DEFAULT nextval('<source>_seq'): the copy would draw ids from the source's sequence
+ * and pin it (DROP TABLE source then fails). Give the copy its own sequence, as MySQL's CREATE TABLE ... LIKE gives
+ * it its own AUTO_INCREMENT.
+ */
+function ownSequencesSql(into: Namespace, target: string, op: Op<'copyTable'>): string[] {
+  const serial = op.structure === false ? [] : (op.serialColumns ?? [])
+  return serial.flatMap((c) => {
+    const seq = tableOf(into, `${op.newName}_${c}_seq`)
+    return [
+      `CREATE SEQUENCE ${seq} OWNED BY ${target}.${id(c)}`,
+      `ALTER TABLE ${target} ALTER COLUMN ${id(c)} SET DEFAULT nextval(${pgLiteral(seq)}::regclass)`,
+    ]
+  })
+}
+
+/**
+ * The rows of a copy. OVERRIDING SYSTEM VALUE keeps GENERATED ALWAYS AS IDENTITY values; generated columns are left
+ * out by the caller.
+ */
+function copyRowsSql(target: string, source: string, columns: string[] | undefined): string {
+  const cols = columns?.map(id).join(', ')
+  return cols
+    ? `INSERT INTO ${target} (${cols}) OVERRIDING SYSTEM VALUE SELECT ${cols} FROM ${source}`
+    : `INSERT INTO ${target} OVERRIDING SYSTEM VALUE SELECT * FROM ${source}`
+}
+
+/** Where a copy goes, having refused the copies that cannot be made. */
+function copyTarget(op: Op<'copyTable'>, ns: Namespace): { into: Namespace; target: string } {
+  const toSchema = op.toSchema ?? ns.schema
+  const into: Namespace = { database: ns.database, ...(toSchema ? { schema: toSchema } : {}) }
+  // Without another schema or another name there is nothing to copy into: the server would refuse it later.
+  if (op.newName === op.table && (into.schema ?? 'public') === (ns.schema ?? 'public'))
+    throw new AdapterError('VALIDATION', 'A table cannot be copied onto itself')
+  const target = tableOf(into, op.newName)
+  // Rows only go into a table that is there: dropping it first would leave nothing to insert into.
+  if (op.dropExisting && op.structure === false)
+    throw new AdapterError('VALIDATION', 'A data-only copy cannot drop the table it copies into')
+  return { into, target }
+}
+
+function copiedForeignKeysSql(into: Namespace, op: Op<'copyTable'>, ns: Namespace): string[] {
+  return (op.foreignKeys ?? []).map((fk) => {
+    const refSchema = fk.refSchema ?? ns.schema
+    return addForeignKeySql('postgres', into, {
+      op: 'addForeignKey',
+      table: op.newName,
+      ...fk,
+      ...(refSchema ? { refSchema } : {}),
+    })
+  })
+}
+
+function copyTableSql(t: string, op: Op<'copyTable'>, ns: Namespace): string[] {
+  const { into, target } = copyTarget(op, ns)
+  // INCLUDING IDENTITY gives the copy fresh sequences starting at their minimum: advance them past the copied ids,
+  // exactly as the SQL dump does, or the first insert into the copy collides.
+  const counted = op.withData ? [...(op.identityColumns ?? []), ...(op.serialColumns ?? [])] : []
+  return [
+    ...(op.dropExisting ? [`DROP TABLE IF EXISTS ${target}`] : []),
+    // INCLUDING ALL keeps defaults, constraints (incl. PK), indexes and comments; foreign keys are added after.
+    ...(op.structure !== false ? [`CREATE TABLE ${target} (LIKE ${t} INCLUDING ALL)`] : []),
+    ...(op.withData ? [copyRowsSql(target, t, op.columns)] : []),
+    ...ownSequencesSql(into, target, op),
+    ...counted.map((c) => pgAdvanceSequence(target, c)),
+    ...copiedForeignKeysSql(into, op, ns),
+  ]
+}
+
+const dropWord = (kind: string | undefined) =>
+  kind === 'materialized_view'
+    ? 'MATERIALIZED VIEW'
+    : kind === 'view'
+      ? 'VIEW'
+      : kind === 'sequence'
+        ? 'SEQUENCE'
+        : 'TABLE'
+
+/** Operations on a database, a routine, a trigger, an event or several tables: none is about one table's own name. */
+const BROAD = {
+  // A collation other than the template's needs template0, which has no connections to conflict with it.
+  createDatabase: (_ns, op) => [
+    op.collation
+      ? `CREATE DATABASE ${id(op.name)} TEMPLATE template0 LC_COLLATE ${pgLiteral(op.collation)} LC_CTYPE ${pgLiteral(op.collation)}`
+      : `CREATE DATABASE ${id(op.name)}`,
+  ],
+  createSchema: (_ns, op) => [`CREATE SCHEMA ${id(op.name)}`],
+  setServerVariable: (_ns, op) => [
+    op.value === undefined ? `ALTER SYSTEM RESET ${op.name}` : `ALTER SYSTEM SET ${op.name} = ${pgLiteral(op.value)}`,
+    'SELECT pg_reload_conf()',
+  ],
+  dropDatabases: (_ns, op) => op.names.map((name) => `DROP DATABASE ${id(name)} WITH (FORCE)`),
+  // FORCE (PostgreSQL 13+): other sessions — including this tool's own idle pooled connections to the database
+  // just browsed — would otherwise make the DROP wait and fail with "being accessed by other users".
+  dropDatabase: (_ns, op) => [`DROP DATABASE ${id(op.name)} WITH (FORCE)`],
+  // Renaming and copying both need the source database to have no other sessions. Only this tool's idle pooled
+  // connections are ended — its pool keeps some to a database that was just browsed. Anything else still connected
+  // makes PostgreSQL refuse, which is the right outcome rather than something to force past.
+  renameDatabase: (_ns, op) => [
+    releaseOwnConnections(op.name),
+    `ALTER DATABASE ${id(op.name)} RENAME TO ${id(op.newName)}`,
+  ],
+  copyDatabase: (_ns, op) => {
+    if (!op.withData || op.structure === false)
+      throw new AdapterError('UNSUPPORTED', 'PostgreSQL copies a database with its structure and its data')
+    return [releaseOwnConnections(op.name), `CREATE DATABASE ${id(op.newName)} TEMPLATE ${id(op.name)}`]
+  },
+  replaceInColumn: (ns, op) => {
+    const c = id(op.column)
+    const replaced = op.regex
+      ? `regexp_replace(${c}, ${pgLiteral(op.find)}, ${pgLiteral(op.replace)}, 'g')`
+      : `replace(${c}, ${pgLiteral(op.find)}, ${pgLiteral(op.replace)})`
+    return [`UPDATE ${tableOf(ns, op.table)} SET ${c} = ${replaced} WHERE ${replaced} IS DISTINCT FROM ${c}`]
+  },
+  splitTable: (ns, op) => splitTableSql('postgres', ns, op),
+  moveRepeatingGroup: (ns, op) => moveRepeatingGroupSql('postgres', ns, op),
+  moveTable: (ns, op) => [`ALTER TABLE ${tableOf(ns, op.table)} SET SCHEMA ${id(op.to)}`],
+  createView: createViewSql,
+  dropRoutine: (ns, op) => [dropRoutineSql(ns, op.kind, op.name, op.parameters)],
+  alterRoutine: alterRoutineSql,
+  dropTrigger: (ns, op) => [dropTriggerSql(ns, op.name, op.table)],
+  createRoutine: (ns, op) => createRoutineSql(ns, op),
+  replaceRoutine: replaceRoutineSql,
+  replaceTrigger: replaceTriggerSql,
+  replaceEvent: noEvents,
+  createTrigger: (ns, op) => {
+    onlyMysql('DEFINER', op.definer)
+    // PostgreSQL runs a trigger function; it is created next to the trigger and named after it.
+    const fn = tableOf(ns, `${op.name}_fn`)
+    return [
+      `CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS ${dollarQuoted(op.body)}`,
+      `CREATE TRIGGER ${id(op.name)} ${op.timing} ${op.event} ON ${tableOf(ns, op.table)} FOR EACH ROW EXECUTE FUNCTION ${fn}()`,
+    ]
+  },
+  createEvent: noEvents,
+  enableEvent: noEvents,
+  disableEvent: noEvents,
+  dropEvent: noEvents,
+  setDatabaseCollation: (ns, op) => {
+    // A database's collation is fixed when it is created; what can change is each text column's.
+    if (!op.applyToTables)
+      throw new AdapterError('UNSUPPORTED', 'PostgreSQL cannot change a database collation after creating it')
+    return (op.tables ?? []).flatMap((x) => {
+      const cols = op.columns?.[x] ?? []
+      if (cols.length === 0) return []
+      return ONE_TABLE.convertCollation(ns, {
+        op: 'convertCollation',
+        table: x,
+        collation: op.collation,
+        columns: cols,
+      })
+    })
+  },
+  dropTables: (ns, op) => [`DROP TABLE ${op.tables.map((x) => tableOf(ns, x)).join(', ')}`],
+  dropObjects: (ns, op) =>
+    dropOrder(op.objects).map((o) => `DROP ${PG_DROP_KEYWORD[o.kind]} IF EXISTS ${tableOf(ns, o.name)} CASCADE`),
+  truncateTables: (ns, op) => [`TRUNCATE TABLE ${op.tables.map((x) => tableOf(ns, x)).join(', ')}`],
+  maintainTables: maintainTablesSql,
+  // Renaming keeps each table in its schema; all or none.
+  renameTables: (ns, op) =>
+    inTransaction(op.renames.map((r) => `ALTER TABLE ${tableOf(ns, r.from)} RENAME TO ${id(r.to)}`)),
+  copyTables: (ns, op) =>
+    op.tables.flatMap((x) =>
+      ONE_TABLE.copyTable(ns, {
+        op: 'copyTable',
+        table: x,
+        newName: x,
+        withData: op.withData,
+        ...(op.toSchema ? { toSchema: op.toSchema } : {}),
+        ...(op.details?.[x] ?? {}),
+      })
+    ),
+} satisfies Partial<Builders>
+
+/** Operations on one table, each given its quoted name (and its schema's, for what lives beside the table). */
+const ONE_TABLE = {
+  createTable: onTable(createTableSql),
+  partitionTable: onTable(() => {
+    throw new AdapterError('UNSUPPORTED', 'PostgreSQL cannot partition an existing table; create it partitioned')
+  }),
+  addPartition: onTable((t, op, ns) => {
+    // A partition is a table of its own, in the parent's schema.
+    if (!op.partition.bound)
+      throw new AdapterError('VALIDATION', 'A partition needs its bound (FOR VALUES … or DEFAULT)')
+    return [`CREATE TABLE ${tableOf(ns, op.partition.name)} PARTITION OF ${t} ${op.partition.bound}`]
+  }),
+  dropPartition: onTable((_t, op, ns) => [`DROP TABLE ${tableOf(ns, op.name)}`]),
+  truncatePartition: onTable((_t, op, ns) => [`TRUNCATE TABLE ${tableOf(ns, op.name)}`]),
+  detachPartition: onTable((t, op, ns) => [`ALTER TABLE ${t} DETACH PARTITION ${tableOf(ns, op.name)}`]),
+  removePartitioning: onTable(() => {
+    throw new AdapterError('UNSUPPORTED', 'PostgreSQL cannot turn a partitioned table back into a plain one')
+  }),
+  maintainPartition: onTable((_t, op, ns) => {
+    if (op.action !== 'analyze') throw new AdapterError('UNSUPPORTED', `PostgreSQL has no ${op.action} for a partition`)
+    return [`ANALYZE ${tableOf(ns, op.name)}`]
+  }),
+  // PostgreSQL cannot position columns; `after` / `first` are ignored.
+  addColumn: onTable((t, op, ns) => [
+    `ALTER TABLE ${t} ADD COLUMN ${columnDef(op.column)}`,
+    ...commentSql(t, op.column),
+    ...columnKeySql('postgres', ns, op),
+  ]),
+  modifyColumn: onTable(modifyColumnSql),
+  dropColumn: onTable((t, op) => [`ALTER TABLE ${t} DROP COLUMN ${id(op.name)}`]),
+  dropColumns: onTable((t, op) => [`ALTER TABLE ${t} ${op.names.map((n) => `DROP COLUMN ${id(n)}`).join(', ')}`]),
+  // Each change as modifyColumn writes it: only the clauses that differ from the current definition.
+  modifyColumns: onTable((t, op) =>
+    inTransaction(op.changes.flatMap((c) => modifyColumnSql(t, { op: 'modifyColumn', table: op.table, ...c })))
+  ),
+  reorderColumns: onTable(() => {
+    throw new AdapterError('UNSUPPORTED', 'PostgreSQL cannot reorder columns')
+  }),
+  setPrimaryKey: onTable((t, op) => [
+    `ALTER TABLE ${t} ${op.current ? `DROP CONSTRAINT ${id(op.current)}, ` : ''}ADD PRIMARY KEY (${op.columns.map(id).join(', ')})`,
+  ]),
+  addIndex: onTable((_t, op, ns, schema) => addIndexSql(op, ns, schema)),
+  renameIndex: onTable((_t, op, _ns, schema) => [`ALTER INDEX ${schema}.${id(op.name)} RENAME TO ${id(op.newName)}`]),
+  alterIndex: onTable((_t, op, ns, schema) =>
+    inTransaction([
+      `DROP INDEX ${schema}.${id(op.name)}`,
+      createIndexSql('postgres', ns, { ...op.index, table: op.table }),
+      ...pgIndexCommentSql(ns, op.index),
+    ])
+  ),
+  dropIndex: onTable((_t, op, _ns, schema) => [
+    `DROP INDEX ${op.online ? 'CONCURRENTLY ' : ''}${schema}.${id(op.name)}`,
+  ]),
+  addForeignKey: onTable((_t, op, ns) => [addForeignKeySql('postgres', ns, op)]),
+  dropForeignKey: onTable((t, op) => [`ALTER TABLE ${t} DROP CONSTRAINT ${id(op.name)}`]),
+  dropTable: onTable((t, op) => [`DROP ${dropWord(op.kind)} ${t}`]),
+  truncateTable: onTable((t) => [`TRUNCATE TABLE ${t}`]),
+  // Renaming keeps the table in its schema; the new name must not be qualified.
+  renameTable: onTable((t, op) => [`ALTER TABLE ${t} RENAME TO ${id(op.newName)}`]),
+  setTableOptions: onTable(setTableOptionsSql),
+  maintainTable: onTable((t, op) => maintainTableSql(t, op.action)),
+  convertCollation: onTable(convertCollationSql),
+  orderTable: onTable((t, op) => {
+    if (!op.index) throw new AdapterError('VALIDATION', 'PostgreSQL orders a table along an index (CLUSTER)')
+    return [`CLUSTER ${t} USING ${id(op.index)}`]
+  }),
+  copyTable: onTable(copyTableSql),
+} satisfies Partial<Builders>
+
+const BUILDERS: Builders = { ...BROAD, ...ONE_TABLE }
 
 export const pgDdl: DdlBuilder = {
   build(ns: Namespace, op: DdlOp): string[] {
-    // Database-level ops have no table; handle them before touching op.table.
-    switch (op.op) {
-      case 'createDatabase':
-        // A collation other than the template's needs template0, which has no connections to conflict with it.
-        return [
-          op.collation
-            ? `CREATE DATABASE ${id(op.name)} TEMPLATE template0 LC_COLLATE ${pgLiteral(op.collation)} LC_CTYPE ${pgLiteral(op.collation)}`
-            : `CREATE DATABASE ${id(op.name)}`,
-        ]
-      case 'createSchema':
-        return [`CREATE SCHEMA ${id(op.name)}`]
-      case 'setServerVariable':
-        return [
-          op.value === undefined
-            ? `ALTER SYSTEM RESET ${op.name}`
-            : `ALTER SYSTEM SET ${op.name} = ${pgLiteral(op.value)}`,
-          'SELECT pg_reload_conf()',
-        ]
-      case 'dropDatabases':
-        return op.names.map((name) => `DROP DATABASE ${id(name)} WITH (FORCE)`)
-      case 'dropDatabase':
-        // FORCE (PostgreSQL 13+): other sessions — including this tool's own idle pooled connections to the
-        // database just browsed — would otherwise make the DROP wait and fail with "being accessed by other users".
-        return [`DROP DATABASE ${id(op.name)} WITH (FORCE)`]
-      // Both need the source database to have no other sessions. Only this tool's idle pooled connections are
-      // ended — its pool keeps some to a database that was just browsed. Anything else still connected makes
-      // PostgreSQL refuse, which is the right outcome rather than something to force past.
-      case 'renameDatabase':
-        return [releaseOwnConnections(op.name), `ALTER DATABASE ${id(op.name)} RENAME TO ${id(op.newName)}`]
-      case 'copyDatabase':
-        if (!op.withData || op.structure === false)
-          throw new AdapterError('UNSUPPORTED', 'PostgreSQL copies a database with its structure and its data')
-        return [releaseOwnConnections(op.name), `CREATE DATABASE ${id(op.newName)} TEMPLATE ${id(op.name)}`]
-      case 'replaceInColumn': {
-        const c = id(op.column)
-        const replaced = op.regex
-          ? `regexp_replace(${c}, ${pgLiteral(op.find)}, ${pgLiteral(op.replace)}, 'g')`
-          : `replace(${c}, ${pgLiteral(op.find)}, ${pgLiteral(op.replace)})`
-        return [
-          `UPDATE ${quoteTable('postgres', ns, op.table)} SET ${c} = ${replaced} WHERE ${replaced} IS DISTINCT FROM ${c}`,
-        ]
-      }
-      case 'splitTable':
-        return splitTableSql('postgres', ns, op)
-      case 'moveRepeatingGroup':
-        return moveRepeatingGroupSql('postgres', ns, op)
-      case 'moveTable':
-        return [`ALTER TABLE ${quoteTable('postgres', ns, op.table)} SET SCHEMA ${id(op.to)}`]
-      case 'createView': {
-        onlyMysql('ALGORITHM', op.algorithm)
-        onlyMysql('DEFINER', op.definer)
-        onlyMysql('SQL SECURITY', op.sqlSecurity)
-        const cols = op.columns && op.columns.length > 0 ? ` (${op.columns.map(id).join(', ')})` : ''
-        const check = op.checkOption ? `\nWITH ${op.checkOption} CHECK OPTION` : ''
-        return [
-          `CREATE ${op.orReplace ? 'OR REPLACE ' : ''}VIEW ${quoteTable('postgres', ns, op.name)}${cols} AS ${stripTrailingSemicolons(op.select)}${check}`,
-        ]
-      }
-      case 'dropRoutine':
-        // A PostgreSQL routine is known by its parameter list: two may share a name.
-        return [
-          `DROP ${op.kind === 'function' ? 'FUNCTION' : 'PROCEDURE'} ${quoteTable('postgres', ns, op.name)}(${op.parameters ?? ''})`,
-        ]
-      case 'alterRoutine': {
-        onlyMysql('A data-access characteristic', op.dataAccess)
-        const kind = op.kind === 'function' ? 'FUNCTION' : 'PROCEDURE'
-        const signature = `${quoteTable('postgres', ns, op.name)}(${op.parameters ?? ''})`
-        const out = [
-          ...(op.sqlSecurity ? [`ALTER ${kind} ${signature} SECURITY ${op.sqlSecurity}`] : []),
-          ...(op.comment !== undefined
-            ? [`COMMENT ON ${kind} ${signature} IS ${op.comment === '' ? 'NULL' : pgLiteral(op.comment)}`]
-            : []),
-        ]
-        if (out.length === 0) throw new AdapterError('VALIDATION', 'No routine characteristic to change')
-        return inTransaction(out)
-      }
-      case 'dropTrigger':
-        return [`DROP TRIGGER ${id(op.name)} ON ${quoteTable('postgres', ns, op.table)}`]
-      case 'createRoutine':
-        return createRoutineSql(ns, op)
-      case 'replaceRoutine': {
-        const { replaces, op: _replace, ...rest } = op
-        const create = { op: 'createRoutine' as const, ...rest }
-        const params = create.params.map((p) => `${p.mode} ${id(p.name)} ${p.type}`).join(', ')
-        // The same name and parameters: replaced in place, which keeps the privileges. Otherwise the old overload is
-        // dropped and this created, in one transaction so a refused definition leaves the old one as it was.
-        const inPlace =
-          replaces.kind === create.kind &&
-          replaces.name === create.name &&
-          normalizedParams(replaces.parameters ?? '') === normalizedParams(params.replaceAll('"', ''))
-        return inPlace
-          ? inTransaction(createRoutineSql(ns, create, true))
-          : inTransaction([
-              ...pgDdl.build(ns, {
-                op: 'dropRoutine',
-                kind: replaces.kind,
-                name: replaces.name,
-                ...(replaces.parameters !== undefined ? { parameters: replaces.parameters } : {}),
-              }),
-              ...createRoutineSql(ns, create),
-            ])
-      }
-      case 'replaceTrigger': {
-        onlyMysql('DEFINER', op.definer)
-        const { replaces, op: _replace, ...rest } = op
-        const create = { op: 'createTrigger' as const, ...rest }
-        return inTransaction([
-          ...pgDdl.build(ns, { op: 'dropTrigger', name: replaces.name, table: replaces.table }),
-          // A renamed trigger leaves its old function behind; one shared with another trigger stays (and refuses).
-          ...(replaces.name !== create.name
-            ? [`DROP FUNCTION IF EXISTS ${quoteTable('postgres', ns, `${replaces.name}_fn`)}()`]
-            : []),
-          replacementTriggerFunction(ns, create),
-          `CREATE TRIGGER ${id(create.name)} ${create.timing} ${create.event} ON ${quoteTable('postgres', ns, create.table)} FOR EACH ROW EXECUTE FUNCTION ${quoteTable('postgres', ns, `${create.name}_fn`)}()`,
-        ])
-      }
-      case 'replaceEvent':
-        throw new AdapterError('UNSUPPORTED', 'PostgreSQL has no event scheduler')
-      case 'createTrigger': {
-        onlyMysql('DEFINER', op.definer)
-        // PostgreSQL runs a trigger function; it is created next to the trigger and named after it.
-        const fn = quoteTable('postgres', ns, `${op.name}_fn`)
-        return [
-          `CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS ${dollarQuoted(op.body)}`,
-          `CREATE TRIGGER ${id(op.name)} ${op.timing} ${op.event} ON ${quoteTable('postgres', ns, op.table)} FOR EACH ROW EXECUTE FUNCTION ${fn}()`,
-        ]
-      }
-      case 'createEvent':
-      case 'enableEvent':
-      case 'disableEvent':
-      case 'dropEvent':
-        throw new AdapterError('UNSUPPORTED', 'PostgreSQL has no event scheduler')
-      case 'setDatabaseCollation': {
-        // A database's collation is fixed when it is created; what can change is each text column's.
-        if (!op.applyToTables)
-          throw new AdapterError('UNSUPPORTED', 'PostgreSQL cannot change a database collation after creating it')
-        return (op.tables ?? []).flatMap((x) => {
-          const cols = op.columns?.[x] ?? []
-          return cols.length === 0
-            ? []
-            : pgDdl.build(ns, { op: 'convertCollation', table: x, collation: op.collation, columns: cols })
-        })
-      }
-      case 'dropTables':
-        return [`DROP TABLE ${op.tables.map((x) => quoteTable('postgres', ns, x)).join(', ')}`]
-      case 'dropObjects':
-        return dropOrder(op.objects).map(
-          (o) => `DROP ${PG_DROP_KEYWORD[o.kind]} IF EXISTS ${quoteTable('postgres', ns, o.name)} CASCADE`
-        )
-      case 'truncateTables':
-        return [`TRUNCATE TABLE ${op.tables.map((x) => quoteTable('postgres', ns, x)).join(', ')}`]
-      case 'maintainTables': {
-        const list = op.tables.map((x) => quoteTable('postgres', ns, x)).join(', ')
-        switch (op.action) {
-          case 'analyze':
-            return [`ANALYZE ${list}`]
-          case 'vacuum':
-            return [`VACUUM (ANALYZE) ${list}`]
-          case 'optimize':
-            return [`VACUUM (FULL, ANALYZE) ${list}`]
-          default:
-            throw new AdapterError('UNSUPPORTED', `PostgreSQL has no ${op.action.toUpperCase()} TABLE`)
-        }
-      }
-      case 'renameTables':
-        // Renaming keeps each table in its schema; all or none.
-        return inTransaction(
-          op.renames.map((r) => `ALTER TABLE ${quoteTable('postgres', ns, r.from)} RENAME TO ${id(r.to)}`)
-        )
-      case 'copyTables':
-        return op.tables.flatMap((x) =>
-          pgDdl.build(ns, {
-            op: 'copyTable',
-            table: x,
-            newName: x,
-            withData: op.withData,
-            ...(op.toSchema ? { toSchema: op.toSchema } : {}),
-            ...(op.details?.[x] ?? {}),
-          })
-        )
-      default:
-        break
-    }
-    const t = quoteTable('postgres', ns, op.table)
-    const schema = id(ns.schema ?? 'public')
-    switch (op.op) {
-      case 'createTable': {
-        const defs = op.columns.map(columnDef)
-        if (op.primaryKey.length > 0) defs.push(`PRIMARY KEY (${op.primaryKey.map(id).join(', ')})`)
-        if (op.partitionBy?.method === 'key')
-          throw new AdapterError('UNSUPPORTED', 'PostgreSQL has no KEY partitioning')
-        if (op.engine || op.collation)
-          throw new AdapterError('UNSUPPORTED', 'PostgreSQL tables have no engine or collation option')
-        const by = op.partitionBy
-          ? ` PARTITION BY ${op.partitionBy.method.toUpperCase()} (${op.partitionBy.expression})`
-          : ''
-        return [
-          `CREATE TABLE ${t} (\n  ${defs.join(',\n  ')}\n)${by}`,
-          ...(op.comment ? [`COMMENT ON TABLE ${t} IS ${pgLiteral(op.comment)}`] : []),
-          ...op.columns.flatMap((c) => commentSql(t, c)),
-        ]
-      }
-      case 'partitionTable':
-        throw new AdapterError('UNSUPPORTED', 'PostgreSQL cannot partition an existing table; create it partitioned')
-      case 'addPartition':
-        // A partition is a table of its own, in the parent's schema.
-        if (!op.partition.bound)
-          throw new AdapterError('VALIDATION', 'A partition needs its bound (FOR VALUES … or DEFAULT)')
-        return [`CREATE TABLE ${quoteTable('postgres', ns, op.partition.name)} PARTITION OF ${t} ${op.partition.bound}`]
-      case 'dropPartition':
-        return [`DROP TABLE ${quoteTable('postgres', ns, op.name)}`]
-      case 'truncatePartition':
-        return [`TRUNCATE TABLE ${quoteTable('postgres', ns, op.name)}`]
-      case 'detachPartition':
-        return [`ALTER TABLE ${t} DETACH PARTITION ${quoteTable('postgres', ns, op.name)}`]
-      case 'removePartitioning':
-        throw new AdapterError('UNSUPPORTED', 'PostgreSQL cannot turn a partitioned table back into a plain one')
-      case 'maintainPartition':
-        if (op.action !== 'analyze')
-          throw new AdapterError('UNSUPPORTED', `PostgreSQL has no ${op.action} for a partition`)
-        return [`ANALYZE ${quoteTable('postgres', ns, op.name)}`]
-      case 'addColumn':
-        // PostgreSQL cannot position columns; `after` / `first` are ignored.
-        return [
-          `ALTER TABLE ${t} ADD COLUMN ${columnDef(op.column)}`,
-          ...commentSql(t, op.column),
-          ...columnKeySql('postgres', ns, op),
-        ]
-      case 'modifyColumn':
-        return modifyColumnSql(t, op)
-      case 'dropColumn':
-        return [`ALTER TABLE ${t} DROP COLUMN ${id(op.name)}`]
-      case 'dropColumns':
-        return [`ALTER TABLE ${t} ${op.names.map((n) => `DROP COLUMN ${id(n)}`).join(', ')}`]
-      case 'modifyColumns':
-        // Each change as modifyColumn writes it: only the clauses that differ from the current definition.
-        return inTransaction(op.changes.flatMap((c) => pgDdl.build(ns, { op: 'modifyColumn', table: op.table, ...c })))
-      case 'reorderColumns':
-        throw new AdapterError('UNSUPPORTED', 'PostgreSQL cannot reorder columns')
-      case 'setPrimaryKey':
-        return [
-          `ALTER TABLE ${t} ${op.current ? `DROP CONSTRAINT ${id(op.current)}, ` : ''}ADD PRIMARY KEY (${op.columns.map(id).join(', ')})`,
-        ]
-      case 'addIndex': {
-        // An unusable index of the name (a build cut short) is dropped first: the name is free again. IF EXISTS: one
-        // dropped between the preview and the run is not a failure.
-        const leftover = op.replacesUnusable
-          ? [`DROP INDEX ${op.online ? 'CONCURRENTLY ' : ''}IF EXISTS ${schema}.${id(op.name)}`]
-          : []
-        // With its comment, all or nothing: an index made but not marked could not be told apart. CONCURRENTLY cannot
-        // run in a transaction, so there the comment follows it on its own (it fails only where the index is gone).
-        // The leftover dropped and the index made together too: a build that fails does not leave the name empty.
-        return (op.comment || leftover.length > 0) && !op.online
-          ? inTransaction([...leftover, createIndexSql('postgres', ns, op), ...pgIndexCommentSql(ns, op)])
-          : [...leftover, createIndexSql('postgres', ns, op), ...pgIndexCommentSql(ns, op)]
-      }
-      case 'renameIndex':
-        return [`ALTER INDEX ${schema}.${id(op.name)} RENAME TO ${id(op.newName)}`]
-      case 'alterIndex':
-        return inTransaction([
-          `DROP INDEX ${schema}.${id(op.name)}`,
-          createIndexSql('postgres', ns, { ...op.index, table: op.table }),
-          ...pgIndexCommentSql(ns, op.index),
-        ])
-      case 'dropIndex':
-        return [`DROP INDEX ${op.online ? 'CONCURRENTLY ' : ''}${schema}.${id(op.name)}`]
-      case 'addForeignKey':
-        return [addForeignKeySql('postgres', ns, op)]
-      case 'dropForeignKey':
-        return [`ALTER TABLE ${t} DROP CONSTRAINT ${id(op.name)}`]
-      case 'dropTable':
-        return [
-          `DROP ${op.kind === 'materialized_view' ? 'MATERIALIZED VIEW' : op.kind === 'view' ? 'VIEW' : op.kind === 'sequence' ? 'SEQUENCE' : 'TABLE'} ${t}`,
-        ]
-      case 'truncateTable':
-        return [`TRUNCATE TABLE ${t}`]
-      case 'renameTable':
-        // Renaming keeps the table in its schema; the new name must not be qualified.
-        return [`ALTER TABLE ${t} RENAME TO ${id(op.newName)}`]
-      case 'setTableOptions':
-        if (
-          op.engine !== undefined ||
-          op.collation !== undefined ||
-          op.autoIncrement !== undefined ||
-          op.rowFormat !== undefined ||
-          op.checksum !== undefined ||
-          op.packKeys !== undefined ||
-          op.delayKeyWrite !== undefined ||
-          op.transactional !== undefined ||
-          op.pageChecksum !== undefined ||
-          op.statsPersistent !== undefined ||
-          op.statsAutoRecalc !== undefined
-        ) {
-          throw new AdapterError(
-            'UNSUPPORTED',
-            'PostgreSQL tables have no engine, collation, AUTO_INCREMENT, row format or checksum option'
-          )
-        }
-        if (op.comment === undefined) throw new AdapterError('VALIDATION', 'No table option to change')
-        return [`COMMENT ON TABLE ${t} IS ${op.comment === null ? 'NULL' : pgLiteral(op.comment)}`]
-      case 'maintainTable':
-        switch (op.action) {
-          case 'analyze':
-            return [`ANALYZE ${t}`]
-          case 'vacuum':
-            return [`VACUUM (ANALYZE) ${t}`]
-          case 'optimize':
-            return [`VACUUM (FULL, ANALYZE) ${t}`]
-          case 'check':
-            throw new AdapterError('UNSUPPORTED', 'PostgreSQL has no CHECK TABLE')
-          case 'repair':
-            throw new AdapterError('UNSUPPORTED', 'PostgreSQL has no REPAIR TABLE')
-          case 'checksum':
-          case 'flush':
-            throw new AdapterError('UNSUPPORTED', `PostgreSQL has no ${op.action.toUpperCase()} TABLE`)
-        }
-        break
-      case 'convertCollation': {
-        // Each text column keeps its type and takes the collation, all in one ALTER.
-        const cols = op.columns ?? []
-        if (cols.length === 0) throw new AdapterError('VALIDATION', 'No text column to change')
-        const collation = id(op.collation)
-        return [
-          `ALTER TABLE ${t} ${cols.map((c) => `ALTER COLUMN ${id(c.name)} TYPE ${c.dataType} COLLATE ${collation}`).join(', ')}`,
-        ]
-      }
-      case 'orderTable':
-        if (!op.index) throw new AdapterError('VALIDATION', 'PostgreSQL orders a table along an index (CLUSTER)')
-        return [`CLUSTER ${t} USING ${id(op.index)}`]
-      case 'copyTable': {
-        const into: Namespace = {
-          database: ns.database,
-          ...((op.toSchema ?? ns.schema) ? { schema: op.toSchema ?? ns.schema } : {}),
-        }
-        // Without another schema or another name there is nothing to copy into: the server would refuse it later.
-        if (op.newName === op.table && (into.schema ?? 'public') === (ns.schema ?? 'public'))
-          throw new AdapterError('VALIDATION', 'A table cannot be copied onto itself')
-        const target = quoteTable('postgres', into, op.newName)
-        // Rows only go into a table that is there: dropping it first would leave nothing to insert into.
-        if (op.dropExisting && op.structure === false)
-          throw new AdapterError('VALIDATION', 'A data-only copy cannot drop the table it copies into')
-        const out = op.dropExisting ? [`DROP TABLE IF EXISTS ${target}`] : []
-        // INCLUDING ALL keeps defaults, constraints (incl. PK), indexes and comments; foreign keys are added after.
-        if (op.structure !== false) out.push(`CREATE TABLE ${target} (LIKE ${t} INCLUDING ALL)`)
-        if (op.withData) {
-          // OVERRIDING SYSTEM VALUE keeps GENERATED ALWAYS AS IDENTITY values; generated columns are left out by the caller.
-          const cols = op.columns?.map(id).join(', ')
-          out.push(
-            cols
-              ? `INSERT INTO ${target} (${cols}) OVERRIDING SYSTEM VALUE SELECT ${cols} FROM ${t}`
-              : `INSERT INTO ${target} OVERRIDING SYSTEM VALUE SELECT * FROM ${t}`
-          )
-        }
-        // LIKE copies a serial column's DEFAULT nextval('<source>_seq'): the copy would draw ids from the
-        // source's sequence and pin it (DROP TABLE source then fails). Give the copy its own sequence, as
-        // MySQL's CREATE TABLE ... LIKE gives it its own AUTO_INCREMENT.
-        for (const c of op.structure === false ? [] : (op.serialColumns ?? [])) {
-          const seq = quoteTable('postgres', into, `${op.newName}_${c}_seq`)
-          out.push(
-            `CREATE SEQUENCE ${seq} OWNED BY ${target}.${id(c)}`,
-            `ALTER TABLE ${target} ALTER COLUMN ${id(c)} SET DEFAULT nextval(${pgLiteral(seq)}::regclass)`
-          )
-        }
-        if (op.withData) {
-          // INCLUDING IDENTITY gives the copy fresh sequences starting at their minimum: advance them past the
-          // copied ids, exactly as the SQL dump does, or the first insert into the copy collides.
-          for (const c of [...(op.identityColumns ?? []), ...(op.serialColumns ?? [])]) {
-            out.push(pgAdvanceSequence(target, c))
-          }
-        }
-        for (const fk of op.foreignKeys ?? [])
-          out.push(
-            addForeignKeySql('postgres', into, {
-              op: 'addForeignKey',
-              table: op.newName,
-              ...fk,
-              ...((fk.refSchema ?? ns.schema) ? { refSchema: fk.refSchema ?? ns.schema } : {}),
-            })
-          )
-        return out
-      }
-    }
+    // Each builder takes the operation of its own name: the lookup by `op.op` is what pairs them.
+    const build = BUILDERS[op.op] as (ns: Namespace, op: DdlOp) => string[]
+    return build(ns, op)
   },
 }

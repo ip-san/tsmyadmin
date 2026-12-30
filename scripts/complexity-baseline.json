@@ -437,14 +437,6 @@
       "worst": 16,
       "excess": 1
     },
-    "packages/adapter/src/postgres/create-statements.ts": {
-      "worst": 63,
-      "excess": 84
-    },
-    "packages/adapter/src/postgres/ddl.ts": {
-      "worst": 141,
-      "excess": 137
-    },
     "packages/adapter/src/postgres/errors.ts": {
       "worst": 16,
       "excess": 1
