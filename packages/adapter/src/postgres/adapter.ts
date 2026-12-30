@@ -89,6 +89,14 @@ const SERVER_VERSION_NUM = "SELECT current_setting('server_version_num')"
 const EXPLAIN_ESTIMATE = 'EXPLAIN (FORMAT JSON)'
 const EXPLAIN_GENERIC = 'EXPLAIN (GENERIC_PLAN, FORMAT JSON)'
 
+/** invalid_sql_statement_name, duplicate_prepared_statement: the server does not know, or already has, the name. */
+const NAME_REFUSED = new Set(['26000', '42P05'])
+const named = (name: string | undefined): { name?: string } => (name ? { name } : {})
+/** Where the driver keeps the statements it prepared on a connection, by name. */
+interface PgPrepared {
+  connection?: { parsedStatements?: Record<string, unknown> }
+}
+
 /** For a read whose values are cut for display: cut as each one is parsed, not once the whole result is in memory. */
 function cutting(options: QueryOptions | undefined): { types?: pg.CustomTypesConfig } {
   if (!options) return {}
@@ -183,6 +191,28 @@ export class PostgresAdapter extends BaseAdapter {
     }
   }
 
+  /**
+   * How often each client's session was reset, or false once the server refused a name. A reset (DISCARD ALL)
+   * deallocates what was prepared, so the names of one era are not used in the next.
+   */
+  private readonly statementEra = new WeakMap<PoolClient, number | false>()
+
+  /** The name a statement is kept prepared under on this client (see `QueryOptions.prepared`), if it is. */
+  private statementName(client: PoolClient, prepared: string | undefined): string | undefined {
+    const era = this.statementEra.get(client) ?? 0
+    return prepared === undefined || era === false ? undefined : `tsmyadmin_${prepared}_${era}`
+  }
+
+  /** After a reset of the session: nothing is prepared on the server any more. */
+  private forgetPrepared(client: PoolClient): void {
+    const era = this.statementEra.get(client) ?? 0
+    if (era !== false) this.statementEra.set(client, era + 1)
+    // The driver keeps the names it prepared for as long as the connection lives: let go of them, or a client that
+    // runs scripts for days collects one per reset. Its own bookkeeping, so only if it is still where it was.
+    const known = (client as unknown as PgPrepared).connection?.parsedStatements
+    if (known) for (const name of Object.keys(known)) delete known[name]
+  }
+
   /** Clients whose socket died (e.g. pg_terminate_backend); they must be discarded, not returned to the pool. */
   private readonly broken = new WeakSet<PoolClient>()
   private readonly guarded = new WeakSet<PoolClient>()
@@ -202,14 +232,21 @@ export class PostgresAdapter extends BaseAdapter {
       }
     }
     client.on('notice', onNotice)
+    const name = params ? this.statementName(client, options?.prepared) : undefined
     try {
       res = params
-        ? await client.query<unknown[]>({ text, values: params, rowMode: 'array', ...cutting(options) })
+        ? await client.query<unknown[]>({ text, values: params, rowMode: 'array', ...named(name), ...cutting(options) })
         : ((await client.query<unknown[]>({ text, rowMode: 'array', ...cutting(options) })) as
             | ArrayResult
             | ArrayResult[])
     } catch (err) {
       const mapped = this.toAdapterError(err)
+      if (name && NAME_REFUSED.has(mapped.nativeCode ?? '')) {
+        // Something between here and the server does not keep statements (a pooler that hands each transaction
+        // to another backend): this client goes on without names.
+        this.statementEra.set(client, false)
+        return this.run(client, text, params, options)
+      }
       if (mapped.code === 'CONNECTION_FAILED') this.broken.add(client)
       throw mapped
     } finally {
@@ -268,6 +305,7 @@ export class PostgresAdapter extends BaseAdapter {
       forget()
       try {
         await this.run(client, 'DISCARD ALL')
+        this.forgetPrepared(client)
       } catch {
         this.broken.add(client)
       }

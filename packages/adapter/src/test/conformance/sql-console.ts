@@ -178,6 +178,28 @@ export function describeSqlConsole(env: ConformanceEnv): void {
       }
     })
 
+    it('describes a table the same after scripts that prepare and deallocate statements of their own', async () => {
+      // The adapter may keep its catalog statements prepared on a connection; what a script does to the prepared
+      // statements of its session, also under the adapter's own names, must not reach the next read.
+      const before = await env.db.describeTable(ns, 'users')
+      const scripts =
+        dialect === 'mysql'
+          ? ["PREPARE tsmyadmin_describe_0 FROM 'SELECT 1'", 'SELECT 1']
+          : [
+              'DEALLOCATE ALL',
+              'PREPARE tsmyadmin_describe_0 AS SELECT 1; PREPARE tsmyadmin_describe_1 AS SELECT 1; PREPARE tsmyadmin_describe_2 AS SELECT 1',
+              'SELECT 1',
+            ]
+      for (let round = 0; round < 3; round++) {
+        for (const script of scripts) {
+          await execOk(script)
+          // Several at once: every connection of the pool is asked, the one the script ran on among them.
+          const after = await Promise.all(Array.from({ length: 6 }, () => env.db.describeTable(ns, 'users')))
+          for (const schema of after) expect(schema).toEqual(before)
+        }
+      }
+    })
+
     it.skipIf(dialect !== 'mysql')(
       'keeps placeholder values safe under a global NO_BACKSLASH_ESCAPES (MySQL)',
       async () => {

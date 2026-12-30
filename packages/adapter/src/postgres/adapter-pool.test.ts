@@ -382,6 +382,85 @@ describe('PostgresAdapter: COPY', () => {
   })
 })
 
+describe('PostgresAdapter: a statement kept prepared', () => {
+  const names = (c: Client) => c.query.mock.calls.map((call) => (call[0] as { name?: string }).name)
+  /** A client whose server refuses the first statement that comes with a name. */
+  const refuse = (code: string) => {
+    const c = newClient()
+    let refused = false
+    c.query = vi.fn(async (q: unknown) => {
+      if (refused || (q as { name?: string }).name === undefined) return { fields: [], rows: [], rowCount: 0 }
+      refused = true
+      throw Object.assign(new Error('prepared statement "x" does not exist'), { code })
+    })
+    return c
+  }
+
+  it('is sent under its name, with its parameters; a statement without a name or without parameters is not', async () => {
+    const c = newClient()
+    connectTo(c)
+    const conn = await acquire(new PostgresAdapter(config))
+    await conn.query('SELECT $1', [1], { prepared: 'describe' })
+    expect(c.query).toHaveBeenLastCalledWith(
+      expect.objectContaining({ text: 'SELECT $1', values: [1], rowMode: 'array', name: 'tsmyadmin_describe_0' })
+    )
+    await conn.query('SELECT $1', [2])
+    await conn.query('SELECT 1', undefined, { prepared: 'describe' })
+    await conn.query('SELECT $1', [3], { prepared: 'other' })
+    expect(names(c).slice(-3)).toEqual([undefined, undefined, 'tsmyadmin_other_0'])
+  })
+
+  it('takes a new name after each reset of the session, which deallocates the old one, and lets the driver forget it', async () => {
+    const c = newClient() as Client & { connection: { parsedStatements: Record<string, string> } }
+    c.connection = { parsedStatements: { tsmyadmin_describe_0: 'SELECT $1' } }
+    connectTo(c)
+    const conn = await acquire(new PostgresAdapter(config))
+    await conn.reset()
+    expect(c.connection.parsedStatements).toEqual({})
+    await conn.query('SELECT $1', [1], { prepared: 'describe' })
+    await conn.reset()
+    await conn.query('SELECT $1', [1], { prepared: 'describe' })
+    expect(names(c).filter((n) => n !== undefined)).toEqual(['tsmyadmin_describe_1', 'tsmyadmin_describe_2'])
+  })
+
+  it('keeps its name when the reset failed: the client is dropped, and nothing was deallocated', async () => {
+    const c = newClient((t) =>
+      t === 'DISCARD ALL' ? Object.assign(new Error('x'), { code: '25001' }) : { fields: [], rows: [], rowCount: 0 }
+    )
+    connectTo(c)
+    const conn = await acquire(new PostgresAdapter(config))
+    await conn.reset()
+    await conn.query('SELECT $1', [1], { prepared: 'describe' })
+    expect(names(c).at(-1)).toBe('tsmyadmin_describe_0')
+  })
+
+  it('goes on without names on a client whose server refused one, and answers the statement all the same', async () => {
+    for (const code of ['26000', '42P05']) {
+      const c = refuse(code)
+      connectTo(c)
+      const conn = await acquire(new PostgresAdapter(config))
+      const before = c.query.mock.calls.length
+      expect(await conn.query('SELECT $1', [1], { prepared: 'describe' })).toMatchObject({ rows: [] })
+      await conn.query('SELECT $1', [2], { prepared: 'describe' })
+      await conn.reset()
+      await conn.query('SELECT $1', [3], { prepared: 'describe' })
+      // Asked under its name once, then again without; no name from then on, also after a reset.
+      expect(names(c).slice(before), code).toEqual(['tsmyadmin_describe_0', undefined, undefined, undefined, undefined])
+    }
+  })
+
+  it('does not take another failure for a refused name', async () => {
+    const c = newClient((t) =>
+      t === 'SELECT $1' ? Object.assign(new Error('boom'), { code: '42601' }) : { fields: [], rows: [], rowCount: 0 }
+    )
+    connectTo(c)
+    const conn = await acquire(new PostgresAdapter(config))
+    await expect(conn.query('SELECT $1', [1], { prepared: 'describe' })).rejects.toMatchObject({ nativeCode: '42601' })
+    await expect(conn.query('SELECT $1', [1], { prepared: 'describe' })).rejects.toMatchObject({ nativeCode: '42601' })
+    expect(names(c).slice(-2)).toEqual(['tsmyadmin_describe_0', 'tsmyadmin_describe_0'])
+  })
+})
+
 describe('PostgresAdapter.run: statements', () => {
   const adapter = new PostgresAdapter(config)
 
