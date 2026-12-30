@@ -122,6 +122,23 @@ const LATEX: Record<string, string> = {
 }
 const latexEscape = (s: string) => s.replace(/[\\&%$#_{}~^]/g, (c) => LATEX[c] ?? c).replace(/\r\n|\r|\n/g, ' ')
 
+/** What opens a longtable, in the pieces it is written in: its start, its caption or title row, its column heads. */
+function latexTableHead(title: string, n: number, columns: readonly string[], o: DocOptions): string[] {
+  const begin = `\n\\begin{longtable}{|${columns.map(() => 'l|').join('')}}\n`
+  const heads = `${columns.map((c) => `\\textbf{${latexEscape(c)}}`).join(' & ')} \\\\ \\hline \\endhead\n`
+  if (o.latexCaption === false) return [begin, '\\hline\n', heads]
+  if (!o.latexLabel) {
+    return [
+      begin,
+      `\\hline \\multicolumn{${columns.length}}{|c|}{\\textbf{${latexEscape(title)}}} \\\\ \\hline\n`,
+      heads,
+    ]
+  }
+  // A caption is what a label attaches to: `\\ref{tbl:1:users}` then names this table's number.
+  const key = `tbl:${n + 1}:${title.replace(/[^A-Za-z0-9]+/g, '_')}`
+  return [begin, `\\hline \\caption{${latexEscape(title)}}\\label{${key}} \\\\ \\hline\n`, heads]
+}
+
 /** A LaTeX document with one longtable per table (compile with XeLaTeX or LuaLaTeX for non-Latin text). */
 export async function* latexBody(
   adapter: DatabaseAdapter,
@@ -135,15 +152,7 @@ export async function* latexBody(
     let opened = false
     for await (const { columns, rows } of sec.batches()) {
       if (!opened) {
-        yield `\n\\begin{longtable}{|${columns.map(() => 'l|').join('')}}\n`
-        if (o.latexCaption !== false && o.latexLabel) {
-          // A caption is what a label attaches to: `\\ref{tbl:1:users}` then names this table's number.
-          const key = `tbl:${n + 1}:${sec.title.replace(/[^A-Za-z0-9]+/g, '_')}`
-          yield `\\hline \\caption{${latexEscape(sec.title)}}\\label{${key}} \\\\ \\hline\n`
-        } else if (o.latexCaption !== false) {
-          yield `\\hline \\multicolumn{${columns.length}}{|c|}{\\textbf{${latexEscape(sec.title)}}} \\\\ \\hline\n`
-        } else yield '\\hline\n'
-        yield `${columns.map((c) => `\\textbf{${latexEscape(c)}}`).join(' & ')} \\\\ \\hline \\endhead\n`
+        yield* latexTableHead(sec.title, n, columns, o)
         opened = true
       }
       yield rows

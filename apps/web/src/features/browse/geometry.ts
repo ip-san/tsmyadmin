@@ -232,13 +232,22 @@ export function bounds(shapes: readonly Shape[]): { minX: number; minY: number; 
     maxX = Math.max(maxX, x + r)
     maxY = Math.max(maxY, y + r)
   }
-  const visit = (s: Shape) => {
-    if (s.type === 'point') add(s.at)
-    else if (s.type === 'circle') add(s.at, s.r)
-    else if (s.type === 'line') for (const p of s.points) add(p)
-    else if (s.type === 'polygon') for (const p of s.rings.flat()) add(p)
-    else for (const part of s.parts) visit(part)
-  }
-  for (const s of shapes) visit(s)
+  for (const s of shapes) eachPoint(s, add)
   return Number.isFinite(minX) ? { minX, minY, maxX, maxY } : null
+}
+
+/** Calls `add` with every point a shape reaches (a circle: its centre and radius), the parts of a collection included. */
+function eachPoint(s: Shape, add: (at: Point, r?: number) => void): void {
+  if (s.type === 'collection') {
+    for (const part of s.parts) eachPoint(part, add)
+    return
+  }
+  if (s.type === 'circle') return add(s.at, s.r)
+  for (const p of pointsOf(s)) add(p)
+}
+
+/** The points a shape is drawn through. */
+function pointsOf(s: Exclude<Shape, { type: 'collection' | 'circle' }>): Point[] {
+  if (s.type === 'point') return [s.at]
+  return s.type === 'line' ? s.points : s.rings.flat()
 }
