@@ -6,8 +6,8 @@
       "excess": 2
     },
     "apps/api/src/routes/databases.ts": {
-      "worst": 19,
-      "excess": 6
+      "worst": 17,
+      "excess": 2
     },
     "apps/api/src/routes/session.ts": {
       "worst": 26,
