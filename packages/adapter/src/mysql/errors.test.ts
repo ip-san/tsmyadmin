@@ -81,6 +81,15 @@ describe('mapMysqlError: what kind of failure it is', () => {
     expect(mapMysqlError('a string', false).message).toBe('UNKNOWN: a string')
   })
 
+  it('reads a rejection that carries nothing as an ordinary failed query', () => {
+    for (const nothing of [null, undefined]) {
+      const e = mapMysqlError(nothing, false)
+      expect(e).toBeInstanceOf(AdapterError)
+      expect(e).toMatchObject({ code: 'QUERY_FAILED', message: `UNKNOWN: ${nothing}` })
+      expect(e.nativeCode).toBeUndefined()
+    }
+  })
+
   it('hands an AdapterError back as it is', () => {
     const own = new AdapterError('NOT_FOUND', 'x')
     expect(mapMysqlError(own, true)).toBe(own)

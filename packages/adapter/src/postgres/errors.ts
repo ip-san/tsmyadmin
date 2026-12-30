@@ -34,7 +34,13 @@ export function mapPgError(err: unknown): AdapterError {
   if (err instanceof AdapterError) return err
   const tls = tlsError(err)
   if (tls) return tls
-  const e = err as { code?: unknown; message?: unknown; detail?: unknown; hint?: unknown; position?: unknown }
+  const e = (err ?? {}) as {
+    code?: unknown
+    message?: unknown
+    detail?: unknown
+    hint?: unknown
+    position?: unknown
+  }
   // pg-pool's wording when every connection stayed busy (or a new one did not open) for connectionTimeoutMillis.
   if (e.code === undefined && e.message === 'timeout exceeded when trying to connect') return poolBusyError()
   const code = typeof e.code === 'string' ? e.code : 'UNKNOWN'

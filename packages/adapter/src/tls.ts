@@ -49,7 +49,8 @@ const PG_NO_TLS = 'The server does not support SSL connections'
 
 /** A driver error that is about TLS, as an AdapterError; null for any other. */
 export function tlsError(err: unknown): AdapterError | null {
-  const e = err as { code?: unknown; message?: unknown }
+  // A rejection may carry nothing at all (`throw null`): read as an error with no fields.
+  const e = (err ?? {}) as { code?: unknown; message?: unknown }
   const code = typeof e.code === 'string' ? e.code : ''
   const message = typeof e.message === 'string' ? e.message : String(err)
   if (code === 'PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED') {
