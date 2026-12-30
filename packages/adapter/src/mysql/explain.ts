@@ -110,30 +110,33 @@ const label = (key: string) => WRAPPERS[key] ?? (key.endsWith('subqueries') ? 'S
 
 /** The steps an object of the plan holds, in the order of its keys. */
 function nodesOf(o: Json, aliases: Map<string, string>): PlanNode[] {
-  const out: PlanNode[] = []
-  for (const [key, value] of Object.entries(o)) {
-    if (FACTS.has(key)) continue
-    if (key === 'table' && isObject(value)) {
-      out.push(tableNode(value, aliases))
-    } else if (key === 'query_block' && isObject(value)) {
-      out.push(...nodesOf(value, aliases))
-    } else if (key === 'nested_loop' && Array.isArray(value)) {
-      const children = value.filter(isObject).flatMap((v) => nodesOf(v, aliases))
-      // A loop over one table joins nothing (MariaDB writes one round every single-table plan).
-      out.push(...(children.length === 1 ? children : [node(label(key), children)]))
-    } else if (Array.isArray(value)) {
-      const children = value.filter(isObject).flatMap((v) => nodesOf(v, aliases))
-      if (children.length > 0) out.push(node(label(key), children))
-    } else if (isObject(value)) {
-      const children = nodesOf(value, aliases)
-      const [only] = children
-      const op = wrapperLabel(key, value)
-      // MariaDB's read_sorted_file around its filesort: one sort, said twice.
-      if (children.length === 1 && only?.op === op) out.push(only)
-      else if (children.length > 0) out.push(node(op, children, { detail: wrapperDetail(value) }))
-    }
-  }
-  return out
+  return Object.entries(o).flatMap(([key, value]) => (FACTS.has(key) ? [] : stepsUnder(key, value, aliases)))
+}
+
+/** The steps one key of the plan holds. */
+function stepsUnder(key: string, value: unknown, aliases: Map<string, string>): PlanNode[] {
+  if (Array.isArray(value)) return listSteps(key, value, aliases)
+  if (!isObject(value)) return []
+  if (key === 'table') return [tableNode(value, aliases)]
+  return key === 'query_block' ? nodesOf(value, aliases) : wrapperSteps(key, value, aliases)
+}
+
+/** A list of steps under one name: a step over them, where there are any. */
+function listSteps(key: string, value: unknown[], aliases: Map<string, string>): PlanNode[] {
+  const children = value.filter(isObject).flatMap((v) => nodesOf(v, aliases))
+  // A loop over one table joins nothing (MariaDB writes one round every single-table plan).
+  if (key === 'nested_loop' && children.length === 1) return children
+  return key === 'nested_loop' || children.length > 0 ? [node(label(key), children)] : []
+}
+
+/** A step that wraps others (a sort, a grouping, a temporary table): none where it wraps nothing. */
+function wrapperSteps(key: string, value: Json, aliases: Map<string, string>): PlanNode[] {
+  const children = nodesOf(value, aliases)
+  const [only] = children
+  const op = wrapperLabel(key, value)
+  // MariaDB's read_sorted_file around its filesort: one sort, said twice.
+  if (children.length === 1 && only?.op === op) return [only]
+  return children.length > 0 ? [node(op, children, { detail: wrapperDetail(value) })] : []
 }
 
 /**
@@ -193,26 +196,46 @@ function access1(type: unknown): PlanAccess {
   }
 }
 
+/** What a table step does to its table: read it, or write to it. */
+const tableKind = (t: Json) => (t.update ? 'Update' : t.delete ? 'Delete' : t.insert ? 'Insert' : 'Table')
+
+/**
+ * The name of a step on a table of the schema, with how MySQL joins the table to the rows before it where not one
+ * row at a time: `hash join`, `Block Nested Loop`.
+ */
+function tableOp(t: Json): string {
+  const buffer = str(t.using_join_buffer)
+  return `${tableKind(t)}${buffer ? `, join buffer (${buffer})` : ''}`
+}
+
 function tableNode(t: Json, aliases: Map<string, string>): PlanNode {
   const named = str(t.table_name)
-  // `<subquery3>`, `<derived2>`: a table the server makes for itself, not one of the schema's.
-  const own = named !== null && !named.startsWith('<')
-  const table = own ? (aliases.get(named) ?? named) : null
   const cost = isObject(t.cost_info) ? num(t.cost_info.prefix_cost ?? t.cost_info.read_cost) : num(t.cost)
-  const kind = t.update ? 'Update' : t.delete ? 'Delete' : t.insert ? 'Insert' : 'Table'
-  // How MySQL joins the table to the rows before it, where not one row at a time: `hash join`, `Block Nested Loop`.
-  const buffer = str(t.using_join_buffer)
-  return node(own ? `${kind}${buffer ? `, join buffer (${buffer})` : ''}` : (named ?? kind), nodesOf(t, aliases), {
-    table,
-    alias: own && named !== table ? named : null,
-    index: own ? str(t.key) : null,
-    indexColumns: own ? strings(t.used_key_parts) : [],
-    access: own ? access1(t.access_type) : null,
+  const facts = {
     covering: t.using_index === true,
     estRows: num(t.rows_examined_per_scan ?? t.rows),
     cost,
     detail: str(t.index_condition) ?? str(t.attached_condition),
     ...measuredTable(t),
+  }
+  // `<subquery3>`, `<derived2>`: a table the server makes for itself, not one of the schema's.
+  if (named === null || named.startsWith('<'))
+    return node(named ?? tableKind(t), nodesOf(t, aliases), {
+      table: null,
+      alias: null,
+      index: null,
+      indexColumns: [],
+      access: null,
+      ...facts,
+    })
+  const table = aliases.get(named) ?? named
+  return node(tableOp(t), nodesOf(t, aliases), {
+    table,
+    alias: named !== table ? named : null,
+    index: str(t.key),
+    indexColumns: strings(t.used_key_parts),
+    access: access1(t.access_type),
+    ...facts,
   })
 }
 
