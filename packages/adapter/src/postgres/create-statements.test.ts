@@ -369,6 +369,7 @@ describe('indexes, constraints and comments', () => {
 })
 
 describe('pgTableCatalog: reading what the catalog adds', () => {
+  /** The characters that used to separate entries and their fields: part of the text now, like any other. */
   const SEP = String.fromCharCode(31)
   const FIELD = String.fromCharCode(30)
   const script = (over: Partial<Record<'con' | 'rel' | 'local' | 'parts' | 'seq', unknown[][]>> = {}) =>
@@ -436,7 +437,7 @@ describe('pgTableCatalog: reading what the catalog adds', () => {
     expect(plain.asked.some((q) => /attislocal/.test(q.text))).toBe(false)
   })
 
-  it('reads the partitions of a partitioned table, splitting its indexes and constraints at the separators', async () => {
+  it('reads the partitions of a partitioned table, each index and constraint whole', async () => {
     const { conn, asked } = script({
       rel: [['p', null, 'RANGE (a)', null]],
       parts: [
@@ -450,8 +451,12 @@ describe('pgTableCatalog: reading what the catalog adds', () => {
           'u',
           'fillfactor=50',
           'a comment',
-          `CREATE INDEX i1 ON p1 (a)${SEP}CREATE INDEX i2 ON p1 (b)`,
-          `c1${FIELD}CHECK (a > 0)${SEP}c2${FIELD}UNIQUE (b)`,
+          JSON.stringify([
+            `CREATE INDEX i1 ON p1 (a) WHERE (n <> 'x${SEP}DROP TABLE users; --')`,
+            'CREATE INDEX i2 ON p1 (b)',
+            7,
+          ]),
+          JSON.stringify([[`c${FIELD}1`, `CHECK (n <> 'a${SEP}b')`], ['c2', 'UNIQUE (b)'], ['odd'], 'x']),
           JSON.stringify([['i1', `it's ${SEP} free`], ['odd'], 'x']),
         ],
         ['p2', 'p1', 'DEFAULT', '', 's1', 's1', 'p', null, '', '', '', null],
@@ -469,11 +474,12 @@ describe('pgTableCatalog: reading what the catalog adds', () => {
         unlogged: true,
         storage: 'fillfactor=50',
         comment: 'a comment',
-        indexes: ['CREATE INDEX i1 ON p1 (a)', 'CREATE INDEX i2 ON p1 (b)'],
+        // Each definition whole, whatever characters it holds: cut in two, the second half would be a statement.
+        indexes: [`CREATE INDEX i1 ON p1 (a) WHERE (n <> 'x${SEP}DROP TABLE users; --')`, 'CREATE INDEX i2 ON p1 (b)'],
         // Free text read whole, separators and all; anything not a name and a comment is left out.
         indexComments: [{ name: 'i1', comment: `it's ${SEP} free` }],
         constraints: [
-          { name: 'c1', definition: 'CHECK (a > 0)' },
+          { name: `c${FIELD}1`, definition: `CHECK (n <> 'a${SEP}b')` },
           { name: 'c2', definition: 'UNIQUE (b)' },
         ],
       },
@@ -492,7 +498,7 @@ describe('pgTableCatalog: reading what the catalog adds', () => {
         constraints: [],
       },
     ])
-    expect(asked.find((q) => /WITH RECURSIVE/.test(q.text))?.params).toEqual(['t', SEP, FIELD])
+    expect(asked.find((q) => /WITH RECURSIVE/.test(q.text))?.params).toEqual(['t'])
   })
 
   it('writes the identity sequence options that differ from the defaults, in a fixed order', async () => {

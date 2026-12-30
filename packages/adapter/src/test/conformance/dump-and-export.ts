@@ -194,6 +194,45 @@ export function describeDumpAndExport(env: ConformanceEnv): void {
       }
     )
 
+    it.skipIf(dialect !== 'postgres')(
+      'writes a definition or a name that holds a control character whole, not as two statements (PostgreSQL)',
+      async () => {
+        // The catalog's lists used to be joined with U+001F / U+001E and split again here. A name or a string in a
+        // definition may hold those characters: cut there, the second half of an index's definition was written
+        // out as a statement of its own — in a dump someone else restores.
+        const US = String.fromCharCode(31)
+        const RS = String.fromCharCode(30)
+        const part = `${scratch}_sep`
+        const plain = `${scratch}_sep_cols`
+        await execOk(
+          `CREATE TABLE ${part} (id INT, note TEXT) PARTITION BY RANGE (id);
+           CREATE TABLE ${part}_1 PARTITION OF ${part} FOR VALUES FROM (0) TO (10);
+           CREATE INDEX ${part}_1_i ON ${part}_1 (id) WHERE note <> 'x${US}DROP TABLE users; --';
+           ALTER TABLE ${part}_1 ADD CONSTRAINT "c${RS}k" CHECK (note <> 'a${US}b');
+           CREATE TABLE ${plain} ("a${US}b" INT, c INT, UNIQUE ("a${US}b", c))`
+        )
+        try {
+          const ddl = await env.db.showCreateTable(ns, part)
+          expect(ddl.filter((s) => s.includes('DROP TABLE users'))).toEqual([
+            `CREATE INDEX ${part}_1_i ON public.${part}_1 USING btree (id) WHERE (note <> 'x${US}DROP TABLE users; --'::text)`,
+          ])
+          expect(ddl).toContainEqual(
+            `ALTER TABLE "public"."${part}_1" ADD CONSTRAINT "c${RS}k" CHECK ((note <> 'a${US}b'::text))`
+          )
+          // Every statement starts as one: none is the tail of another.
+          for (const statement of ddl) expect(statement).toMatch(/^(CREATE|ALTER|COMMENT) /)
+          const described = await env.db.describeTable(ns, plain)
+          expect(described.indexes.map((i) => i.columns)).toEqual([[`a${US}b`, 'c']])
+          // And the dump is one the server takes back.
+          await execOk(`DROP TABLE ${part}`)
+          await execOk(ddl.join(';\n'))
+          expect(await env.db.showCreateTable(ns, part)).toEqual(ddl)
+        } finally {
+          await exec(`DROP TABLE IF EXISTS ${part}; DROP TABLE IF EXISTS ${plain}`)
+        }
+      }
+    )
+
     it.skipIf(dialect !== 'mysql')('dumps a MariaDB package as its specification and body', async () => {
       if (!(await isMariaDb())) return
       const p = `${scratch}_pkg`

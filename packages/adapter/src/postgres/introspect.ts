@@ -19,9 +19,15 @@ import { SEQUENCE_BEHIND_COLUMN } from '../sql/pg-sequence.ts'
 import { quoteTable } from '../sql/quote.ts'
 import { AdapterError } from '../types.ts'
 
-/** ASCII unit separator used with string_agg so names containing commas survive. */
-const SEP = String.fromCharCode(31)
-const list = (v: unknown): string[] => (v === null || v === undefined || v === '' ? [] : String(v).split(SEP))
+/**
+ * Names the catalog gave as a JSON array (`json_agg(…)::text`). JSON, not a separator character: a name may hold any
+ * character but NUL, so whatever separates them can also be part of one.
+ */
+const list = (v: unknown): string[] => {
+  if (typeof v !== 'string' || v === '') return []
+  const parsed: unknown = JSON.parse(v)
+  return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : []
+}
 const bool = (v: unknown): boolean => v === true || v === 't'
 
 const FK_ACTIONS: Record<string, string> = {
@@ -59,7 +65,7 @@ export async function pgListTables(conn: Conn, ns: Namespace): Promise<TableInfo
               CASE WHEN c.reltuples < 0 THEN s.n_live_tup::float8 ELSE c.reltuples::float8 END,
               obj_description(c.oid, 'pg_class'),
               CASE WHEN c.relkind IN ('r', 'p', 'm') THEN pg_total_relation_size(c.oid) END,
-              (SELECT string_agg(p.relname, $2 ORDER BY i.inhseqno) FROM pg_inherits i JOIN pg_class p ON p.oid = i.inhparent
+              (SELECT json_agg(p.relname ORDER BY i.inhseqno)::text FROM pg_inherits i JOIN pg_class p ON p.oid = i.inhparent
                  WHERE i.inhrelid = c.oid AND p.relnamespace = c.relnamespace),
               own.relname, own.attname
        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -74,7 +80,7 @@ export async function pgListTables(conn: Conn, ns: Namespace): Promise<TableInfo
          AND (c.relkind IN ('r', 'p', 'v', 'm', 'f')
               OR (c.relkind = 'S' AND NOT EXISTS (${SERIAL_SEQUENCE_DEPENDENCY})))
        ORDER BY c.relname`,
-      [ns.schema ?? 'public', SEP]
+      [ns.schema ?? 'public']
     )
   )
   return r.rows.map((row) => {
@@ -125,9 +131,9 @@ export async function pgListForeignKeys(conn: Conn, ns: Namespace): Promise<Rela
   const fk = firstResult(
     await conn.query(
       `SELECT con.conname, nr.nspname, cr.relname, con.confupdtype, con.confdeltype,
-              (SELECT string_agg(a.attname, $2 ORDER BY x.ord) FROM unnest(con.conkey) WITH ORDINALITY AS x(attnum, ord)
+              (SELECT json_agg(a.attname ORDER BY x.ord)::text FROM unnest(con.conkey) WITH ORDINALITY AS x(attnum, ord)
                  JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = x.attnum),
-              (SELECT string_agg(a.attname, $2 ORDER BY x.ord) FROM unnest(con.confkey) WITH ORDINALITY AS x(attnum, ord)
+              (SELECT json_agg(a.attname ORDER BY x.ord)::text FROM unnest(con.confkey) WITH ORDINALITY AS x(attnum, ord)
                  JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = x.attnum),
               c.relname
        FROM pg_constraint con
@@ -138,7 +144,7 @@ export async function pgListForeignKeys(conn: Conn, ns: Namespace): Promise<Rela
        WHERE n.nspname = $1 AND con.contype = 'f' AND NOT c.relispartition
          AND NOT EXISTS (SELECT 1 FROM pg_constraint p WHERE p.oid = con.conparentid AND p.conrelid = con.conrelid)
        ORDER BY c.relname, con.conname`,
-      [ns.schema ?? 'public', SEP]
+      [ns.schema ?? 'public']
     )
   )
   return fk.rows.map((row) => foreignKeyRow(ns, row))
@@ -173,7 +179,7 @@ const tableNotFound = (ns: Namespace, table: string) =>
 type Rows = (string | number | boolean | null)[][]
 
 async function describeParts(conn: Conn, ns: Namespace, table: string): Promise<[Rows, Rows, Rows, Rows, Rows]> {
-  const params = [ns.schema ?? 'public', table, SEP, quoteTable('postgres', ns, table)]
+  const params = [ns.schema ?? 'public', table, quoteTable('postgres', ns, table)]
   // Kept prepared: planning this statement took longer than running it, on every page of rows.
   const res = await conn.query(PG_DESCRIBE_TABLE, params, { prepared: 'describe' }).catch((err: unknown) => {
     // undefined_table / invalid_schema_name: the regclass of a table that is not there.
