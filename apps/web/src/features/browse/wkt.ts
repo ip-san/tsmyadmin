@@ -15,83 +15,124 @@ const NAMES = [
 /** Coordinates as WKT writes them: the shortest form that reads back as the same double. */
 const num = (v: number) => (Object.is(v, -0) ? '0' : String(v))
 
-/**
- * (E)WKB as WKT, keeping the MULTI* types, Z / M coordinates and a non-zero SRID (written EWKT-style, `SRID=n;`).
- * Throws on a value that does not read (cut off, or not WKB at all).
- */
-export function wkbToWkt(bytes: Uint8Array, srid = 0): string {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  let at = 0
-  let outerSrid = srid
-  const need = (n: number) => {
-    if (at + n > bytes.byteLength) throw new Error('short')
+/** What a geometry says about itself before its coordinates. */
+interface Header {
+  little: boolean
+  /** 1 POINT … 7 GEOMETRYCOLLECTION. */
+  base: number
+  name: string
+  z: boolean
+  m: boolean
+  /** Numbers to a point: 2, and one more for each of Z and M. */
+  dims: number
+}
+
+/** A place in (E)WKB, and the geometries read from it. */
+class WkbReader {
+  private at = 0
+  private readonly view: DataView
+  /** The SRID the outermost geometry carries, or the one given. */
+  srid: number
+
+  constructor(
+    private readonly bytes: Uint8Array,
+    srid: number
+  ) {
+    this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    this.srid = srid
   }
-  const geometry = (depth: number, tagged: boolean): string => {
-    if (depth > 32) throw new Error('too deep')
-    need(5)
-    const little = view.getUint8(at) === 1
-    at += 1
-    const u32 = () => {
-      need(4)
-      const v = view.getUint32(at, little)
-      at += 4
-      return v
-    }
-    const f64 = () => {
-      need(8)
-      const v = view.getFloat64(at, little)
-      at += 8
-      return v
-    }
-    const raw = u32()
+
+  private need(n: number): void {
+    if (this.at + n > this.bytes.byteLength) throw new Error('short')
+  }
+
+  private u32(little: boolean): number {
+    this.need(4)
+    const v = this.view.getUint32(this.at, little)
+    this.at += 4
+    return v
+  }
+
+  private f64(little: boolean): number {
+    this.need(8)
+    const v = this.view.getFloat64(this.at, little)
+    this.at += 8
+    return v
+  }
+
+  /** A count of things that take `each` bytes at least: refused when the value cannot hold that many. */
+  private count(each: number, little: boolean): number {
+    const n = this.u32(little)
+    this.need(n * each)
+    return n
+  }
+
+  private header(depth: number): Header {
+    this.need(5)
+    const little = this.view.getUint8(this.at) === 1
+    this.at += 1
+    const raw = this.u32(little)
     if (raw & 0x20000000) {
-      const s = u32()
-      if (depth === 0) outerSrid = s
+      const s = this.u32(little)
+      if (depth === 0) this.srid = s
     }
     const iso = raw & 0x0fffffff
     const base = iso % 1000
     const z = Boolean(raw & 0x80000000) || [1, 3].includes(Math.floor(iso / 1000))
     const m = Boolean(raw & 0x40000000) || [2, 3].includes(Math.floor(iso / 1000))
-    const dims = 2 + (z ? 1 : 0) + (m ? 1 : 0)
     const name = NAMES[base]
     if (!name) throw new Error(`unsupported type ${base}`)
-    const count = (each: number) => {
-      const n = u32()
-      need(n * each)
-      return n
-    }
-    const coords = () => Array.from({ length: dims }, f64)
-    const point = () => coords().map(num).join(' ')
-    const list = () => `(${Array.from({ length: count(dims * 8) }, point).join(', ')})`
-    let body: string
-    switch (base) {
-      case 1: {
-        const p = coords()
-        body = p.every(Number.isNaN) ? 'EMPTY' : `(${p.map(num).join(' ')})`
-        break
-      }
-      case 2:
-        body = list()
-        if (body === '()') body = 'EMPTY'
-        break
-      case 3: {
-        const n = count(4)
-        body = n === 0 ? 'EMPTY' : `(${Array.from({ length: n }, list).join(', ')})`
-        break
-      }
-      default: {
-        const n = count(5)
-        // MULTIPOINT ((1 2), (3 4)) and the like: each part without its own type name, except in a collection.
-        const parts = Array.from({ length: n }, () => geometry(depth + 1, base === 7))
-        body = n === 0 ? 'EMPTY' : `(${parts.join(', ')})`
-      }
-    }
-    const suffix = z && m ? ' ZM' : z ? ' Z' : m ? ' M' : ''
-    const text = body === 'EMPTY' ? ` ${body}` : body
-    return tagged ? `${name}${suffix}${text}` : body
+    return { little, base, name, z, m, dims: 2 + (z ? 1 : 0) + (m ? 1 : 0) }
   }
-  const wkt = geometry(0, true)
-  return outerSrid ? `SRID=${outerSrid};${wkt}` : wkt
+
+  private coords(h: Header): number[] {
+    return Array.from({ length: h.dims }, () => this.f64(h.little))
+  }
+
+  /** A line or a ring: `(x y, x y)`. */
+  private list(h: Header): string {
+    const points = Array.from({ length: this.count(h.dims * 8, h.little) }, () => this.coords(h).map(num).join(' '))
+    return `(${points.join(', ')})`
+  }
+
+  /** What follows the type name: the coordinates in parentheses, or `EMPTY`. */
+  private body(h: Header, depth: number): string {
+    if (h.base === 1) {
+      const p = this.coords(h)
+      return p.every(Number.isNaN) ? 'EMPTY' : `(${p.map(num).join(' ')})`
+    }
+    if (h.base === 2) {
+      const line = this.list(h)
+      return line === '()' ? 'EMPTY' : line
+    }
+    if (h.base === 3) {
+      const n = this.count(4, h.little)
+      return n === 0 ? 'EMPTY' : `(${Array.from({ length: n }, () => this.list(h)).join(', ')})`
+    }
+    const n = this.count(5, h.little)
+    // MULTIPOINT ((1 2), (3 4)) and the like: each part without its own type name, except in a collection.
+    const parts = Array.from({ length: n }, () => this.geometry(depth + 1, h.base === 7))
+    return n === 0 ? 'EMPTY' : `(${parts.join(', ')})`
+  }
+
+  geometry(depth: number, tagged: boolean): string {
+    if (depth > 32) throw new Error('too deep')
+    const h = this.header(depth)
+    const body = this.body(h, depth)
+    if (!tagged) return body
+    const suffix = h.z && h.m ? ' ZM' : h.z ? ' Z' : h.m ? ' M' : ''
+    return `${h.name}${suffix}${body === 'EMPTY' ? ` ${body}` : body}`
+  }
+}
+
+/**
+ * (E)WKB as WKT, keeping the MULTI* types, Z / M coordinates and a non-zero SRID (written EWKT-style, `SRID=n;`).
+ * Throws on a value that does not read (cut off, or not WKB at all).
+ */
+export function wkbToWkt(bytes: Uint8Array, srid = 0): string {
+  const reader = new WkbReader(bytes, srid)
+  const wkt = reader.geometry(0, true)
+  return reader.srid ? `SRID=${reader.srid};${wkt}` : wkt
 }
 
 function base64Bytes(b64: string): Uint8Array {

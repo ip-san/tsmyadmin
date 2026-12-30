@@ -90,6 +90,10 @@ const STATEMENT = new Set(['insert', 'update', 'delete', 'replace', 'with'])
 /** Clauses whose comma-separated items go one to a line. */
 const LISTED = new Set(['select', 'set', 'group', 'order', 'values'])
 
+/** Whether a word opens a join: `LEFT` (not the function `left(`), or a `JOIN` that no such word came before. */
+const startsJoin = (word: string, prevWord: string, call: boolean) =>
+  (JOIN_LEAD.has(word) && !call) || (word === 'join' && !JOIN_LEAD.has(prevWord) && prevWord !== 'outer')
+
 /**
  * The clause that `word` (in lower case, outside parentheses) starts on a line of its own; null when it starts none.
  * `clause` is the one the word is in.
@@ -99,75 +103,97 @@ function clauseStarting(
   around: { prev: SqlToken | undefined; next: SqlToken | undefined; clause: string }
 ): string | null {
   const { prev, next, clause } = around
-  const prevWord = prev?.kind === 'word' ? prev.text.toLowerCase() : ''
+  const prevWord = lower(prev)
   const call = next?.text === '('
   if (word === 'select') return word
   if (STATEMENT.has(word) && (prev === undefined || prev.text === ';')) return word
   if ((word === 'group' || word === 'order') && next?.text.toLowerCase() === 'by') return word
-  if (JOIN_LEAD.has(word) && !call) return 'join'
-  if (word === 'join' && !JOIN_LEAD.has(prevWord) && prevWord !== 'outer') return 'join'
+  if (startsJoin(word, prevWord, call)) return 'join'
   if (!CLAUSE.has(word) || (word === 'from' && clause === 'delete')) return null
   // `VALUES (…)` is the row list of an INSERT, but `values(col)` elsewhere is a function.
   return !call || (word === 'values' && (clause === 'insert' || clause === 'replace')) ? word : null
 }
 
-export function formatSql(sql: string): string {
-  const tokens = tokenizeSql(sql)
-  // Finished lines, and the one being written: trimming the whole text at every line would take its length squared.
-  const lines: string[] = []
-  let line = ''
-  let atLineStart = true
-  let depth = 0
-  let clause = ''
-  let between = false
-  const breakLine = (indent: number) => {
+const lower = (t: SqlToken | undefined) => (t?.kind === 'word' ? t.text.toLowerCase() : '')
+/** Clauses in which AND / OR start a line. */
+const CONDITIONS = new Set(['where', 'join', 'having'])
+
+/** The text being written, and where in the statement the writer is. */
+class Formatter {
+  /** Finished lines, and the one being written: trimming the whole text at every line would take its length squared. */
+  private readonly lines: string[] = []
+  private line = ''
+  private atLineStart = true
+  private depth = 0
+  private clause = ''
+  private between = false
+
+  private breakLine(indent: number): void {
     // Already at the start of a line (a line comment ended it, indented for the next item): a clause that follows
     // takes its own indent rather than the one left there.
-    if (atLineStart) {
-      line = '  '.repeat(indent)
-      return
+    if (!this.atLineStart) this.lines.push(this.line.trimEnd())
+    this.line = '  '.repeat(indent)
+    this.atLineStart = true
+  }
+
+  private emit(t: SqlToken): void {
+    this.line += this.atLineStart || !t.gap ? t.text : ` ${t.text}`
+    this.atLineStart = false
+  }
+
+  private get listed(): boolean {
+    return this.depth === 0 && LISTED.has(this.clause)
+  }
+
+  private comment(t: SqlToken): void {
+    this.emit(t)
+    if (t.text.startsWith('--') || t.text.startsWith('#')) this.breakLine(this.listed ? 1 : 0)
+  }
+
+  private punct(t: SqlToken): void {
+    if (t.text === '(') this.depth++
+    if (t.text === ')') this.depth = Math.max(0, this.depth - 1)
+    this.emit(t)
+    if (t.text === ';' && this.depth === 0) {
+      this.breakLine(0)
+      this.lines.push('')
+      this.clause = ''
+    } else if (t.text === ',' && this.listed) this.breakLine(1)
+  }
+
+  /** A word outside parentheses: the line break it calls for, if any. */
+  private topLevelWord(word: string, prev: SqlToken | undefined, next: SqlToken | undefined): void {
+    const started = clauseStarting(word, { prev, next, clause: this.clause })
+    if (started !== null) {
+      this.breakLine(0)
+      this.clause = started
+    } else if (word === 'between') this.between = true
+    else if ((word === 'and' || word === 'or') && CONDITIONS.has(this.clause)) {
+      // The AND of `BETWEEN a AND b` belongs to it.
+      if (word === 'and' && this.between) this.between = false
+      else this.breakLine(1)
     }
-    lines.push(line.trimEnd())
-    line = '  '.repeat(indent)
-    atLineStart = true
   }
-  const emit = (text: string, gap: boolean) => {
-    line += atLineStart || !gap ? text : ` ${text}`
-    atLineStart = false
+
+  take(t: SqlToken, prev: SqlToken | undefined, next: SqlToken | undefined): void {
+    if (t.blank && !this.atLineStart) this.breakLine(0)
+    if (t.kind === 'comment') return this.comment(t)
+    if (t.kind === 'punct') return this.punct(t)
+    const word = lower(t)
+    if (this.depth === 0 && word !== '') this.topLevelWord(word, prev, next)
+    this.emit(t)
   }
+
+  text(): string {
+    return [...this.lines, this.line].join('\n').trim()
+  }
+}
+
+export function formatSql(sql: string): string {
+  const tokens = tokenizeSql(sql)
+  const formatter = new Formatter()
   tokens.forEach((t, i) => {
-    const prev = tokens[i - 1]
-    const next = tokens[i + 1]
-    const word = t.kind === 'word' ? t.text.toLowerCase() : ''
-    if (t.blank && !atLineStart) breakLine(0)
-    if (t.kind === 'comment') {
-      emit(t.text, t.gap)
-      if (t.text.startsWith('--') || t.text.startsWith('#')) breakLine(depth === 0 && LISTED.has(clause) ? 1 : 0)
-      return
-    }
-    if (t.kind === 'punct') {
-      if (t.text === '(') depth++
-      if (t.text === ')') depth = Math.max(0, depth - 1)
-      emit(t.text, t.gap)
-      if (t.text === ';' && depth === 0) {
-        breakLine(0)
-        lines.push('')
-        clause = ''
-      } else if (t.text === ',' && depth === 0 && LISTED.has(clause)) breakLine(1)
-      return
-    }
-    if (depth === 0 && word !== '') {
-      const started = clauseStarting(word, { prev, next, clause })
-      if (started !== null) {
-        breakLine(0)
-        clause = started
-      } else if (word === 'between') between = true
-      else if ((word === 'and' || word === 'or') && (clause === 'where' || clause === 'join' || clause === 'having')) {
-        if (word === 'and' && between) between = false
-        else breakLine(1)
-      }
-    }
-    emit(t.text, t.gap)
+    formatter.take(t, tokens[i - 1], tokens[i + 1])
   })
-  return [...lines, line].join('\n').trim()
+  return formatter.text()
 }
