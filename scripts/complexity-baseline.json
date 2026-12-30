@@ -178,8 +178,8 @@
       "excess": 6
     },
     "apps/web/src/features/database/query-tour.ts": {
-      "worst": 40,
-      "excess": 37
+      "worst": 16,
+      "excess": 1
     },
     "apps/web/src/features/database/QueryBuilder.tsx": {
       "worst": 23,
@@ -260,10 +260,6 @@
     "apps/web/src/features/sql/plan-index.ts": {
       "worst": 17,
       "excess": 3
-    },
-    "apps/web/src/features/sql/plan-tour.ts": {
-      "worst": 43,
-      "excess": 45
     },
     "apps/web/src/features/sql/PlanStory.tsx": {
       "worst": 32,
