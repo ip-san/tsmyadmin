@@ -1,4 +1,5 @@
 import { stripTrailingSemicolons } from '@tsmyadmin/shared'
+import { literalEnd } from '@/lib/sql-text.ts'
 
 /**
  * EXPLAIN only makes sense for exactly one statement. A `;` before the end means several — a conservative
@@ -39,18 +40,6 @@ function blankedEnd(sql: string, i: number): number | null {
     return end === -1 ? sql.length : end + 1
   }
   return c === "'" || c === '"' || c === '`' ? literalEnd(sql, i, c) : null
-}
-
-/** The closing quote of the literal that opens at `i` (a doubled quote and a backslash do not close it). */
-function literalEnd(sql: string, i: number, quote: string): number {
-  let j = i + 1
-  while (j < sql.length) {
-    if (sql[j] === '\\') j += 2
-    else if (sql[j] === quote && sql[j + 1] === quote) j += 2
-    else if (sql[j] === quote) break
-    else j++
-  }
-  return Math.min(j, sql.length)
 }
 
 /**

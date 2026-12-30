@@ -85,6 +85,131 @@ interface Written {
   offset: number
 }
 
+/** When the archive was written, as its records hold it. */
+interface Stamp {
+  time: number
+  date: number
+}
+/** What is known of an entry's bytes once they are all read. */
+interface Sizes {
+  crc: number
+  compressed: number
+  size: number
+}
+const NO_SIZES: Sizes = { crc: 0, compressed: 0, size: 0 }
+
+/** The record before an entry's data. `sizes`: zero where they come after the data (a stream's). */
+function localHeader(name: Uint8Array, flags: number, method: number, stamp: Stamp, sizes: Sizes): Uint8Array {
+  const head = view(30 + name.length)
+  head.dv.setUint32(0, 0x0403_4b50, true)
+  head.dv.setUint16(4, 20, true)
+  head.dv.setUint16(6, flags, true)
+  head.dv.setUint16(8, method, true)
+  head.dv.setUint16(10, stamp.time, true)
+  head.dv.setUint16(12, stamp.date, true)
+  head.dv.setUint32(14, sizes.crc, true)
+  head.dv.setUint32(18, sizes.compressed, true)
+  head.dv.setUint32(22, sizes.size, true)
+  head.dv.setUint16(26, name.length, true)
+  head.bytes.set(name, 30)
+  return head.bytes
+}
+
+/** The record after a stream's data: the sizes its header could not say. */
+function dataDescriptor(sizes: Sizes): Uint8Array {
+  const tail = view(16)
+  tail.dv.setUint32(0, 0x0807_4b50, true)
+  tail.dv.setUint32(4, sizes.crc, true)
+  tail.dv.setUint32(8, sizes.compressed, true)
+  tail.dv.setUint32(12, sizes.size, true)
+  return tail.bytes
+}
+
+/** An entry's record in the directory at the end of the archive. */
+function directoryRecord(w: Written, stamp: Stamp): Uint8Array {
+  const record = view(46 + w.name.length)
+  record.dv.setUint32(0, 0x0201_4b50, true)
+  record.dv.setUint16(4, 20, true)
+  record.dv.setUint16(6, 20, true)
+  record.dv.setUint16(8, w.flags, true)
+  record.dv.setUint16(10, w.method, true)
+  record.dv.setUint16(12, stamp.time, true)
+  record.dv.setUint16(14, stamp.date, true)
+  record.dv.setUint32(16, w.crc, true)
+  record.dv.setUint32(20, w.compressed, true)
+  record.dv.setUint32(24, w.size, true)
+  record.dv.setUint16(28, w.name.length, true)
+  record.dv.setUint32(42, w.offset, true)
+  record.bytes.set(w.name, 46)
+  return record.bytes
+}
+
+/** The last record: how many entries, and where their directory is. */
+function endRecord(entries: number, directoryStart: number, directoryEnd: number): Uint8Array {
+  const end = view(22)
+  end.dv.setUint32(0, 0x0605_4b50, true)
+  end.dv.setUint16(8, entries, true)
+  end.dv.setUint16(10, entries, true)
+  end.dv.setUint32(12, directoryEnd - directoryStart, true)
+  end.dv.setUint32(16, directoryStart, true)
+  return end.bytes
+}
+
+/** Bytes known up front as they go into the archive: as they are, or deflated in one piece. */
+async function packed(bytes: Uint8Array, stored: boolean): Promise<Uint8Array> {
+  if (stored) return bytes
+  const parts: Uint8Array[] = []
+  for await (const part of compressStream('deflate-raw', [bytes])) parts.push(part)
+  return Buffer.concat(parts)
+}
+
+/** A stream deflated, its sizes and checksum counted into `sizes` as it goes. */
+async function* deflated(data: AsyncIterable<string | Uint8Array>, sizes: Sizes): AsyncIterable<Uint8Array> {
+  const counted = (async function* () {
+    for await (const chunk of data) {
+      const b = toBytes(chunk)
+      sizes.crc = crc32(b, sizes.crc)
+      sizes.size += b.length
+      yield b
+    }
+  })()
+  for await (const part of compressStream('deflate-raw', counted)) {
+    sizes.compressed += part.length
+    yield part
+  }
+}
+
+/**
+ * One entry as it goes into the archive: its header, its data, and for a stream the sizes after. Gives what the
+ * directory says of it, and how many bytes it took.
+ */
+async function* entryParts(
+  entry: ZipEntry,
+  stamp: Stamp
+): AsyncGenerator<Uint8Array, { record: Omit<Written, 'offset'>; length: number }> {
+  const name = encoder.encode(entry.name)
+  const known = typeof entry.data === 'string' || entry.data instanceof Uint8Array
+  // Bit 11: names are UTF-8. Bit 3: the sizes come after the data (a stream's are not known before).
+  const flags = 0x0800 | (known ? 0 : 0x0008)
+  const method = entry.store === true ? 0 : 8
+  const sizes: Sizes = { ...NO_SIZES }
+  if (known) {
+    const bytes = toBytes(entry.data as string | Uint8Array)
+    const data = await packed(bytes, entry.store === true)
+    Object.assign(sizes, { crc: crc32(bytes), size: bytes.length, compressed: data.length })
+    const head = localHeader(name, flags, method, stamp, sizes)
+    yield head
+    yield data
+    return { record: { name, method, flags, ...sizes }, length: head.length + data.length }
+  }
+  const head = localHeader(name, flags, method, stamp, NO_SIZES)
+  yield head
+  yield* deflated(entry.data as AsyncIterable<string | Uint8Array>, sizes)
+  const tail = dataDescriptor(sizes)
+  yield tail
+  return { record: { name, method, flags, ...sizes }, length: head.length + sizes.compressed + tail.length }
+}
+
 /** The entries as one ZIP file, chunk by chunk. */
 export async function* zipStream(
   entries: Iterable<ZipEntry> | AsyncIterable<ZipEntry>,
@@ -92,103 +217,23 @@ export async function* zipStream(
 ): AsyncIterable<Uint8Array> {
   const written: Written[] = []
   let offset = 0
-  const time = dosTime(now)
-  const date = dosDate(now)
+  const stamp: Stamp = { time: dosTime(now), date: dosDate(now) }
   for await (const entry of entries) {
-    const name = encoder.encode(entry.name)
-    const known = typeof entry.data === 'string' || entry.data instanceof Uint8Array
-    const stored = entry.store === true
-    // Bit 11: names are UTF-8. Bit 3: the sizes come after the data (a stream's are not known before).
-    const flags = 0x0800 | (known ? 0 : 0x0008)
-    const method = stored ? 0 : 8
+    const { record, length } = yield* entryParts(entry, stamp)
     const start = offset
-    let crc = 0
-    let size = 0
-    let compressed = 0
-    const bytes = known ? toBytes(entry.data as string | Uint8Array) : null
-    let deflated: Uint8Array | null = null
-    if (bytes) {
-      crc = crc32(bytes)
-      size = bytes.length
-      if (stored) deflated = bytes
-      else {
-        const parts: Uint8Array[] = []
-        for await (const part of compressStream('deflate-raw', [bytes])) parts.push(part)
-        deflated = Buffer.concat(parts)
-      }
-      compressed = deflated.length
-    }
-    const head = view(30 + name.length)
-    head.dv.setUint32(0, 0x0403_4b50, true)
-    head.dv.setUint16(4, 20, true)
-    head.dv.setUint16(6, flags, true)
-    head.dv.setUint16(8, method, true)
-    head.dv.setUint16(10, time, true)
-    head.dv.setUint16(12, date, true)
-    head.dv.setUint32(14, known ? crc : 0, true)
-    head.dv.setUint32(18, known ? compressed : 0, true)
-    head.dv.setUint32(22, known ? size : 0, true)
-    head.dv.setUint16(26, name.length, true)
-    head.bytes.set(name, 30)
-    yield head.bytes
-    offset += head.bytes.length
-    if (deflated) {
-      yield deflated
-      offset += deflated.length
-    } else {
-      // Counted on the way in, checksummed as it goes.
-      const counted = (async function* () {
-        for await (const chunk of entry.data as AsyncIterable<string | Uint8Array>) {
-          const b = toBytes(chunk)
-          crc = crc32(b, crc)
-          size += b.length
-          yield b
-        }
-      })()
-      for await (const part of compressStream('deflate-raw', counted)) {
-        compressed += part.length
-        offset += part.length
-        yield part
-      }
-      const tail = view(16)
-      tail.dv.setUint32(0, 0x0807_4b50, true)
-      tail.dv.setUint32(4, crc, true)
-      tail.dv.setUint32(8, compressed, true)
-      tail.dv.setUint32(12, size, true)
-      yield tail.bytes
-      offset += tail.bytes.length
-    }
-    if (compressed >= LIMIT || size >= LIMIT || offset >= LIMIT)
+    offset += length
+    if (record.compressed >= LIMIT || record.size >= LIMIT || offset >= LIMIT)
       throw new Error('A ZIP entry of 4 GiB or more is not supported')
-    written.push({ name, method, flags, crc, compressed, size, offset: start })
+    written.push({ ...record, offset: start })
   }
   const directoryStart = offset
   for (const w of written) {
-    const record = view(46 + w.name.length)
-    record.dv.setUint32(0, 0x0201_4b50, true)
-    record.dv.setUint16(4, 20, true)
-    record.dv.setUint16(6, 20, true)
-    record.dv.setUint16(8, w.flags, true)
-    record.dv.setUint16(10, w.method, true)
-    record.dv.setUint16(12, time, true)
-    record.dv.setUint16(14, date, true)
-    record.dv.setUint32(16, w.crc, true)
-    record.dv.setUint32(20, w.compressed, true)
-    record.dv.setUint32(24, w.size, true)
-    record.dv.setUint16(28, w.name.length, true)
-    record.dv.setUint32(42, w.offset, true)
-    record.bytes.set(w.name, 46)
-    yield record.bytes
-    offset += record.bytes.length
+    const record = directoryRecord(w, stamp)
+    yield record
+    offset += record.length
   }
-  const end = view(22)
-  end.dv.setUint32(0, 0x0605_4b50, true)
-  end.dv.setUint16(8, written.length, true)
-  end.dv.setUint16(10, written.length, true)
-  end.dv.setUint32(12, offset - directoryStart, true)
-  end.dv.setUint32(16, directoryStart, true)
   if (written.length > 0xffff || offset >= LIMIT) throw new Error('A ZIP archive this large is not supported')
-  yield end.bytes
+  yield endRecord(written.length, directoryStart, offset)
 }
 
 /** What a compressed upload may unpack to (a zip bomb of a few kilobytes must not fill the memory). */
