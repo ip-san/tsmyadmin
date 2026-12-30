@@ -124,8 +124,21 @@ function retargetGrant(statement: string, account: string): string {
 const grantPattern = (database: string) =>
   database.replaceAll('\\', '\\\\').replaceAll('_', '\\_').replaceAll('%', '\\%')
 
+type Op<K extends UserOp['op']> = Extract<UserOp, { op: K }>
+/** One builder per operation: a missing one does not compile. */
+type Builders = { [K in UserOp['op']]: (op: Op<K>) => UserStatement[] }
+/**
+ * A builder for an operation on one account. The account is quoted before anything else, so a name that cannot be
+ * quoted is what is reported, whatever else is wrong with the operation.
+ */
+const onAccount =
+  <O extends { user: UserRef }>(build: (account: string, op: O) => UserStatement[]) =>
+  (op: O): UserStatement[] =>
+    build(mysqlAccount(op.user), op)
+const db = (name: string) => quoteIdent('mysql', name)
+
 /** Several accounts dropped in one statement, after taking their privileges away and/or with their same-named databases. */
-function dropUsers(op: Extract<UserOp, { op: 'dropUsers' }>): UserStatement[] {
+function dropUsers(op: Op<'dropUsers'>): UserStatement[] {
   const accounts = op.users.map(mysqlAccount)
   const out: UserStatement[] = []
   if (op.revokeFirst) for (const a of accounts) out.push(plain(`REVOKE ALL PRIVILEGES, GRANT OPTION FROM ${a}`))
@@ -142,109 +155,127 @@ function dropUsers(op: Extract<UserOp, { op: 'dropUsers' }>): UserStatement[] {
   return out
 }
 
+function createUser(account: string, op: Op<'createUser'>): UserStatement[] {
+  const identified = op.plugin ? `IDENTIFIED WITH ${op.plugin} BY` : 'IDENTIFIED BY'
+  const create = secret((pw) => `CREATE USER ${account} ${identified} ${pw}`, op.password)
+  // A database of the account's own name, and/or every database that starts with `name_`.
+  const own = op.createDatabase
+    ? [
+        `CREATE DATABASE ${db(op.user.name)}`,
+        `GRANT ALL PRIVILEGES ON ${db(grantPattern(op.user.name))}.* TO ${account}`,
+      ]
+    : []
+  const wildcard = op.grantWildcard
+    ? [`GRANT ALL PRIVILEGES ON ${db(`${grantPattern(op.user.name)}\\_%`)}.* TO ${account}`]
+    : []
+  return [create, ...[...own, ...wildcard, ...attributeGrants(account, op)].map(plain)]
+}
+
+/** The global privileges that stand in for PostgreSQL's role attributes. */
+function attributeGrants(account: string, op: Op<'createUser'>): string[] {
+  const out: string[] = []
+  if (op.attributes.superuser) out.push(`GRANT ALL PRIVILEGES ON *.* TO ${account} WITH GRANT OPTION`)
+  else if (op.attributes.createdb) out.push(`GRANT CREATE ON *.* TO ${account}`)
+  if (op.attributes.createrole) out.push(`GRANT CREATE USER ON *.* TO ${account}`)
+  if (op.replication) out.push(`GRANT REPLICATION SLAVE ON *.* TO ${account}`)
+  return out
+}
+
+function copyUser(_account: string, op: Op<'copyUser'>): UserStatement[] {
+  if (!op.grants) throw new AdapterError('VALIDATION', 'copyUser needs the grants of the account to copy')
+  const target = mysqlAccount(op.newUser)
+  return [
+    secret((pw) => `CREATE USER ${target} IDENTIFIED BY ${pw}`, op.password),
+    // USAGE alone says only that the account exists: CREATE USER has already done that.
+    ...op.grants.filter((g) => !/^GRANT USAGE ON \*\.\* TO [^ ]+$/.test(g)).map((g) => plain(retargetGrant(g, target))),
+  ]
+}
+
+function setAccountLimits(account: string, op: Op<'setAccountLimits'>): UserStatement[] {
+  const hourly: [string, number | undefined][] = [
+    ['MAX_QUERIES_PER_HOUR', op.maxQueries],
+    ['MAX_UPDATES_PER_HOUR', op.maxUpdates],
+    ['MAX_CONNECTIONS_PER_HOUR', op.maxConnections],
+    ['MAX_USER_CONNECTIONS', op.maxUserConnections],
+  ]
+  const limits = hourly.flatMap(([name, value]) => (value === undefined ? [] : [`${name} ${value}`]))
+  if (op.require === undefined && limits.length === 0)
+    throw new AdapterError('VALIDATION', 'No account limit or requirement to change')
+  const require = op.require ? ` REQUIRE ${op.require}` : ''
+  return [plain(`ALTER USER ${account}${require}${limits.length > 0 ? ` WITH ${limits.join(' ')}` : ''}`)]
+}
+
+function changeGlobalPrivileges(account: string, op: Op<'changeGlobalPrivileges'>): UserStatement[] {
+  if (op.grant.length === 0 && op.revoke.length === 0)
+    throw new AdapterError('VALIDATION', 'No global privilege to change')
+  return [
+    ...(op.grant.length > 0 ? [plain(`GRANT ${op.grant.join(', ')} ON *.* TO ${account}`)] : []),
+    ...(op.revoke.length > 0 ? [plain(`REVOKE ${op.revoke.join(', ')} ON *.* FROM ${account}`)] : []),
+  ]
+}
+
+function routinePrivileges(
+  account: string,
+  op: Op<'grantRoutinePrivileges' | 'revokeRoutinePrivileges'>
+): UserStatement[] {
+  const routine = `${op.kind} ${db(op.database)}.${db(op.routine)}`
+  const list = op.privileges.join(', ')
+  return [
+    plain(
+      op.op === 'grantRoutinePrivileges'
+        ? `GRANT ${list} ON ${routine} TO ${account}`
+        : `REVOKE ${list} ON ${routine} FROM ${account}`
+    ),
+  ]
+}
+
+function privileges(account: string, op: Op<'grantPrivileges' | 'revokePrivileges'>): UserStatement[] {
+  // `db.*` matches databases as a LIKE pattern, so `_` and `%` are escaped there. `db.tbl` names one
+  // table and takes plain identifiers — escaping would look for a database with a backslash in its name.
+  const target = op.table ? `${db(op.database)}.${db(op.table)}` : `${db(grantPattern(op.database))}.*`
+  const list = privilegeList('mysql', op.privileges, op.columns)
+  if (op.op === 'grantPrivileges')
+    return [plain(`GRANT ${list} ON ${target} TO ${account}${op.grantOption ? ' WITH GRANT OPTION' : ''}`)]
+  // MySQL has no per-privilege grant option: it is one flag on the row, so the list is not part of the statement.
+  if (op.grantOption && op.columns)
+    throw new AdapterError('VALIDATION', 'MySQL keeps the grant option per table or database, not per column')
+  if (op.grantOption) return [plain(`REVOKE GRANT OPTION ON ${target} FROM ${account}`)]
+  return [plain(`REVOKE ${list} ON ${target} FROM ${account}`)]
+}
+
+const BUILDERS: Builders = {
+  dropUsers,
+  createUser: onAccount(createUser),
+  dropUser: onAccount((account) => [plain(`DROP USER ${account}`)]),
+  lockUser: onAccount((account, op) => [plain(`ALTER USER ${account} ACCOUNT ${op.locked ? 'LOCK' : 'UNLOCK'}`)]),
+  renameUser: onAccount((account, op) => [plain(`RENAME USER ${account} TO ${mysqlAccount(op.newUser)}`)]),
+  copyUser: onAccount(copyUser),
+  setAccountLimits: onAccount(setAccountLimits),
+  changeGlobalPrivileges: onAccount(changeGlobalPrivileges),
+  alterRole: onAccount(() => {
+    throw new AdapterError('UNSUPPORTED', 'Role attributes are PostgreSQL’s: MySQL has global privileges')
+  }),
+  grantRoutinePrivileges: onAccount(routinePrivileges),
+  revokeRoutinePrivileges: onAccount(routinePrivileges),
+  setPassword: onAccount((account, op) => [secret((pw) => `ALTER USER ${account} IDENTIFIED BY ${pw}`, op.password)]),
+  // The database part of a GRANT is a LIKE pattern: escape _ and % so `my_db` does not also cover `myXdb`.
+  grantAll: onAccount((account, op) => [
+    plain(`GRANT ALL PRIVILEGES ON ${db(grantPattern(op.database))}.* TO ${account}`),
+  ]),
+  revokeAll: onAccount((account, op) => [
+    plain(`REVOKE ALL PRIVILEGES ON ${db(grantPattern(op.database))}.* FROM ${account}`),
+  ]),
+  grantPrivileges: onAccount(privileges),
+  revokePrivileges: onAccount(privileges),
+}
+
 export const mysqlUsers: UserSqlBuilder = {
   namespace(_op: UserOp, serverNamespace: Namespace): Namespace {
     return serverNamespace
   },
   build(op: UserOp): UserStatement[] {
-    if (op.op === 'dropUsers') return dropUsers(op)
-    const account = mysqlAccount(op.user)
-    switch (op.op) {
-      case 'createUser': {
-        const identified = op.plugin ? `IDENTIFIED WITH ${op.plugin} BY` : 'IDENTIFIED BY'
-        const out = [secret((pw) => `CREATE USER ${account} ${identified} ${pw}`, op.password)]
-        // A database of the account's own name, and/or every database that starts with `name_`.
-        if (op.createDatabase) {
-          out.push(plain(`CREATE DATABASE ${quoteIdent('mysql', op.user.name)}`))
-          out.push(plain(`GRANT ALL PRIVILEGES ON ${quoteIdent('mysql', grantPattern(op.user.name))}.* TO ${account}`))
-        }
-        if (op.grantWildcard)
-          out.push(
-            plain(`GRANT ALL PRIVILEGES ON ${quoteIdent('mysql', `${grantPattern(op.user.name)}\\_%`)}.* TO ${account}`)
-          )
-        if (op.attributes.superuser) out.push(plain(`GRANT ALL PRIVILEGES ON *.* TO ${account} WITH GRANT OPTION`))
-        else if (op.attributes.createdb) out.push(plain(`GRANT CREATE ON *.* TO ${account}`))
-        if (op.attributes.createrole) out.push(plain(`GRANT CREATE USER ON *.* TO ${account}`))
-        if (op.replication) out.push(plain(`GRANT REPLICATION SLAVE ON *.* TO ${account}`))
-        return out
-      }
-      case 'dropUser':
-        return [plain(`DROP USER ${account}`)]
-      case 'lockUser':
-        return [plain(`ALTER USER ${account} ACCOUNT ${op.locked ? 'LOCK' : 'UNLOCK'}`)]
-      case 'renameUser':
-        return [plain(`RENAME USER ${account} TO ${mysqlAccount(op.newUser)}`)]
-      case 'copyUser': {
-        if (!op.grants) throw new AdapterError('VALIDATION', 'copyUser needs the grants of the account to copy')
-        const target = mysqlAccount(op.newUser)
-        return [
-          secret((pw) => `CREATE USER ${target} IDENTIFIED BY ${pw}`, op.password),
-          // USAGE alone says only that the account exists: CREATE USER has already done that.
-          ...op.grants
-            .filter((g) => !/^GRANT USAGE ON \*\.\* TO [^ ]+$/.test(g))
-            .map((g) => plain(retargetGrant(g, target))),
-        ]
-      }
-      case 'setAccountLimits': {
-        const limits = [
-          op.maxQueries !== undefined ? `MAX_QUERIES_PER_HOUR ${op.maxQueries}` : '',
-          op.maxUpdates !== undefined ? `MAX_UPDATES_PER_HOUR ${op.maxUpdates}` : '',
-          op.maxConnections !== undefined ? `MAX_CONNECTIONS_PER_HOUR ${op.maxConnections}` : '',
-          op.maxUserConnections !== undefined ? `MAX_USER_CONNECTIONS ${op.maxUserConnections}` : '',
-        ].filter((x) => x !== '')
-        if (op.require === undefined && limits.length === 0)
-          throw new AdapterError('VALIDATION', 'No account limit or requirement to change')
-        return [
-          plain(
-            `ALTER USER ${account}${op.require ? ` REQUIRE ${op.require}` : ''}${limits.length > 0 ? ` WITH ${limits.join(' ')}` : ''}`
-          ),
-        ]
-      }
-      case 'changeGlobalPrivileges': {
-        if (op.grant.length === 0 && op.revoke.length === 0)
-          throw new AdapterError('VALIDATION', 'No global privilege to change')
-        return [
-          ...(op.grant.length > 0 ? [plain(`GRANT ${op.grant.join(', ')} ON *.* TO ${account}`)] : []),
-          ...(op.revoke.length > 0 ? [plain(`REVOKE ${op.revoke.join(', ')} ON *.* FROM ${account}`)] : []),
-        ]
-      }
-      case 'alterRole':
-        throw new AdapterError('UNSUPPORTED', 'Role attributes are PostgreSQL’s: MySQL has global privileges')
-      case 'grantRoutinePrivileges':
-      case 'revokeRoutinePrivileges': {
-        const routine = `${op.kind} ${quoteIdent('mysql', op.database)}.${quoteIdent('mysql', op.routine)}`
-        const list = op.privileges.join(', ')
-        return [
-          plain(
-            op.op === 'grantRoutinePrivileges'
-              ? `GRANT ${list} ON ${routine} TO ${account}`
-              : `REVOKE ${list} ON ${routine} FROM ${account}`
-          ),
-        ]
-      }
-      case 'setPassword':
-        return [secret((pw) => `ALTER USER ${account} IDENTIFIED BY ${pw}`, op.password)]
-      // The database part of a GRANT is a LIKE pattern: escape _ and % so `my_db` does not also cover `myXdb`.
-      case 'grantAll':
-        return [plain(`GRANT ALL PRIVILEGES ON ${quoteIdent('mysql', grantPattern(op.database))}.* TO ${account}`)]
-      case 'revokeAll':
-        return [plain(`REVOKE ALL PRIVILEGES ON ${quoteIdent('mysql', grantPattern(op.database))}.* FROM ${account}`)]
-      case 'grantPrivileges':
-      case 'revokePrivileges': {
-        // `db.*` matches databases as a LIKE pattern, so `_` and `%` are escaped there. `db.tbl` names one
-        // table and takes plain identifiers — escaping would look for a database with a backslash in its name.
-        const target = op.table
-          ? `${quoteIdent('mysql', op.database)}.${quoteIdent('mysql', op.table)}`
-          : `${quoteIdent('mysql', grantPattern(op.database))}.*`
-        const list = privilegeList('mysql', op.privileges, op.columns)
-        if (op.op === 'grantPrivileges')
-          return [plain(`GRANT ${list} ON ${target} TO ${account}${op.grantOption ? ' WITH GRANT OPTION' : ''}`)]
-        // MySQL has no per-privilege grant option: it is one flag on the row, so the list is not part of the statement.
-        if (op.grantOption && op.columns)
-          throw new AdapterError('VALIDATION', 'MySQL keeps the grant option per table or database, not per column')
-        if (op.grantOption) return [plain(`REVOKE GRANT OPTION ON ${target} FROM ${account}`)]
-        return [plain(`REVOKE ${list} ON ${target} FROM ${account}`)]
-      }
-    }
+    // Each builder takes the operation of its own name: the lookup by `op.op` is what pairs them.
+    const build = BUILDERS[op.op] as (op: UserOp) => UserStatement[]
+    return build(op)
   },
 }
