@@ -265,10 +265,6 @@
       "worst": 94,
       "excess": 79
     },
-    "packages/adapter/src/base.ts": {
-      "worst": 24,
-      "excess": 9
-    },
     "packages/adapter/src/sql-console.ts": {
       "worst": 26,
       "excess": 11
