@@ -21,14 +21,6 @@
       "worst": 30,
       "excess": 17
     },
-    "apps/api/src/lib/export-objects.ts": {
-      "worst": 26,
-      "excess": 29
-    },
-    "apps/api/src/lib/identifiers.ts": {
-      "worst": 42,
-      "excess": 27
-    },
     "apps/api/src/lib/import-rows.ts": {
       "worst": 46,
       "excess": 71
@@ -472,10 +464,6 @@
     "packages/adapter/src/sql/delete-impact.ts": {
       "worst": 25,
       "excess": 10
-    },
-    "packages/adapter/src/sql/export.ts": {
-      "worst": 38,
-      "excess": 44
     },
     "packages/adapter/src/sql/insert.ts": {
       "worst": 30,
