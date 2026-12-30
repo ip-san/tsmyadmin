@@ -88,13 +88,8 @@ type DiffLine = { kind: 'same' | 'add' | 'del'; text: string }
  */
 export const MAX_DIFF_LINES = 4000
 
-export function lineDiff(before: string, after: string): DiffLine[] {
-  const a = before.split('\n')
-  const b = after.split('\n')
-  if (a.length > MAX_DIFF_LINES || b.length > MAX_DIFF_LINES) {
-    return [...a.map((text) => ({ kind: 'del' as const, text })), ...b.map((text) => ({ kind: 'add' as const, text }))]
-  }
-  // lcs[i][j]: length of the common subsequence of a[i..] and b[j..].
+/** `lcs[i][j]`: the length of the longest common subsequence of `a[i..]` and `b[j..]`. */
+function lcsTable(a: readonly string[], b: readonly string[]): Uint32Array[] {
   const lcs = Array.from({ length: a.length + 1 }, () => new Uint32Array(b.length + 1))
   for (let i = a.length - 1; i >= 0; i--) {
     const row = lcs[i] as Uint32Array
@@ -103,19 +98,41 @@ export function lineDiff(before: string, after: string): DiffLine[] {
       row[j] = a[i] === b[j] ? (next[j + 1] ?? 0) + 1 : Math.max(next[j] ?? 0, row[j + 1] ?? 0)
     }
   }
+  return lcs
+}
+
+export function lineDiff(before: string, after: string): DiffLine[] {
+  const a = before.split('\n')
+  const b = after.split('\n')
+  if (a.length > MAX_DIFF_LINES || b.length > MAX_DIFF_LINES) {
+    return [...a.map((text) => ({ kind: 'del' as const, text })), ...b.map((text) => ({ kind: 'add' as const, text }))]
+  }
+  return walkDiff(a, b, lcsTable(a, b))
+}
+
+/** The lines of both, in order: kept where they are the same, else removed or added by what keeps the most in common. */
+function walkDiff(a: readonly string[], b: readonly string[], lcs: readonly Uint32Array[]): DiffLine[] {
+  const common = (i: number, j: number) => lcs[i]?.[j] ?? 0
   const out: DiffLine[] = []
   let i = 0
   let j = 0
   while (i < a.length && j < b.length) {
-    if (a[i] === b[j]) {
-      out.push({ kind: 'same', text: a[i] ?? '' })
+    const left = a[i] as string
+    const right = b[j] as string
+    if (left === right) {
+      out.push({ kind: 'same', text: left })
       i++
       j++
-    } else if ((lcs[i + 1]?.[j] ?? 0) >= (lcs[i]?.[j + 1] ?? 0)) out.push({ kind: 'del', text: a[i++] ?? '' })
-    else out.push({ kind: 'add', text: b[j++] ?? '' })
+    } else if (common(i + 1, j) >= common(i, j + 1)) {
+      out.push({ kind: 'del', text: left })
+      i++
+    } else {
+      out.push({ kind: 'add', text: right })
+      j++
+    }
   }
-  while (i < a.length) out.push({ kind: 'del', text: a[i++] ?? '' })
-  while (j < b.length) out.push({ kind: 'add', text: b[j++] ?? '' })
+  for (const text of a.slice(i)) out.push({ kind: 'del', text })
+  for (const text of b.slice(j)) out.push({ kind: 'add', text })
   return out
 }
 

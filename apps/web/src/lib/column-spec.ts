@@ -1,5 +1,6 @@
 import type { CentralColumnBody, ColumnDef, ColumnSpec, Dialect } from '@tsmyadmin/shared'
 import { capabilities, onUpdateExpression } from '@tsmyadmin/shared'
+import { literalEnd } from './sql-text.ts'
 
 type DefaultKind = 'none' | 'literal' | 'expression'
 
@@ -281,14 +282,7 @@ function typeShape(dataType: string): string {
       i = end === -1 ? dataType.length : end + 1
       out += ' '
     } else if (c === "'" || c === '"' || c === '`') {
-      let j = i + 1
-      while (j < dataType.length) {
-        if (dataType[j] === '\\') j += 2
-        else if (dataType[j] === c && dataType[j + 1] === c) j += 2
-        else if (dataType[j] === c) break
-        else j++
-      }
-      i = Math.min(j, dataType.length)
+      i = literalEnd(dataType, i, c)
       out += "''"
     } else out += c
   }

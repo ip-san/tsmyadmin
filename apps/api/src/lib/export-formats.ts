@@ -84,53 +84,60 @@ async function* xmlStructure(adapter: DatabaseAdapter, ns: Namespace, table: str
   yield '    </structure>\n'
 }
 
+/** The views, each with its definition; one the account may not read is named without one rather than failing the download. */
+async function* xmlViews(adapter: DatabaseAdapter, ns: Namespace): AsyncIterable<string> {
+  const views = (await adapter.listTables(ns)).filter((t) => t.kind === 'view' || t.kind === 'materialized_view')
+  if (views.length > 0) yield '  <views>\n'
+  for (const v of views) {
+    yield `    <view name="${xmlEscape(v.name)}">\n`
+    try {
+      yield xmlDefinition('      ', (await adapter.showCreateTable(ns, v.name)).join(';\n'))
+    } catch {
+      yield '      <unreadable/>\n'
+    }
+    yield '    </view>\n'
+  }
+  if (views.length > 0) yield '  </views>\n'
+}
+
+/** The routines, each name and kind once (an overloaded one is listed once per signature). */
+async function* xmlRoutines(adapter: DatabaseAdapter, ns: Namespace): AsyncIterable<string> {
+  const seen = new Set<string>()
+  const routines = (await adapter.listRoutines(ns)).filter((r) => {
+    const key = `${r.kind}:${r.name}`
+    return seen.has(key) ? false : (seen.add(key), true)
+  })
+  if (routines.length > 0) yield '  <routines>\n'
+  for (const r of routines) {
+    yield `    <routine name="${xmlEscape(r.name)}" kind="${xmlEscape(r.kind)}">\n`
+    const def = await adapter.routineDefinition(ns, r.name, r.kind).catch(() => null)
+    yield def === null ? '      <unreadable/>\n' : xmlDefinition('      ', def)
+    yield '    </routine>\n'
+  }
+  if (routines.length > 0) yield '  </routines>\n'
+}
+
+/** The triggers of the requested tables only, as in a SQL dump of some tables; a whole-namespace export names them all. */
+async function* xmlTriggers(adapter: DatabaseAdapter, ns: Namespace, tables: string[]): AsyncIterable<string> {
+  const triggers = (await adapter.listTriggers(ns)).filter((t) => tables.includes(t.table))
+  if (triggers.length > 0) yield '  <triggers>\n'
+  for (const t of triggers) {
+    yield `    <trigger name="${xmlEscape(t.name)}" table="${xmlEscape(t.table)}" timing="${xmlEscape(t.timing)}" events="${xmlEscape(t.events)}">\n`
+    yield t.definition === null ? '      <unreadable/>\n' : xmlDefinition('      ', t.definition)
+    yield '    </trigger>\n'
+  }
+  if (triggers.length > 0) yield '  </triggers>\n'
+}
+
 async function* xmlObjects(
   adapter: DatabaseAdapter,
   ns: Namespace,
   tables: string[],
   o: XmlObjects
 ): AsyncIterable<string> {
-  if (o.views) {
-    const views = (await adapter.listTables(ns)).filter((t) => t.kind === 'view' || t.kind === 'materialized_view')
-    if (views.length > 0) yield '  <views>\n'
-    for (const v of views) {
-      yield `    <view name="${xmlEscape(v.name)}">\n`
-      // A view the account may not read is named without a definition rather than failing the download.
-      try {
-        yield xmlDefinition('      ', (await adapter.showCreateTable(ns, v.name)).join(';\n'))
-      } catch {
-        yield '      <unreadable/>\n'
-      }
-      yield '    </view>\n'
-    }
-    if (views.length > 0) yield '  </views>\n'
-  }
-  if (o.routines) {
-    const seen = new Set<string>()
-    const routines = (await adapter.listRoutines(ns)).filter((r) => {
-      const key = `${r.kind}:${r.name}`
-      return seen.has(key) ? false : (seen.add(key), true)
-    })
-    if (routines.length > 0) yield '  <routines>\n'
-    for (const r of routines) {
-      yield `    <routine name="${xmlEscape(r.name)}" kind="${xmlEscape(r.kind)}">\n`
-      const def = await adapter.routineDefinition(ns, r.name, r.kind).catch(() => null)
-      yield def === null ? '      <unreadable/>\n' : xmlDefinition('      ', def)
-      yield '    </routine>\n'
-    }
-    if (routines.length > 0) yield '  </routines>\n'
-  }
-  if (o.triggers) {
-    // Of the requested tables only, as in a SQL dump of some tables; a whole-namespace export names them all.
-    const triggers = (await adapter.listTriggers(ns)).filter((t) => tables.includes(t.table))
-    if (triggers.length > 0) yield '  <triggers>\n'
-    for (const t of triggers) {
-      yield `    <trigger name="${xmlEscape(t.name)}" table="${xmlEscape(t.table)}" timing="${xmlEscape(t.timing)}" events="${xmlEscape(t.events)}">\n`
-      yield t.definition === null ? '      <unreadable/>\n' : xmlDefinition('      ', t.definition)
-      yield '    </trigger>\n'
-    }
-    if (triggers.length > 0) yield '  </triggers>\n'
-  }
+  if (o.views) yield* xmlViews(adapter, ns)
+  if (o.routines) yield* xmlRoutines(adapter, ns)
+  if (o.triggers) yield* xmlTriggers(adapter, ns, tables)
 }
 
 export async function* xmlBody(
@@ -169,6 +176,23 @@ function yamlValue(cell: Cell): string {
   return JSON.stringify(text(cell))
 }
 
+/** One section as a YAML list under its title; an empty list where it has no rows. */
+async function* yamlSection(sec: ReturnType<typeof tableSections>[number]): AsyncIterable<string> {
+  let rows = 0
+  for await (const b of sec.batches()) {
+    if (b.rows.length === 0) continue
+    if (rows === 0) yield `${JSON.stringify(sec.title)}:\n`
+    rows += b.rows.length
+    yield b.rows
+      .map(
+        (row) =>
+          `${b.columns.map((c, i) => `${i === 0 ? '  - ' : '    '}${JSON.stringify(c)}: ${yamlValue(row[i] ?? null)}`).join('\n')}\n`
+      )
+      .join('')
+  }
+  if (rows === 0) yield `${JSON.stringify(sec.title)}: []\n`
+}
+
 export async function* yamlBody(
   adapter: DatabaseAdapter,
   ns: Namespace,
@@ -176,21 +200,7 @@ export async function* yamlBody(
   o: DocOptions = DATA_ONLY
 ): AsyncIterable<string> {
   for (const table of tables) {
-    for (const sec of tableSections(adapter, ns, table, o)) {
-      let rows = 0
-      for await (const b of sec.batches()) {
-        if (b.rows.length === 0) continue
-        if (rows === 0) yield `${JSON.stringify(sec.title)}:\n`
-        rows += b.rows.length
-        yield b.rows
-          .map(
-            (row) =>
-              `${b.columns.map((c, i) => `${i === 0 ? '  - ' : '    '}${JSON.stringify(c)}: ${yamlValue(row[i] ?? null)}`).join('\n')}\n`
-          )
-          .join('')
-      }
-      if (rows === 0) yield `${JSON.stringify(sec.title)}: []\n`
-    }
+    for (const sec of tableSections(adapter, ns, table, o)) yield* yamlSection(sec)
   }
 }
 
