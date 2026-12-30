@@ -5,17 +5,9 @@
       "worst": 16,
       "excess": 1
     },
-    "apps/api/src/lib/export-formats.ts": {
-      "worst": 30,
-      "excess": 17
-    },
     "apps/api/src/lib/tracking-log.ts": {
       "worst": 17,
       "excess": 2
-    },
-    "apps/api/src/lib/zip.ts": {
-      "worst": 30,
-      "excess": 15
     },
     "apps/api/src/routes/databases.ts": {
       "worst": 19,
@@ -269,10 +261,6 @@
       "worst": 29,
       "excess": 18
     },
-    "apps/web/src/features/structure/normalization.ts": {
-      "worst": 26,
-      "excess": 14
-    },
     "apps/web/src/features/structure/StructureView.tsx": {
       "worst": 21,
       "excess": 7
@@ -292,10 +280,6 @@
     "apps/web/src/features/users/UsersPage.tsx": {
       "worst": 17,
       "excess": 2
-    },
-    "apps/web/src/lib/column-spec.ts": {
-      "worst": 28,
-      "excess": 13
     },
     "apps/web/src/lib/preview-flow.ts": {
       "worst": 16,
@@ -353,10 +337,6 @@
       "worst": 18,
       "excess": 3
     },
-    "packages/adapter/src/postgres/prepare-ddl.ts": {
-      "worst": 27,
-      "excess": 12
-    },
     "packages/adapter/src/postgres/program-detail.ts": {
       "worst": 19,
       "excess": 4
@@ -396,10 +376,6 @@
     "packages/shared/src/schemas/ddl.ts": {
       "worst": 16,
       "excess": 1
-    },
-    "packages/shared/src/schemas/tracking.ts": {
-      "worst": 27,
-      "excess": 12
     },
     "scripts/check-contrast.mjs": {
       "worst": 50,

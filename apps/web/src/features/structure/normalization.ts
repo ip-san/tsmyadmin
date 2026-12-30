@@ -106,31 +106,26 @@ function determines(rows: readonly Cell[][], from: number, to: number): boolean 
 function dependencies(schema: TableSchema, sample: Sample): Hint[] {
   if (sample.rows.length < MIN_SAMPLE) return []
   const index = (name: string) => sample.columns.indexOf(name)
+  const decides = (from: string, to: string) => determines(sample.rows, index(from), index(to))
   const key = new Set(schema.primaryKey)
   // Columns of a unique index determine every other column by definition; that is not redundancy.
   const unique = new Set(schema.indexes.filter((i) => i.unique && i.columns.length === 1).flatMap((i) => i.columns))
   const nonKey = schema.columns.map((c) => c.name).filter((n) => !key.has(n) && index(n) !== -1)
-  const out: Hint[] = []
   // 2NF: part of a composite key decides a column on its own.
-  if (schema.primaryKey.length >= 2) {
-    for (const part of schema.primaryKey) {
-      for (const column of nonKey) {
-        if (determines(sample.rows, index(part), index(column)))
-          out.push({ kind: 'partialDependency', key: part, column })
-      }
-    }
-  }
+  const partial: Hint[] = (schema.primaryKey.length >= 2 ? schema.primaryKey : []).flatMap((part) =>
+    nonKey.filter((column) => decides(part, column)).map((column) => ({ kind: 'partialDependency', key: part, column }))
+  )
   // 3NF: one non-key column decides another. A pair that decide each other is reported once.
-  for (const from of nonKey) {
-    if (unique.has(from)) continue
-    for (const column of nonKey) {
-      if (column === from) continue
-      if (!determines(sample.rows, index(from), index(column))) continue
-      if (column < from && !unique.has(column) && determines(sample.rows, index(column), index(from))) continue
-      out.push({ kind: 'transitiveDependency', from, column })
-    }
-  }
-  return out.slice(0, MAX_DEPENDENCIES)
+  const reported = (from: string, column: string) =>
+    column !== from && decides(from, column) && !(column < from && !unique.has(column) && decides(column, from))
+  const transitive: Hint[] = nonKey
+    .filter((from) => !unique.has(from))
+    .flatMap((from) =>
+      nonKey
+        .filter((column) => reported(from, column))
+        .map((column) => ({ kind: 'transitiveDependency', from, column }))
+    )
+  return [...partial, ...transitive].slice(0, MAX_DEPENDENCIES)
 }
 
 export function normalizationHints(schema: TableSchema, tables: string[], sample: Sample | null): Hint[] {
@@ -153,29 +148,33 @@ export type Proposal =
   | { kind: 'split'; level: '2' | '3'; keyColumns: string[]; columns: string[] }
   | { kind: 'group'; stem: string; columns: string[] }
 
+type Split = Extract<Proposal, { kind: 'split' }>
+type Dependency = Extract<Hint, { kind: 'partialDependency' | 'transitiveDependency' }>
+const isDependency = (h: Hint): h is Dependency => h.kind === 'partialDependency' || h.kind === 'transitiveDependency'
+
 /** The dependencies grouped by what decides them, and the repeating groups a primary key lets us point back at. */
 export function proposals(hints: readonly Hint[], schema: TableSchema): Proposal[] {
   const out: Proposal[] = []
-  const bucket = new Map<string, Extract<Proposal, { kind: 'split' }>>()
-  for (const h of hints) {
-    if (h.kind === 'partialDependency' || h.kind === 'transitiveDependency') {
-      const key = h.kind === 'partialDependency' ? h.key : h.from
-      const id = `${h.kind}:${key}`
-      const found = bucket.get(id)
-      if (found) found.columns.push(h.column)
-      else {
-        const next: Extract<Proposal, { kind: 'split' }> = {
-          kind: 'split',
-          level: h.kind === 'partialDependency' ? '2' : '3',
-          keyColumns: [key],
-          columns: [h.column],
-        }
-        bucket.set(id, next)
-        out.push(next)
-      }
-    } else if (h.kind === 'repeatingGroup' && schema.primaryKey.length > 0) {
-      out.push({ kind: 'group', stem: (h.columns[0] ?? '').replace(/_?\d+$/, ''), columns: h.columns })
+  const bucket = new Map<string, Split>()
+  /** Adds a column to the split by its key, which is made (and listed) the first time the key is seen. */
+  const split = (h: Dependency) => {
+    const key = h.kind === 'partialDependency' ? h.key : h.from
+    const id = `${h.kind}:${key}`
+    const found = bucket.get(id)
+    if (found) return found.columns.push(h.column)
+    const next: Split = {
+      kind: 'split',
+      level: h.kind === 'partialDependency' ? '2' : '3',
+      keyColumns: [key],
+      columns: [h.column],
     }
+    bucket.set(id, next)
+    return out.push(next)
+  }
+  for (const h of hints) {
+    if (isDependency(h)) split(h)
+    else if (h.kind === 'repeatingGroup' && schema.primaryKey.length > 0)
+      out.push({ kind: 'group', stem: (h.columns[0] ?? '').replace(/_?\d+$/, ''), columns: h.columns })
   }
   return out
 }
