@@ -17,32 +17,40 @@ export function isSingleStatement(sql: string): boolean {
 function codeOnly(sql: string): string {
   let out = ''
   for (let i = 0; i < sql.length; i++) {
-    const c = sql[i] as string
-    if (c === '-' && sql[i + 1] === '-') {
-      const end = sql.indexOf('\n', i)
-      i = end === -1 ? sql.length : end
+    const end = blankedEnd(sql, i)
+    if (end === null) out += sql[i]
+    else {
       out += ' '
-    } else if (c === '#') {
-      const end = sql.indexOf('\n', i)
-      i = end === -1 ? sql.length : end
-      out += ' '
-    } else if (c === '/' && sql[i + 1] === '*') {
-      const end = sql.indexOf('*/', i + 2)
-      i = end === -1 ? sql.length : end + 1
-      out += ' '
-    } else if (c === "'" || c === '"' || c === '`') {
-      let j = i + 1
-      while (j < sql.length) {
-        if (sql[j] === '\\') j += 2
-        else if (sql[j] === c && sql[j + 1] === c) j += 2
-        else if (sql[j] === c) break
-        else j++
-      }
-      i = Math.min(j, sql.length)
-      out += ' '
-    } else out += c
+      i = end
+    }
   }
   return out
+}
+
+/** The last character of the comment or literal that starts at `i`; null when none starts there. */
+function blankedEnd(sql: string, i: number): number | null {
+  const c = sql[i] as string
+  if ((c === '-' && sql[i + 1] === '-') || c === '#') {
+    const end = sql.indexOf('\n', i)
+    return end === -1 ? sql.length : end
+  }
+  if (c === '/' && sql[i + 1] === '*') {
+    const end = sql.indexOf('*/', i + 2)
+    return end === -1 ? sql.length : end + 1
+  }
+  return c === "'" || c === '"' || c === '`' ? literalEnd(sql, i, c) : null
+}
+
+/** The closing quote of the literal that opens at `i` (a doubled quote and a backslash do not close it). */
+function literalEnd(sql: string, i: number, quote: string): number {
+  let j = i + 1
+  while (j < sql.length) {
+    if (sql[j] === '\\') j += 2
+    else if (sql[j] === quote && sql[j + 1] === quote) j += 2
+    else if (sql[j] === quote) break
+    else j++
+  }
+  return Math.min(j, sql.length)
 }
 
 /**

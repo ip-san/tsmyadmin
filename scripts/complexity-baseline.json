@@ -261,10 +261,6 @@
       "worst": 17,
       "excess": 3
     },
-    "apps/web/src/features/sql/plan-steps.ts": {
-      "worst": 40,
-      "excess": 25
-    },
     "apps/web/src/features/sql/plan-tour.ts": {
       "worst": 43,
       "excess": 45
@@ -288,10 +284,6 @@
     "apps/web/src/features/sql/SqlPanels.tsx": {
       "worst": 18,
       "excess": 3
-    },
-    "apps/web/src/features/sql/statement.ts": {
-      "worst": 39,
-      "excess": 24
     },
     "apps/web/src/features/sql/use-stoppable-analyze.ts": {
       "worst": 27,
@@ -321,10 +313,6 @@
       "worst": 22,
       "excess": 7
     },
-    "apps/web/src/features/users/database-grants.ts": {
-      "worst": 35,
-      "excess": 20
-    },
     "apps/web/src/features/users/global-privileges.ts": {
       "worst": 24,
       "excess": 9
@@ -348,10 +336,6 @@
     "apps/web/src/lib/enum-values.ts": {
       "worst": 25,
       "excess": 10
-    },
-    "apps/web/src/lib/format.ts": {
-      "worst": 33,
-      "excess": 18
     },
     "apps/web/src/lib/preview-flow.ts": {
       "worst": 16,

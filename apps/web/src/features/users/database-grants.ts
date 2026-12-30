@@ -43,55 +43,54 @@ export function splitPrivileges(list: string): string[] {
   return out
 }
 
+/** A MySQL grant on a database, a table or a routine; null for `*.*`, a bare USAGE, and what is not such a grant. */
+function mysqlGrant(statement: string, grantOption: boolean): DatabaseGrant | null {
+  const m = MYSQL.exec(statement)
+  if (!m || (m[3] === '*' && m[4] === '*')) return null
+  const privileges = splitPrivileges(m[1] ?? '').filter((p) => p.toUpperCase() !== 'USAGE')
+  if (privileges.length === 0) return null
+  const routine = m[2] && m[2].toUpperCase() !== 'TABLE'
+  return {
+    database: unquote(m[3] ?? ''),
+    object: m[4] === '*' ? null : unquote(m[4] ?? ''),
+    kind: m[4] === '*' ? 'database' : routine ? 'routine' : 'table',
+    privileges,
+    grantOption,
+  }
+}
+
+/** A PostgreSQL grant on a schema or a table; null for what is neither (a role membership among them). */
+function pgGrant(statement: string, grantOption: boolean): DatabaseGrant | null {
+  const schema = PG_SCHEMA.exec(statement)
+  if (schema)
+    return {
+      database: null,
+      schema: unquote(schema[2] ?? ''),
+      object: null,
+      kind: 'schema',
+      privileges: splitPrivileges(schema[1] ?? ''),
+      grantOption,
+    }
+  const table = PG_TABLE.exec(statement)
+  if (!table || /^GRANT \S+ TO /.test(statement)) return null
+  return {
+    database: null,
+    schema: unquote(table[2] ?? ''),
+    object: unquote(table[3] ?? ''),
+    kind: 'table',
+    privileges: splitPrivileges(table[1] ?? ''),
+    grantOption,
+  }
+}
+
 /**
  * What an account holds on databases, schemas, tables and routines, read from its grant statements (server-wide
  * `*.*` grants have their own dialog, and a bare USAGE says nothing). PostgreSQL lists only the database the session is
  * connected to: that is where its ACLs are read.
  */
 export function databaseGrants(dialect: Dialect, statements: readonly string[]): DatabaseGrant[] {
-  const out: DatabaseGrant[] = []
-  for (const statement of statements) {
-    const grantOption = / WITH GRANT OPTION\s*$/i.test(statement)
-    if (dialect === 'mysql') {
-      const m = MYSQL.exec(statement)
-      if (!m || (m[3] === '*' && m[4] === '*')) continue
-      const privileges = splitPrivileges(m[1] ?? '').filter((p) => p.toUpperCase() !== 'USAGE')
-      if (privileges.length === 0) continue
-      const routine = m[2] && m[2].toUpperCase() !== 'TABLE'
-      out.push({
-        database: unquote(m[3] ?? ''),
-        object: m[4] === '*' ? null : unquote(m[4] ?? ''),
-        kind: m[4] === '*' ? 'database' : routine ? 'routine' : 'table',
-        privileges,
-        grantOption,
-      })
-      continue
-    }
-    const schema = PG_SCHEMA.exec(statement)
-    if (schema) {
-      out.push({
-        database: null,
-        schema: unquote(schema[2] ?? ''),
-        object: null,
-        kind: 'schema',
-        privileges: splitPrivileges(schema[1] ?? ''),
-        grantOption,
-      })
-      continue
-    }
-    const table = PG_TABLE.exec(statement)
-    if (table && !/^GRANT \S+ TO /.test(statement)) {
-      out.push({
-        database: null,
-        schema: unquote(table[2] ?? ''),
-        object: unquote(table[3] ?? ''),
-        kind: 'table',
-        privileges: splitPrivileges(table[1] ?? ''),
-        grantOption,
-      })
-    }
-  }
-  return out
+  const read = dialect === 'mysql' ? mysqlGrant : pgGrant
+  return statements.flatMap((statement) => read(statement, / WITH GRANT OPTION\s*$/i.test(statement)) ?? [])
 }
 
 /**

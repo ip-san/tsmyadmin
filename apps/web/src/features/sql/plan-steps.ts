@@ -76,6 +76,60 @@ interface Context {
   memoized: boolean
 }
 
+/** A node as a join: how it joins (null: it is none), and which of its children are its inputs. */
+interface JoinShape {
+  method: Method | null
+  /** The children that are inputs: not the plans of their own hung under the node. */
+  inputs: number[]
+  /**
+   * MySQL 8 hashes through a join buffer without saying which side it reads first: the first table is not said to
+   * be read first.
+   */
+  hashed: boolean
+}
+
+function joinShape(n: PlanNode): JoinShape {
+  return {
+    method: n.table === null ? joinMethod(n.op) : null,
+    inputs: n.children.flatMap((c, i) => (sidePlan(c.op) ? [] : [i])),
+    hashed: n.children.some((c) => c.table !== null && joinMethod(c.op) === 'buffer'),
+  }
+}
+
+/** The order a node's children run in: as listed, but a hash join reads the input it builds from (its last) first. */
+function runOrder(n: PlanNode, { method, inputs }: JoinShape): number[] {
+  const order = n.children.map((_, i) => i)
+  if (method === 'hash' && inputs.length > 1) {
+    const build = inputs.at(-1) as number
+    order.splice(order.indexOf(build), 1)
+    order.splice(order.indexOf(inputs[0] as number), 0, build)
+  }
+  return order
+}
+
+/** What the child `i` of a node is read under, from what the node itself is read under. */
+function contextUnder(n: PlanNode, i: number, at: Context, { method, inputs, hashed }: JoinShape): Context {
+  const c = n.children[i] as PlanNode
+  const side = sidePlan(c.op) ?? (/^subquery$/i.test(n.op) ? 'perRow' : null)
+  // An InitPlan runs once, wherever it hangs.
+  if (side) return { join: null, subquery: side, repeated: side === 'once' ? false : at.repeated, memoized: false }
+  if (method) {
+    const role = roleOf(method, inputs.indexOf(i), inputs.length)
+    // A join of its own under the inner side of a loop runs again for each outer row; a wrapper of one input
+    // (MariaDB's join buffer) is that inner side itself.
+    return {
+      join: role === 'loopOuter' && hashed ? null : role,
+      subquery: at.subquery,
+      repeated: at.repeated || (at.join === 'loopInner' && inputs.length > 1),
+      memoized: at.memoized,
+    }
+  }
+  // Kept once read (Materialize): the loop above re-reads the rows kept, not what is under it.
+  if (/^materiali[sz]e\b/i.test(n.op)) return { join: null, subquery: at.subquery, repeated: false, memoized: false }
+  // Memoize keeps the rows of each value looked up: what is under it is read again for each new value only.
+  return /^memoize\b/i.test(n.op) ? { ...at, memoized: true } : at
+}
+
 /**
  * The nodes that read a table, in the order they run: children before their parent, left before right (a join reads
  * its outer input first), except a hash join, which reads the input it builds its table from (its last) first. These
@@ -84,54 +138,19 @@ interface Context {
 export function planReads(plan: PlanNode): PlanRead[] {
   const out: PlanRead[] = []
   const walk = (n: PlanNode, path: string, at: Context) => {
-    const method = n.table === null ? joinMethod(n.op) : null
-    // Kept once read (Materialize): the loop above re-reads the rows kept, not what is under it. Memoize keeps the
-    // rows of each value looked up: what is under it is read again for each new value only.
-    const kept = /^materiali[sz]e\b/i.test(n.op)
-    const memo = /^memoize\b/i.test(n.op)
-    // MySQL 8 hashes through a join buffer without saying which side it reads first: the first table is not said
-    // to be read first.
-    const hashed = n.children.some((c) => c.table !== null && joinMethod(c.op) === 'buffer')
-    const inputs = n.children.flatMap((c, i) => (sidePlan(c.op) ? [] : [i]))
-    const order = n.children.map((_, i) => i)
-    if (method === 'hash' && inputs.length > 1) {
-      const build = inputs.at(-1) as number
-      order.splice(order.indexOf(build), 1)
-      order.splice(order.indexOf(inputs[0] as number), 0, build)
-    }
-    for (const i of order) {
-      const c = n.children[i] as PlanNode
-      const side = sidePlan(c.op) ?? (/^subquery$/i.test(n.op) ? 'perRow' : null)
-      let next: Context
-      // An InitPlan runs once, wherever it hangs.
-      if (side) next = { join: null, subquery: side, repeated: side === 'once' ? false : at.repeated, memoized: false }
-      else if (method) {
-        const role = roleOf(method, inputs.indexOf(i), inputs.length)
-        const join = role === 'loopOuter' && hashed ? null : role
-        // A join of its own under the inner side of a loop runs again for each outer row; a wrapper of one input
-        // (MariaDB's join buffer) is that inner side itself.
-        next = {
-          join,
-          subquery: at.subquery,
-          repeated: at.repeated || (at.join === 'loopInner' && inputs.length > 1),
-          memoized: at.memoized,
-        }
-      } else if (kept) next = { join: null, subquery: at.subquery, repeated: false, memoized: false }
-      else next = memo ? { ...at, memoized: true } : at
-      walk(c, `${path}.${i}`, next)
-    }
-    if (n.table !== null && n.access !== null) {
-      // MySQL 8 says the join buffer on the table it joins.
-      const own = joinMethod(n.op)
-      out.push({
-        node: n as PlanRead['node'],
-        path,
-        join: own ? roleOf(own, 1, 1) : at.join,
-        subquery: at.subquery,
-        repeated: at.repeated,
-        memoized: at.memoized,
-      })
-    }
+    const shape = joinShape(n)
+    for (const i of runOrder(n, shape)) walk(n.children[i] as PlanNode, `${path}.${i}`, contextUnder(n, i, at, shape))
+    if (n.table === null || n.access === null) return
+    // MySQL 8 says the join buffer on the table it joins.
+    const own = joinMethod(n.op)
+    out.push({
+      node: n as PlanRead['node'],
+      path,
+      join: own ? roleOf(own, 1, 1) : at.join,
+      subquery: at.subquery,
+      repeated: at.repeated,
+      memoized: at.memoized,
+    })
   }
   walk(plan, '0', { join: null, subquery: null, repeated: false, memoized: false })
   return out

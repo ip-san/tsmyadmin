@@ -69,35 +69,46 @@ const SELF_EXPLANATORY = new Set<string>([
   'PAYLOAD_TOO_LARGE',
 ])
 
+/** A property of an error that is text; undefined when it has none by that name. */
+const textOf = (err: object, key: string): string | undefined => {
+  const value = (err as Record<string, unknown>)[key]
+  return typeof value === 'string' ? value : undefined
+}
+
+/** A reason the server named, rendered in the user's language with its parameters; null when it named none we know. */
+function reasonMessage(err: object): string | null {
+  const reason = textOf(err, 'reason')
+  if (reason === undefined || !Object.hasOwn(locale.reasons, reason)) return null
+  const render = locale.reasons[reason as keyof typeof locale.reasons]
+  const params = (err as { params?: unknown }).params
+  return render((params && typeof params === 'object' ? params : {}) as Record<string, string | number>)
+}
+
+/** The message of an error that carries one of the API's codes. */
+function codedMessage(err: object, code: string): string {
+  const reason = reasonMessage(err)
+  if (reason !== null) return reason
+  // A proxy answers for a server that is down or starting again: unreachable too, with the status as the clue.
+  if (err instanceof ApiError && /^HTTP 50[234]$/.test(err.message)) return `${locale.errors.NETWORK}: ${err.message}`
+  const base = locale.errors[code as keyof typeof locale.errors] ?? locale.errors.INTERNAL
+  const message = textOf(err, 'message') ?? ''
+  // A DB-native message (QUERY_FAILED, …) is kept verbatim: DBAs want it. Generic codes drop the English echo,
+  // except the bare status of a non-JSON upstream reply (`HTTP 502` from a proxy), which is the only clue.
+  const echo = !SELF_EXPLANATORY.has(code) || /^HTTP \d{3}$/.test(message) ? message : ''
+  const detail = textOf(err, 'detail') ?? echo
+  const nativeCode = textOf(err, 'nativeCode')
+  const native = nativeCode === undefined ? '' : ` [${nativeCode}]`
+  return detail ? `${base}: ${detail}${native}` : `${base}${native}`
+}
+
 export function errorMessage(err: unknown): string {
   // fetch() itself failed: the server is unreachable, not broken.
   if (err instanceof ApiError && err.status === 0) return locale.errors.NETWORK
-  if (err && typeof err === 'object' && 'code' in err && typeof err.code === 'string') {
-    // A reason the server named is rendered in the user's language, with its parameters.
-    if ('reason' in err && typeof err.reason === 'string' && Object.hasOwn(locale.reasons, err.reason)) {
-      const render = locale.reasons[err.reason as keyof typeof locale.reasons]
-      const params = 'params' in err && err.params && typeof err.params === 'object' ? err.params : {}
-      return render(params as Record<string, string | number>)
-    }
-    // A proxy answers for a server that is down or starting again: unreachable too, with the status as the clue.
-    if (err instanceof ApiError && /^HTTP 50[234]$/.test(err.message)) return `${locale.errors.NETWORK}: ${err.message}`
-    const code = err.code as keyof typeof locale.errors
-    const base = locale.errors[code] ?? locale.errors.INTERNAL
-    const message = 'message' in err && typeof err.message === 'string' ? err.message : ''
-    // A DB-native message (QUERY_FAILED, …) is kept verbatim: DBAs want it. Generic codes drop the English echo,
-    // except the bare status of a non-JSON upstream reply (`HTTP 502` from a proxy), which is the only clue.
-    const detail =
-      'detail' in err && typeof err.detail === 'string'
-        ? err.detail
-        : !SELF_EXPLANATORY.has(code) || /^HTTP \d{3}$/.test(message)
-          ? message
-          : ''
-    const native = 'nativeCode' in err && typeof err.nativeCode === 'string' ? ` [${err.nativeCode}]` : ''
-    return detail ? `${base}: ${detail}${native}` : `${base}${native}`
-  }
+  if (!err || typeof err !== 'object') return String(err)
+  const code = textOf(err, 'code')
+  if (code !== undefined) return codedMessage(err, code)
   if (err instanceof Error) return err.message
   // A thrown plain object that carries a message but no API code (a parsed body, a library's own error shape):
   // its message says more than `[object Object]` would.
-  if (typeof err === 'object' && err !== null && 'message' in err && typeof err.message === 'string') return err.message
-  return String(err)
+  return textOf(err, 'message') ?? String(err)
 }
