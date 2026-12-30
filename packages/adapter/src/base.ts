@@ -91,7 +91,6 @@ export { MAX_BINARY_BYTES }
 /** The largest single value readCell hands over (a download, held in memory while it is sent). */
 export const READ_CELL_MAX_BYTES = 64 * 1024 * 1024
 
-/** Exact COUNT(*) unless the catalog says the table is large (callers pass null when the browse is filtered). */
 /** A sort or filter on a column the table does not have is refused before any SQL is built. */
 function refuseUnknownColumns(schema: TableSchema, opts: BrowseOptions): void {
   const known = new Set(schema.columns.map((c) => c.name))
@@ -112,6 +111,7 @@ function boundedTotal(cell: unknown): { total: number | null; count: 'exact' | '
   return { total: bounded ? EXACT_COUNT_MAX_ROWS : total, count: bounded ? 'lower_bound' : 'exact' }
 }
 
+/** Exact COUNT(*) unless the catalog says the table is large (callers pass null when the browse is filtered). */
 export function countMode(estimate: number | null, threshold = EXACT_COUNT_MAX_ROWS): 'exact' | 'estimate' {
   return estimate !== null && estimate > threshold ? 'estimate' : 'exact'
 }
