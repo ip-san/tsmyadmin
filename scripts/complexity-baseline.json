@@ -429,10 +429,6 @@
       "worst": 16,
       "excess": 1
     },
-    "packages/adapter/src/mysql/users.ts": {
-      "worst": 56,
-      "excess": 41
-    },
     "packages/adapter/src/mysql/values.ts": {
       "worst": 16,
       "excess": 1
@@ -468,10 +464,6 @@
     "packages/adapter/src/postgres/routines.ts": {
       "worst": 16,
       "excess": 1
-    },
-    "packages/adapter/src/postgres/users.ts": {
-      "worst": 82,
-      "excess": 74
     },
     "packages/adapter/src/sql-console.ts": {
       "worst": 26,
