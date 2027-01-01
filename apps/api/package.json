@@ -14,7 +14,7 @@
     "@tsmyadmin/adapter": "workspace:*",
     "@tsmyadmin/shared": "workspace:*",
     "hono": "^5.0.6",
-    "iconv-lite": "^0.7.3",
+    "iconv-lite": "^1.1.0",
     "ioredis": "^6.2.0",
     "uqr": "0.1.3",
     "zod": "^4.6.7"
